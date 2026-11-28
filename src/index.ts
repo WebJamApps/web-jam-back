@@ -64,7 +64,7 @@ export function makeCspDirectives(env: NodeJS.ProcessEnv = process.env): CspDire
     'style-src': ["'self'", 'https:', "'unsafe-inline'"],
     'upgrade-insecure-requests': env.NODE_ENV === 'production' ? [] : null,
     'connect-src': ["'self'", 'blob:', 'ws:', 'wss:', 'https://cdn.plyr.io', 'https://noembed.com',
-      'https://maps.googleapis.com', 'https://places.googleapis.com'],
+      'https://maps.googleapis.com', 'https://places.googleapis.com', 'https://accounts.google.com/gsi/'],
   };
 }
 
@@ -79,7 +79,8 @@ app.set('trust proxy', 1);
 /* istanbul ignore next */
 if (process.env.NODE_ENV === 'production' && process.env.BUILD_BRANCH === 'main') app.use(enforce.HTTPS({ trustProtoHeader: true }));
 // Security headers go first, so static files (/) and the SPA fallback (/music) get the same policy.
-app.use(helmet({ crossOriginEmbedderPolicy: false }));
+// Google sign-in's auth-code popup needs window.opener across origins (google-login-auth-design "Popup compatibility").
+app.use(helmet({ crossOriginEmbedderPolicy: false, crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' } }));
 app.use(helmet.contentSecurityPolicy({ directives: makeCspDirectives() }));
 app.use(express.static(frontendDistDir));
 app.use(cors(corsOptions));
