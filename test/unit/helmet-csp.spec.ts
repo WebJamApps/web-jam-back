@@ -35,7 +35,7 @@ function hasDirective(csp: string, directive: string): boolean {
 }
 
 describe('Helmet Content Security Policy', () => {
-  it('allows the exact script-src and connect-src hosts including Google Maps and Places and adds no other host (#1220)', async () => {
+  it('keeps the exact script, frame, and connection allowlists', async () => {
     const res = await request(app).get('/venue/cities');
     const csp = res.headers['content-security-policy'] || '';
     expect(csp).toBeTruthy();
@@ -51,6 +51,16 @@ describe('Helmet Content Security Policy', () => {
       'https://js.stripe.com',
       'https://maps.googleapis.com',
     ]);
+    expect(directiveSources(csp, 'frame-src')).toEqual([
+      "'self'",
+      'https://accounts.google.com',
+      'https://www.facebook.com',
+      'https://open.spotify.com',
+      'https://w.soundcloud.com',
+      'https://www.youtube.com',
+      'https://dl.dropboxusercontent.com',
+      'https://js.stripe.com',
+    ]);
     expect(directiveSources(csp, 'connect-src')).toEqual([
       "'self'",
       'blob:',
@@ -60,6 +70,7 @@ describe('Helmet Content Security Policy', () => {
       'https://noembed.com',
       'https://maps.googleapis.com',
       'https://places.googleapis.com',
+      'https://accounts.google.com/gsi/',
     ]);
   });
 
@@ -90,6 +101,9 @@ describe('Helmet Content Security Policy', () => {
     expect(rootCsp).toBeTruthy();
     expect(asset.headers['content-security-policy']).toBe(rootCsp);
     expect(music.headers['content-security-policy']).toBe(rootCsp);
+    for (const res of [root, asset, music]) {
+      expect(res.headers['cross-origin-opener-policy']).toBe('same-origin-allow-popups');
+    }
     for (const header of ['x-content-type-options', 'x-frame-options', 'strict-transport-security', 'referrer-policy']) {
       expect(root.headers[header]).toBeTruthy();
       expect(asset.headers[header]).toBe(root.headers[header]);
