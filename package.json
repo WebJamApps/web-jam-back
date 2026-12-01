@@ -16,7 +16,7 @@
     "#lib/*": "./build/src/lib/*"
   },
   "overrides": {
-    "minimatch": "^11.0.5",
+    "minimatch": "^11.0.10",
     "shell-quote": "^1.12.0",
     "typescript-eslint": {
       "typescript": "$typescript"
