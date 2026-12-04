@@ -193,13 +193,50 @@ describe('candidates, single pitches and batches share the weekend policy (#1170
     expect(templateModel.findOne).toHaveBeenCalledTimes(1);
   });
 
-  it('never sends a third pitch for the same weekend', async () => {
+  it('sends a third silent pitch with the follow-up template dated from the first pitch', async () => {
     const f = setup();
     f.records.push({ venueId: f.ids[0], status: 'sent', sentAt: new Date(now - 20 * day) }, { venueId: f.ids[0], status: 'no-response', sentAt: old });
+    const candidates = await invoke(c.getCandidates, {}, { targetWeekend: weekend });
+    expect(candidates.payload.candidates).toEqual([expect.objectContaining({ _id: f.ids[0], lastPitchDate: old.toISOString() })]);
+    const preview = await invoke(c.previewByVenue, {}, { ...baseBody, venueId: f.ids[0] });
+    expect(preview.payload.subject).toContain('Following up');
+    expect(preview.payload.html).toContain('October 12');
+    expect(preview.payload.html).not.toContain('October 24');
+    expect(preview.payload.html).not.toContain('[First Pitch Date]');
     const result = await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] });
-    expect(result.status).toBe(409);
-    expect(sendMail).not.toHaveBeenCalled();
+    expect(result.status).toBe(201);
+    expect(sendMail).toHaveBeenCalledTimes(1);
+    expect(sendMail).toHaveBeenCalledWith(expect.objectContaining({ subject: preview.payload.subject, html: preview.payload.html }));
+    expect(templateModel.findOne).toHaveBeenLastCalledWith({ type: 'Originals', active: true, stage: 'second-pitch' });
   });
+
+  it('refuses a fourth pitch until seven days after the third, then sends it from the same follow-up stage', async () => {
+    const f = setup();
+    f.records.push(
+      { venueId: f.ids[0], status: 'sent', sentAt: new Date(now - 30 * day) },
+      { venueId: f.ids[0], status: 'no-response', sentAt: new Date(now - 20 * day) },
+      { venueId: f.ids[0], status: 'sent', sentAt: new Date(now - 3 * day) },
+    );
+    expect((await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] })).status).toBe(409);
+    expect(sendMail).not.toHaveBeenCalled();
+    f.records[2].sentAt = old;
+    const result = await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] });
+    expect(result.status).toBe(201);
+    expect(sendMail).toHaveBeenCalledWith(expect.objectContaining({ html: expect.stringContaining('from Friday, October 2 about') }));
+    expect(templateModel.findOne).toHaveBeenLastCalledWith({ type: 'Originals', active: true, stage: 'second-pitch' });
+  });
+
+  it.each(['replied', 'interested', 'not-interested', 'booked', 'target-filled'])(
+    'never sends a third pitch once any record for the weekend reads %s', async (status) => {
+      const f = setup();
+      f.records.push(
+        { venueId: f.ids[0], status: 'sent', sentAt: new Date(now - 20 * day) },
+        { venueId: f.ids[0], status, sentAt: old },
+      );
+      expect((await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] })).status).toBe(409);
+      expect(sendMail).not.toHaveBeenCalled();
+    },
+  );
 
   it('fails closed for all callers when the history lookup fails', async () => {
     const f = setup();
