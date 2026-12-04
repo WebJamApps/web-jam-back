@@ -24,11 +24,36 @@ describe('one open-to-a-pitch policy', () => {
     },
   );
 
-  it('allows at most the initial pitch and one second pitch', () => {
+  it.each([
+    ['third', [now - 20 * day]],
+    ['fourth', [now - 30 * day, now - 20 * day]],
+  ] as const)('opens a %s silent pitch once the newest is beyond seven days, keeping the first pitch date', (_nth, earlier) => {
+    const records = [
+      ...earlier.map((time, index) => ({ status: index % 2 ? 'no-response' : 'sent', sentAt: new Date(time) })),
+      { status: 'no-response', sentAt: old },
+    ];
+    expect(pitchEligibility(records, now)).toMatchObject({ open: true, firstPitchAt: earlier[0], lastPitchAt: old.getTime() });
+  });
+
+  it('keeps a repeat pitch closed while the newest of several silent pitches is within seven days', () => {
     const state = pitchEligibility([
-      { status: 'sent', sentAt: new Date(now - 20 * day) }, { status: 'no-response', sentAt: old },
+      { status: 'sent', sentAt: new Date(now - 30 * day) },
+      { status: 'no-response', sentAt: new Date(now - 20 * day) },
+      { status: 'sent', sentAt: new Date(now - 7 * day) },
     ], now);
-    expect(state).toMatchObject({ open: false, firstPitchAt: now - 20 * day, lastPitchAt: old.getTime() });
+    expect(state).toMatchObject({ open: false, firstPitchAt: now - 30 * day, lastPitchAt: now - 7 * day });
+  });
+
+  it.each(['replied', 'interested', 'not-interested', 'booked', 'target-filled'])(
+    'keeps a venue with two silent pitches closed once any record reads %s', (status) => {
+      expect(pitchEligibility([
+        { status: 'sent', sentAt: new Date(now - 20 * day) }, { status: 'no-response', sentAt: old }, { status, sentAt: old },
+      ], now).open).toBe(false);
+    },
+  );
+
+  it('refuses a third pitch when any earlier pitch date is missing', () => {
+    expect(pitchEligibility([{ status: 'sent' }, { status: 'no-response', sentAt: old }], now).open).toBe(false);
   });
 
   it('falls back to the legacy creation time but refuses missing or invalid dates', () => {

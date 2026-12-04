@@ -3910,7 +3910,7 @@
         ],
         "operationId": "sendOutreachPitch",
         "summary": "Send one pitch to a vetted venue now",
-        "description": "Sends the email and records it. The venue must exist, not be archived, be outreach-eligible, have a valid primary email and be open to a pitch for the target weekend. The email is copied to the default addresses unless cc is given, plus the venue's secondary email when valid. The body is validated before the send permission: a caller holding only outreach:create, or an AI-agent account holding outreach:create or outreach:approve, receives 400 for an invalid body and 403 for a valid one. An AI-agent account can never send here. Requires outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Sends the email and records it. The venue must exist, not be archived, be outreach-eligible, have a valid primary email and be open to a pitch for the target weekend. This sends a first pitch only: a venue already pitched for the weekend is refused, because every repeat pitch must pass Gate 1 and Gate 2 and goes through POST /outreach/batch. The email is copied to the default addresses unless cc is given, plus the venue's secondary email when valid. The body is validated before the send permission: a caller holding only outreach:create, or an AI-agent account holding outreach:create or outreach:approve, receives 400 for an invalid body and 403 for a valid one. An AI-agent account can never send here. Requires outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -3964,7 +3964,7 @@
             }
           },
           "409": {
-            "description": "The venue is not open to a pitch for this target weekend; the message gives the reason.",
+            "description": "The venue is not open to a pitch for this target weekend, or was already pitched for it (a repeat pitch goes through POST /outreach/batch); the message gives the reason.",
             "content": {
               "application/json": {
                 "schema": {
