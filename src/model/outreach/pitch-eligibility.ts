@@ -22,6 +22,8 @@ export function timestamp(value: unknown): number | null {
 
 // One policy for discovery, single sends, and batch dispatch. Unknown history
 // never establishes silence. The seven-day edge is deliberately exclusive.
+// Silent venues have no repeat-pitch ceiling (D-100); each repeat still needs
+// more than seven days since the newest pitch and both approval gates.
 export function pitchEligibility(records: PitchRecord[], now = Date.now()): PitchEligibility {
   const dates = records.map((record) => timestamp(record.sentAt ?? record.created_at));
   const validDates = dates.filter((date): date is number => date !== null);
@@ -42,7 +44,6 @@ export function pitchEligibility(records: PitchRecord[], now = Date.now()): Pitc
     return { ...state, reason: 'this venue has a reply or an unresolved outreach status for this target weekend' };
   }
   if (validDates.length !== records.length) return { ...state, reason: 'the last pitch date could not be verified' };
-  if (records.length >= 2) return { ...state, reason: 'a first and second pitch have already been sent for this target weekend' };
   if (state.lastPitchAt === null || state.lastPitchAt >= now - PITCH_COOLDOWN_DAYS * 86400000) {
     return {
       ...state,

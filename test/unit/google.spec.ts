@@ -4,8 +4,14 @@ describe('google.ts', () => {
   afterEach(() => { vi.unstubAllGlobals(); });
 
   it('authenticates returns a 401 error', async () => {
+    // Stubbed: the real token endpoint made this test depend on the network and time out.
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({
+      ok: false, status: 401, statusText: 'Unauthorized', json: async () => ({ error: 'invalid_client' }),
+    }));
     const req = { body: { code: 'whatever', clientId: '123', redirectUri: 'http://whatever.com' } };
-    await expect(google.authenticate(req)).rejects.toThrow(/Unauthorized|401/);
+    await expect(google.authenticate(req)).rejects.toThrow('401 Unauthorized');
+    consoleErrorSpy.mockRestore();
   });
   it('catches error on fetching a profile', async () => {
     vi.stubGlobal('fetch', vi.fn()

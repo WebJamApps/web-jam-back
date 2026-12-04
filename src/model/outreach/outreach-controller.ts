@@ -82,7 +82,9 @@ type AuthzResult = AuthzError | null;
 interface PitchContext {
   error?: AuthzError; venue?: VenueDoc; template?: TemplateDoc; type?: string; nextGigDate?: string; firstPitchDate?: string;
 }
-interface ResolveOpts { skipDedup?: boolean; requireEligible?: boolean; approvedAt?: number | null }
+// refuseRepeatPitch: the single-send path sends first pitches only. Every repeat
+// pitch must pass Gate 1 and Gate 2 (D-84, D-100), which only the batch path checks.
+interface ResolveOpts { skipDedup?: boolean; requireEligible?: boolean; approvedAt?: number | null; refuseRepeatPitch?: boolean }
 // `stop` is set only when sendMail threw and the failure is the mail account or connection
 // (mustStopDispatch), so a dispatch loop stops instead of skipping every remaining venue.
 type SendResult = { ok: true; record: unknown } | { ok: false; status: number; message: string; stop?: boolean };
@@ -1416,6 +1418,13 @@ class OutreachController extends Controller {
     if (opts.skipDedup) return null;
     const error = await this.dedupGuard(body.venueId, parseTargetWeekend(body.targetWeekend), state);
     if (error) return error;
+    if (opts.refuseRepeatPitch && state.lastPitchAt !== null) {
+      return {
+        status: 409,
+        message: 'this venue was already pitched for this target weekend; a repeat pitch must pass Gate 1 and Gate 2, '
+          + 'so approve the venue and its email and send it through POST /outreach/batch',
+      };
+    }
     if (opts.approvedAt !== undefined && !dueFromApproval(state, opts.approvedAt)) {
       return {
         status: 409,
@@ -1544,8 +1553,9 @@ class OutreachController extends Controller {
   // D-46): reaching the handler needs OUTREACH_SEND_CAPS, but canSend() then
   // requires outreach:approve outright, so only a human approver sends here — a
   // creator-only agent gets a 403. A single ad hoc pitch has no gate flow to fall
-  // back on. Use /outreach/batch, which Gate 1 + Gate 2 govern, for a whole
-  // approved target list.
+  // back on, so it is a FIRST pitch only: a venue already pitched for the weekend
+  // is refused (409) and its repeat pitch goes through /outreach/batch, which
+  // Gate 1 + Gate 2 govern (D-84, D-100).
   async sendPitch(req: AuthRequest, res: Response): Promise<unknown> {
     const guardErr = await this.authorize(req, OUTREACH_SEND_CAPS);
     if (guardErr) return res.status(guardErr.status).json({ message: guardErr.message });
@@ -1564,7 +1574,7 @@ class OutreachController extends Controller {
     const sendErr = await this.canSend(req);
     if (sendErr) return res.status(sendErr.status).json({ message: sendErr.message });
 
-    const ctx = await this.resolvePitch(body);
+    const ctx = await this.resolvePitch(body, { refuseRepeatPitch: true });
     if (ctx.error) return res.status(ctx.error.status).json({ message: ctx.error.message, outreach: ctx.error.outreach });
     const { venue, template, type } = ctx as Required<PitchContext>;
     const result = await this.performSend(venue, template, type, withPitchDates(body, ctx.nextGigDate, ctx.firstPitchDate), resolveActor(req, body));

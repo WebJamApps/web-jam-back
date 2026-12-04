@@ -615,16 +615,19 @@ describe('Venue Discovery Search & Rejection Routes (#1215)', () => {
 
       const headersA = adminHeaders(rateLimitUser._id, 'Bearer');
       const headersB = adminHeaders(rateLimitUser._id, 'Token');
-      let lastStatus = 0;
+      const first: ApiResponse = await request(app)
+        .get(`/venue/discover?lat=${salemLat}&lng=${salemLng}`)
+        .set(headersA);
+      expect(first.status).toBe(200);
 
-      for (let i = 1; i <= 60; i += 1) {
+      // The limiter counts a request before the handler runs, so the other 59
+      // skip the distance search (no position: 400). Running 60 full searches
+      // took ~6s alone and timed out under full-suite load.
+      for (let i = 2; i <= 60; i += 1) {
         // eslint-disable-next-line no-await-in-loop
-        const r: ApiResponse = await request(app)
-          .get(`/venue/discover?lat=${salemLat}&lng=${salemLng}`)
-          .set(headersA);
-        lastStatus = r.status;
+        const r: ApiResponse = await request(app).get('/venue/discover').set(headersA);
+        expect(r.status).toBe(400);
       }
-      expect(lastStatus).toBe(200);
 
       const r61 = await request(app)
         .get(`/venue/discover?lat=${salemLat}&lng=${salemLng}`)
