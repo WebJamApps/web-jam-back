@@ -119,19 +119,29 @@ describe('candidates, single pitches and batches share the weekend policy (#1170
   it.each([
     ['sent', 8, true], ['no-response', 8, true], ['sent', 7, false], ['sent', 6, false],
     ['replied', 90, false], ['interested', 90, false], ['not-interested', 90, false], ['booked', 90, false], ['target-filled', 90, false],
-  ])('applies %s at %s days to all three callers', async (status, days, open) => {
+  ])('applies %s at %s days to candidates and the gated batch; a single send refuses every repeat', async (status, days, open) => {
     const f = setup();
     f.records.push({ venueId: f.ids[0], status, sentAt: new Date(now - days * day) });
     const candidates = await invoke(c.getCandidates, {}, { targetWeekend: weekend });
     expect(candidates.status).toBe(200);
     expect(candidates.payload.candidates).toHaveLength(open ? 1 : 0);
     await approveCopies(f);
+    const single = await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] });
+    expect(single.status).toBe(409);
+    if (open) expect(single.payload.message).toContain('must pass Gate 1 and Gate 2');
+    expect(sendMail).not.toHaveBeenCalled();
     const batch = await invoke(c.preflightBatch, { ...baseBody, venueIds: f.ids });
     expect(batch.status).toBe(open ? 200 : 403);
-    expect(sendMail).not.toHaveBeenCalled();
-    const single = await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] });
-    expect(single.status).toBe(open ? 201 : 409);
+    if (open) expect((await invoke(c.sendBatch, { dispatchId: batch.payload.dispatchId })).payload.sent).toBe(1);
     expect(sendMail).toHaveBeenCalledTimes(open ? 1 : 0);
+  });
+
+  it('still sends a first pitch through the single-send path', async () => {
+    const f = setup();
+    const single = await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] });
+    expect(single.status).toBe(201);
+    expect(sendMail).toHaveBeenCalledTimes(1);
+    expect(sendMail).toHaveBeenCalledWith(expect.objectContaining({ subject: expect.stringContaining('Inquiry: Venue 0') }));
   });
 
   it('serves the most recent pitch date and null for never-pitched venues', async () => {
@@ -186,14 +196,14 @@ describe('candidates, single pitches and batches share the weekend policy (#1170
     const f = setup();
     f.records.push({ venueId: f.ids[0], status: 'sent', sentAt: old });
     vi.mocked(templateModel.findOne).mockImplementation(async (query) => (query.stage === 'second-pitch' ? null : coldTemplate));
-    const result = await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] });
+    const result = await invoke(c.previewByVenue, {}, { ...baseBody, venueId: f.ids[0] });
     expect(result.status).toBe(400);
     expect(result.payload.message).toContain('no active second-pitch template');
     expect(sendMail).not.toHaveBeenCalled();
     expect(templateModel.findOne).toHaveBeenCalledTimes(1);
   });
 
-  it('sends a third silent pitch with the follow-up template dated from the first pitch', async () => {
+  it('sends a third silent pitch only through both gates, with the follow-up template dated from the first pitch', async () => {
     const f = setup();
     f.records.push({ venueId: f.ids[0], status: 'sent', sentAt: new Date(now - 20 * day) }, { venueId: f.ids[0], status: 'no-response', sentAt: old });
     const candidates = await invoke(c.getCandidates, {}, { targetWeekend: weekend });
@@ -203,25 +213,42 @@ describe('candidates, single pitches and batches share the weekend policy (#1170
     expect(preview.payload.html).toContain('October 12');
     expect(preview.payload.html).not.toContain('October 24');
     expect(preview.payload.html).not.toContain('[First Pitch Date]');
-    const result = await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] });
-    expect(result.status).toBe(201);
+    const body = { ...baseBody, venueIds: f.ids };
+    // No Gate 2 fingerprint yet, and a single send never stands in for the gates.
+    expect((await invoke(c.preflightBatch, body)).status).toBe(403);
+    expect((await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] })).status).toBe(409);
+    await approveCopies(f);
+    // A Gate 1 approval older than the newest pitch does not make the venue due.
+    f.gate1.venueApprovals[0].approvedAt = new Date(old.getTime() - 1);
+    expect((await invoke(c.preflightBatch, body)).status).toBe(403);
+    expect(sendMail).not.toHaveBeenCalled();
+    f.gate1.venueApprovals[0].approvedAt = new Date(now);
+    const preflight = await invoke(c.preflightBatch, body);
+    expect(preflight.status).toBe(200);
+    const result = await invoke(c.sendBatch, { dispatchId: preflight.payload.dispatchId });
+    expect(result.payload.sent).toBe(1);
     expect(sendMail).toHaveBeenCalledTimes(1);
     expect(sendMail).toHaveBeenCalledWith(expect.objectContaining({ subject: preview.payload.subject, html: preview.payload.html }));
     expect(templateModel.findOne).toHaveBeenLastCalledWith({ type: 'Originals', active: true, stage: 'second-pitch' });
   });
 
-  it('refuses a fourth pitch until seven days after the third, then sends it from the same follow-up stage', async () => {
+  it('refuses a fourth pitch until seven days after the third, then sends it through both gates from the same stage', async () => {
     const f = setup();
     f.records.push(
       { venueId: f.ids[0], status: 'sent', sentAt: new Date(now - 30 * day) },
       { venueId: f.ids[0], status: 'no-response', sentAt: new Date(now - 20 * day) },
       { venueId: f.ids[0], status: 'sent', sentAt: new Date(now - 3 * day) },
     );
-    expect((await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] })).status).toBe(409);
+    await approveCopies(f);
+    const body = { ...baseBody, venueIds: f.ids };
+    expect((await invoke(c.getCandidates, {}, { targetWeekend: weekend })).payload.candidates).toHaveLength(0);
+    expect((await invoke(c.preflightBatch, body)).status).toBe(403);
     expect(sendMail).not.toHaveBeenCalled();
     f.records[2].sentAt = old;
-    const result = await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] });
-    expect(result.status).toBe(201);
+    const preflight = await invoke(c.preflightBatch, body);
+    expect(preflight.status).toBe(200);
+    const result = await invoke(c.sendBatch, { dispatchId: preflight.payload.dispatchId });
+    expect(result.payload.sent).toBe(1);
     expect(sendMail).toHaveBeenCalledWith(expect.objectContaining({ html: expect.stringContaining('from Friday, October 2 about') }));
     expect(templateModel.findOne).toHaveBeenLastCalledWith({ type: 'Originals', active: true, stage: 'second-pitch' });
   });
