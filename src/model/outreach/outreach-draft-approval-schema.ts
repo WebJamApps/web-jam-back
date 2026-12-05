@@ -38,6 +38,10 @@ const outreachDraftApprovalSchema = new Schema({
       message: 'draftFingerprints must contain at least one item',
     },
   },
+  // Server-generated on every write that changes the approved copy, and the
+  // Gate 1 revision this copy was reviewed against (web-jam-back#1299).
+  revision: { type: String, required: false, trim: true },
+  venueApprovalRevision: { type: String, required: false, trim: true },
 }, options);
 
 export default mongoose.models.OutreachDraftApproval
