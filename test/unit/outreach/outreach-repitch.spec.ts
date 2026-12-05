@@ -75,7 +75,9 @@ function setup(count = 1) {
     return record as Awaited<ReturnType<typeof outreachModel.create>>;
   });
   vi.spyOn(venueApproval, 'findOne').mockResolvedValue(gate1);
-  vi.spyOn(venueApproval, 'findByIdAndUpdate').mockImplementation(async (_id, doc) => {
+  // Mongo's { revision: null } also matches a record with no revision field.
+  vi.spyOn(venueApproval, 'findOneAndUpdate').mockImplementation(async (query, doc) => {
+    if (((gate1 as Record<string, unknown>).revision ?? null) !== (query as { revision?: unknown }).revision) return null;
     Object.assign(gate1, doc);
     return gate1;
   });
@@ -302,14 +304,14 @@ describe('batches send only venues due from the per-venue approval', () => {
     };
     const result = await invoke(c.recordVenueApproval, { ...baseBody, venueIds: f.ids, reapproveVenueIds: invalid[kind] });
     expect(result.status).toBe(400);
-    expect(venueApproval.findByIdAndUpdate).not.toHaveBeenCalled();
+    expect(venueApproval.findOneAndUpdate).not.toHaveBeenCalled();
   });
 
   it('refuses to replace an approved weekend set with a smaller set', async () => {
     const f = setup(2);
     const result = await invoke(c.recordVenueApproval, { ...baseBody, venueIds: [f.ids[0]] });
     expect(result.status).toBe(400);
-    expect(venueApproval.findByIdAndUpdate).not.toHaveBeenCalled();
+    expect(venueApproval.findOneAndUpdate).not.toHaveBeenCalled();
   });
 
   it('a widened batch includes exactly new and explicitly renewed venues, even weeks later', async () => {

@@ -12,7 +12,9 @@ import { EMAIL_RE, isValidEmail } from '#src/lib/email.js';
 import { isAiAgentAccount } from '#src/auth/capabilities.js';
 import outreachModel from './outreach-facade.js';
 import outreachReportModel from './outreach-report-facade.js';
-import outreachVenueApprovalModel, { preserveVenueApprovalTimes, VenueApprovalRevisionError } from './outreach-venue-approval-facade.js';
+import outreachVenueApprovalModel, {
+  preserveVenueApprovalTimes, runVenueIds, VenueApprovalConflictError, VenueApprovalRevisionError, venueApprovalRequestHash,
+} from './outreach-venue-approval-facade.js';
 import outreachDraftApprovalModel from './outreach-draft-approval-facade.js';
 import outreachDispatchModel from './outreach-dispatch-facade.js';
 import venueModel from '../venue/venue-facade.js';
@@ -177,6 +179,8 @@ interface BatchBody {
   customBody?: string;
   // Per-venue slots are checked together with the whole approved set and persisted at preflight.
   venueCustomizations?: VenueCustomization[];
+  // The Gate 1 revision the client read and reviewed this run's copy against (web-jam-back#1299).
+  venueApprovalRevision?: string;
 }
 
 function customSlotsForVenue(body: BatchBody, venueId: string): Pick<SendBody, 'customIntro' | 'customBody'> {
@@ -357,6 +361,11 @@ export function validateVenueIds(venueIds: unknown): { venueIds: string[] } | { 
   return { venueIds: venueIds as string[] };
 }
 
+export function isUniqueSubset(ids: unknown, of: string[]): boolean {
+  return Array.isArray(ids) && new Set(ids).size === ids.length
+    && ids.every((id) => typeof id === 'string' && of.includes(id));
+}
+
 export function resolveBatchIdentification(body: {
   batchId?: string;
   weekend?: string;
@@ -444,15 +453,48 @@ function buildVenueApprovalDoc(
   };
 }
 
-async function upsertVenueApproval(docData: Record<string, unknown>, renewedIds: string[]) {
+function storedRevision(doc: Record<string, unknown> | null, field: 'revision' | 'previousRevision'): string | null {
+  const value = doc?.[field];
+  return typeof value === 'string' && value ? value : null;
+}
+
+// The same request repeated after a lost response: the stored record was
+// written against the revision this request read, from identical input.
+function isRetriedVenueApproval(stored: Record<string, unknown> | null, expectedRevision: string | null, requestHash: string): boolean {
+  return Boolean(stored) && storedRevision(stored, 'previousRevision') === expectedRevision && stored!.requestHash === requestHash;
+}
+
+function venueApprovalConflict(stored: Record<string, unknown> | null): VenueApprovalConflictError {
+  return new VenueApprovalConflictError(stored
+    ? `Gate 1 venue approval for batch '${stored.batchId}' changed since it was read (current revision `
+      + `'${storedRevision(stored, 'revision') ?? 'none'}'); read it again and approve the venues again`
+    : 'Gate 1 venue approval no longer exists; read it again and approve the venues again');
+}
+
+// Gate 1 writes are conditional on the revision the client read
+// (web-jam-back#1299). A legacy record has no revision; it is read as null.
+async function upsertVenueApproval(docData: Record<string, unknown>, renewedIds: string[], expectedRevision: string | null) {
   const exact = await outreachVenueApprovalModel.findOne({ batchId: docData.batchId });
   const existing = exact || (docData.weekend ? await outreachVenueApprovalModel.findLatestOne({ weekend: docData.weekend }) : null);
+  const requestHash = venueApprovalRequestHash(docData, renewedIds);
+  if (!existing && expectedRevision !== null) throw venueApprovalConflict(null);
+  if (existing && storedRevision(existing, 'revision') !== expectedRevision) {
+    if (isRetriedVenueApproval(existing, expectedRevision, requestHash)) return { status: 200, doc: existing };
+    throw venueApprovalConflict(existing);
+  }
   Object.assign(docData, {
     venueApprovals: preserveVenueApprovalTimes(docData.venueIds as string[], existing, renewedIds, docData.approvedAt as Date),
+    revision: crypto.randomUUID(),
+    previousRevision: expectedRevision,
+    requestHash,
   });
   if (existing && existing._id) {
-    const updated = await outreachVenueApprovalModel.findByIdAndUpdate(String(existing._id), docData);
-    return { status: 200, doc: updated };
+    const updated = await outreachVenueApprovalModel.findOneAndUpdate({ _id: existing._id, revision: expectedRevision }, docData);
+    if (updated) return { status: 200, doc: updated };
+    // Another write landed between the read and this one.
+    const current = await outreachVenueApprovalModel.findById(String(existing._id));
+    if (isRetriedVenueApproval(current, expectedRevision, requestHash)) return { status: 200, doc: current };
+    throw venueApprovalConflict(current);
   }
   const created = await outreachVenueApprovalModel.create(docData);
   return { status: 201, doc: created };
@@ -476,8 +518,20 @@ function buildDraftApprovalDoc(
   };
 }
 
+function sameFingerprints(stored: Record<string, unknown>, fingerprints: DraftFingerprintItem[]): boolean {
+  const current = extractApprovedFingerprints(stored);
+  return current.size === fingerprints.length && fingerprints.every((item) => current.get(item.venueId) === item.fingerprint);
+}
+
 async function upsertDraftApproval(query: Record<string, unknown>, docData: Record<string, unknown>) {
-  const existing = await outreachDraftApprovalModel.findOne(query) as { _id?: unknown } | null;
+  const existing = await outreachDraftApprovalModel.findOne(query);
+  // Repeating the same approval for the same Gate 1 revision changes nothing,
+  // so a retry after a lost response cannot invalidate a dispatch it began.
+  if (existing && existing.revision && (existing.venueApprovalRevision ?? null) === (docData.venueApprovalRevision ?? null)
+    && sameFingerprints(existing, docData.draftFingerprints as DraftFingerprintItem[])) {
+    return { status: 200, doc: existing };
+  }
+  Object.assign(docData, { revision: crypto.randomUUID() });
   if (existing && existing._id) {
     const updated = await outreachDraftApprovalModel.findByIdAndUpdate(String(existing._id), docData);
     return { status: 200, doc: updated };
@@ -1003,11 +1057,47 @@ export function checkApprovalsChanged(
     return true;
   }
 
+  // A new venue or copy approval for the run invalidates every dispatch checked
+  // against the earlier one (web-jam-back#1299).
+  const revisionOf = (doc: Record<string, unknown>, field: string) => (typeof doc[field] === 'string' ? doc[field] : '');
+  if (revisionOf(dispatch, 'venueApprovalRevision') !== revisionOf(venueApproval, 'revision')
+    || revisionOf(dispatch, 'draftApprovalRevision') !== revisionOf(draftApproval, 'revision')) {
+    return true;
+  }
+
   // The stored set is the approved venues NOT YET PITCHED at preflight, in the
   // request's order — a subset of the approval, not a copy of it — so this is an
-  // order-free membership check: every checked venue must still be approved.
-  const currentApproved = new Set(((venueApproval.venueIds as unknown[]) || []).map((id) => String(id).trim()));
+  // order-free membership check: every checked venue must still be in the run.
+  const currentApproved = new Set(runVenueIds(venueApproval));
   return !storedVenueIds.every((id) => currentApproved.has(id));
+}
+
+// The batch must carry the Gate 1 revision it was reviewed against, and the
+// copy approval must belong to that same revision (web-jam-back#1299). A copy
+// approved under an earlier venue approval never passes, however its text
+// compares. Legacy records with no revision keep the earlier behaviour.
+export function runRevisionError(
+  venueApproval: Record<string, unknown>,
+  draftApproval: Record<string, unknown>,
+  bodyRevision: unknown,
+): { status: number; message: string } | null {
+  const current = typeof venueApproval.revision === 'string' && venueApproval.revision ? venueApproval.revision : null;
+  const claimed = typeof bodyRevision === 'string' && bodyRevision.trim() ? bodyRevision.trim() : null;
+  if (claimed !== current) {
+    return {
+      status: 409,
+      message: `dispatch refused: Gate 1 venue approval for batch '${venueApproval.batchId}' changed since it was read; `
+        + 'read it again and review the drafts again',
+    };
+  }
+  if (current !== null && draftApproval.venueApprovalRevision !== current) {
+    return {
+      status: 403,
+      message: `dispatch refused: Gate 2 copy approval for batch '${venueApproval.batchId}' belongs to an earlier venue approval; `
+        + 'approve the drafts for this run again',
+    };
+  }
+  return null;
 }
 
 export async function getUnsentVenueNames(unsentIds: string[]): Promise<string[]> {
@@ -1746,6 +1836,8 @@ class OutreachController extends Controller {
         draftApprovalId: draftApproval?._id,
         venueApprovalUpdatedAt: venueApproval?.updated_at || venueApproval?.updatedAt || venueApproval?.created_at,
         draftApprovalUpdatedAt: draftApproval?.updated_at || draftApproval?.updatedAt || draftApproval?.created_at,
+        venueApprovalRevision: venueApproval?.revision,
+        draftApprovalRevision: draftApproval?.revision,
         status: 'pending',
         createdBy: resolveActor(req, body),
       });
@@ -2380,10 +2472,18 @@ class OutreachController extends Controller {
   async previewByVenue(req: AuthRequest, res: Response): Promise<unknown> {
     const guardErr = await this.authorize(req, OUTREACH_ANY_CAPS);
     if (guardErr) return res.status(guardErr.status).json({ message: guardErr.message });
-    const q = (req.query || {}) as {
-      venueId?: string; venueIds?: string; templateType?: string; targetDates?: string; targetWeekend?: RawTargetWeekend; bookingPeriod?: string;
-      customIntro?: string; customBody?: string;
+    const { targetWeekend: rawWeekend, ...rest } = (req.query || {}) as {
+      venueId?: string; venueIds?: string; templateType?: string; targetDates?: string; targetWeekend?: unknown;
+      bookingPeriod?: string; customIntro?: string; customBody?: string;
     };
+    // An explicit weekend decides the pitch history; the readable targetDates
+    // label stays the text in the email. A malformed explicit weekend is refused
+    // rather than silently replaced by the label (web-jam-back#1299).
+    const explicitWeekend = rawWeekend === undefined ? undefined : parseTargetWeekend(rawWeekend as RawTargetWeekend | string);
+    if (explicitWeekend === null) {
+      return res.status(400).json({ message: 'targetWeekend must be a date range such as 2027-04-02 to 2027-04-04' });
+    }
+    const q = { ...rest, ...(explicitWeekend ? { targetWeekend: explicitWeekend } : {}) };
 
     // BATCH form: venueIds (plural, comma-separated) → array of preview objects.
     if (q.venueIds) {
@@ -2664,10 +2764,18 @@ class OutreachController extends Controller {
     const body = (req.body || {}) as Record<string, unknown>;
     const vResult = validateVenueIds(body.venueIds);
     if ('error' in vResult) return res.status(400).json({ message: vResult.error });
+    // Omitting activeVenueIds keeps the whole set as the run, as before (web-jam-back#1299).
+    const activeIds = body.activeVenueIds ?? vResult.venueIds;
+    if (!isUniqueSubset(activeIds, vResult.venueIds) || (activeIds as string[]).length === 0) {
+      return res.status(400).json({ message: 'activeVenueIds must be a non-empty unique subset of venueIds' });
+    }
     const renewedIds = body.reapproveVenueIds ?? [];
-    if (!Array.isArray(renewedIds) || new Set(renewedIds).size !== renewedIds.length
-      || renewedIds.some((id) => typeof id !== 'string' || !vResult.venueIds.includes(id))) {
-      return res.status(400).json({ message: 'reapproveVenueIds must be a unique subset of venueIds' });
+    if (!isUniqueSubset(renewedIds, activeIds as string[])) {
+      return res.status(400).json({ message: 'reapproveVenueIds must be a unique subset of activeVenueIds' });
+    }
+    const expected = body.expectedRevision ?? null;
+    if (expected !== null && (typeof expected !== 'string' || !expected.trim())) {
+      return res.status(400).json({ message: 'expectedRevision must be the revision string that was read, or null' });
     }
 
     const bResult = resolveBatchIdentification(body);
@@ -2676,12 +2784,15 @@ class OutreachController extends Controller {
     const approver = resolveApprover(req, body);
     if (!approver) return res.status(400).json({ message: 'approver is required' });
 
-    const docData = buildVenueApprovalDoc(bResult, vResult.venueIds, approver, body);
+    const docData = { ...buildVenueApprovalDoc(bResult, vResult.venueIds, approver, body), activeVenueIds: activeIds };
     try {
-      const { status, doc } = await upsertVenueApproval(docData, renewedIds);
+      const { status, doc } = await upsertVenueApproval(docData, renewedIds as string[], expected === null ? null : expected.trim());
       return res.status(status).json(doc);
     } catch (e) {
-      return res.status(e instanceof VenueApprovalRevisionError ? 400 : 500).json({ message: (e as Error).message });
+      let code = 500;
+      if (e instanceof VenueApprovalRevisionError) code = 400;
+      if (e instanceof VenueApprovalConflictError) code = 409;
+      return res.status(code).json({ message: (e as Error).message });
     }
   }
 
@@ -2707,6 +2818,39 @@ class OutreachController extends Controller {
     }
   }
 
+  // Gate 2 binds copy to the Gate 1 revision it was reviewed against
+  // (web-jam-back#1299). The Gate 1 lookup must succeed: a failed lookup refuses
+  // the write rather than recording copy against an unknown venue approval. A
+  // legacy Gate 1 record with no revision keeps the earlier, unbound behaviour.
+  async bindDraftApprovalToRun(
+    bResult: { batchId: string; weekend?: string },
+    fingerprints: DraftFingerprintItem[],
+    rawRevision: unknown,
+  ): Promise<{ revision: string | null } | { status: number; message: string }> {
+    if (rawRevision !== undefined && rawRevision !== null && (typeof rawRevision !== 'string' || !rawRevision.trim())) {
+      return { status: 400, message: 'venueApprovalRevision must be the Gate 1 revision string that was read' };
+    }
+    const expected = typeof rawRevision === 'string' ? rawRevision.trim() : null;
+    let venueApproval: Record<string, unknown> | null;
+    try {
+      venueApproval = await this.getVenueSetApproval(bResult.batchId, bResult.weekend);
+    } catch (e) {
+      return { status: 500, message: `cannot read the Gate 1 venue approval for batch '${bResult.batchId}': ${(e as Error).message}` };
+    }
+    const current = storedRevision(venueApproval, 'revision');
+    if (current === null && expected === null) return { revision: null };
+    if (!venueApproval) {
+      return { status: 409, message: `no Gate 1 venue approval exists for batch '${bResult.batchId}'; approve the venues first` };
+    }
+    if (current !== expected) return { status: 409, message: venueApprovalConflict(venueApproval).message };
+    const run = new Set(runVenueIds(venueApproval));
+    const outside = fingerprints.filter((item) => !run.has(item.venueId)).map((item) => item.venueId);
+    if (outside.length) {
+      return { status: 400, message: `draftFingerprints name venues outside this run's approved list: ${outside.join(', ')}` };
+    }
+    return { revision: current };
+  }
+
   // POST /outreach/approval/draft-fingerprints (and /approval/gate2) — Gate 2 draft copy approval (#1078).
   async recordDraftApproval(req: AuthRequest, res: Response): Promise<unknown> {
     const guardErr = await this.authorize(req, OUTREACH_SEND_CAPS);
@@ -2721,7 +2865,13 @@ class OutreachController extends Controller {
     const approver = resolveApprover(req, body);
     if (!approver) return res.status(400).json({ message: 'approver is required' });
 
-    const docData = buildDraftApprovalDoc(bResult, fpResult.fingerprints, approver, body);
+    const binding = await this.bindDraftApprovalToRun(bResult, fpResult.fingerprints, body.venueApprovalRevision);
+    if ('status' in binding) return res.status(binding.status).json({ message: binding.message });
+
+    const docData = {
+      ...buildDraftApprovalDoc(bResult, fpResult.fingerprints, approver, body),
+      ...(binding.revision ? { venueApprovalRevision: binding.revision } : {}),
+    };
     try {
       const query = { $or: [{ batchId: bResult.batchId }, ...(bResult.weekend ? [{ weekend: bResult.weekend }] : [])] };
       const { status, doc } = await upsertDraftApproval(query, docData);
@@ -2810,10 +2960,13 @@ class OutreachController extends Controller {
     return model.findLatestOne(query, { createdAt: -1, _id: -1 });
   }
 
+  // requireEligible: the whole-batch check also refuses a venue whose record is
+  // no longer eligible (web-jam-back#1299); a send call skips such a venue instead.
   async verifyVenueRenderedCopy(
     venueId: string,
     expectedFingerprint: string,
     body: BatchBody,
+    requireEligible = false,
   ): Promise<{ ok: true; verified: VerifiedPitchRender } | { ok: false; status: number; message: string; footerError?: string }> {
     const sendBody = {
       targetDates: body.targetDates,
@@ -2823,7 +2976,7 @@ class OutreachController extends Controller {
     };
     const ctx = await this.resolvePitch(
       { venueId, templateType: body.templateType, ...sendBody },
-      { skipDedup: true, requireEligible: false },
+      { skipDedup: true, requireEligible },
     );
     if (ctx.error) {
       if (ctx.error.status === 500) {
@@ -2836,7 +2989,7 @@ class OutreachController extends Controller {
       return {
         ok: false,
         status: 403,
-        message: `dispatch refused: cannot render draft for venue '${venueId}': ${ctx.error.message}`,
+        message: `dispatch refused: cannot render draft for venue '${venueId}' (${ctx.error.venueName || UNKNOWN_VENUE_NAME}): ${ctx.error.message}`,
       };
     }
     const { venue, template, type } = ctx as Required<PitchContext>;
@@ -2875,7 +3028,7 @@ class OutreachController extends Controller {
     try {
       for (const venueId of batchVenueIds) {
         // eslint-disable-next-line no-await-in-loop
-        const renderCheck = await this.verifyVenueRenderedCopy(venueId, approvedFps.get(venueId) || '', body);
+        const renderCheck = await this.verifyVenueRenderedCopy(venueId, approvedFps.get(venueId) || '', body, true);
         if (!renderCheck.ok) {
           if (renderCheck.footerError) {
             footerErrors.push(renderCheck.footerError);
@@ -2959,10 +3112,15 @@ class OutreachController extends Controller {
       };
     }
 
+    const revisionError = runRevisionError(venueApproval, draftApproval, body.venueApprovalRevision);
+    if (revisionError) return { ok: false, ...revisionError };
+
     if (!bResult.tw) {
       return { ok: false, status: 400, message: 'dispatch refused: targetWeekend {start, end} is required to find the venues already pitched' };
     }
-    const approvedVenueIds = ((venueApproval.venueIds as unknown[]) || []).map((id) => String(id).trim());
+    // Only this run's venues form the batch; historical venues outside it can
+    // neither refuse the batch nor join it (web-jam-back#1299).
+    const approvedVenueIds = runVenueIds(venueApproval);
     let states: Map<string, PitchEligibility>;
     try {
       states = await this.pitchStatesForWeekend(approvedVenueIds, bResult.tw);

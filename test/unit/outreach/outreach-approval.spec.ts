@@ -146,7 +146,7 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
       const existingId = oid();
       const vId = oid();
       vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValue({ _id: existingId, batchId: 'batch-oct-16', venueIds: [vId] });
-      (venueApprovalModel as any).findByIdAndUpdate = vi.fn((id, update) => Promise.resolve({ _id: id, ...update }));
+      (venueApprovalModel as any).findOneAndUpdate = vi.fn((query, update) => Promise.resolve({ _id: query._id, ...update }));
 
       const req: any = {
         user: oid(),
@@ -160,7 +160,10 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
       expect(status).toBe(200);
       expect(payload._id).toBe(existingId);
       expect(payload.venueIds).toEqual([vId]);
-      expect(venueApprovalModel.findByIdAndUpdate).toHaveBeenCalledWith(existingId, expect.any(Object));
+      // A legacy record has no revision: the write is conditional on it still having none.
+      expect(venueApprovalModel.findOneAndUpdate).toHaveBeenCalledWith({ _id: existingId, revision: null }, expect.any(Object));
+      expect(payload.revision).toEqual(expect.any(String));
+      expect(payload.previousRevision).toBeNull();
     });
 
     it('derives batchId from targetWeekend when batchId is not explicitly given', async () => {
@@ -239,6 +242,11 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
   });
 
   describe('Gate 2: recordDraftApproval (POST /outreach/approval/draft-fingerprints)', () => {
+    // No Gate 1 record: the copy approval is recorded unbound, as before #1299.
+    beforeEach(() => {
+      (venueApprovalModel as any).findOne = vi.fn(() => Promise.resolve(null));
+    });
+
     it('rejects unauthenticated requests (401)', async () => {
       (userModel as any).findById = vi.fn(() => Promise.resolve(null));
       const req: any = { user: oid(), body: { batchId: 'b1', draftFingerprints: [{ venueId: oid(), fingerprint: 'fp' }] } };
@@ -806,10 +814,11 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
         // eligibility gate and the #923 dedup guard for every approved batch,
         // because verification resolves with { skipDedup: true,
         // requireEligible: false }. The correct contract is TWO resolves: the
-        // unguarded verification render, then a fully-guarded resolve in the
-        // send loop.
+        // verification render, then a fully-guarded resolve in the send loop.
+        // Since #1299 the whole-batch verification also rechecks the venue
+        // record's eligibility, so a venue that dropped out refuses the batch.
         expect(resolvePitchSpy).toHaveBeenCalledTimes(2);
-        expect(resolvePitchSpy.mock.calls[0][1]).toEqual({ skipDedup: true, requireEligible: false });
+        expect(resolvePitchSpy.mock.calls[0][1]).toEqual({ skipDedup: true, requireEligible: true });
         // Production sendability defaults apply, with the per-venue Gate 1 time.
         expect(resolvePitchSpy.mock.calls[1][1]).toEqual({ approvedAt: null });
         // performSend was called with preRendered argument

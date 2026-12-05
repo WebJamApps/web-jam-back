@@ -102,6 +102,9 @@ const outreachDispatchSchema = new Schema({
     type: Date,
     required: false,
   },
+  // The approval revisions this dispatch was checked against (web-jam-back#1299).
+  venueApprovalRevision: { type: String, required: false, trim: true },
+  draftApprovalRevision: { type: String, required: false, trim: true },
   status: {
     type: String,
     enum: ['pending', 'in_progress', 'completed', 'aborted'],
