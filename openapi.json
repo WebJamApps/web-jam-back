@@ -4003,7 +4003,7 @@
         ],
         "operationId": "preflightOutreachBatch",
         "summary": "Check a whole batch and store a dispatch record",
-        "description": "Sends nothing. Requires a Gate 1 venue-set approval and a Gate 2 draft fingerprint approval for the batch; the venues listed must be exactly the approved venues due a pitch, and each rendered draft must match its approved fingerprint. On success the send parameters are stored under a new dispatchId for POST /outreach/batch. Give targetWeekend as an object here: the string form cannot be stored and answers 500. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Sends nothing. Requires a Gate 1 venue-set approval and a Gate 2 draft fingerprint approval for the batch; the venues listed must be exactly the venues in this run's activeVenueIds (all of venueIds on an older approval) due a pitch, each must still be eligible, and each rendered draft must match its approved fingerprint. When the Gate 1 approval carries a revision, venueApprovalRevision must match it and the Gate 2 approval must belong to it. A later Gate 1 or Gate 2 approval ends the stored dispatch. On success the send parameters are stored under a new dispatchId for POST /outreach/batch. Give targetWeekend as an object here: the string form cannot be stored and answers 500. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -4048,7 +4048,17 @@
             "$ref": "#/components/responses/OutreachUnauthorized"
           },
           "403": {
-            "description": "The caller lacks the capability, or \"dispatch refused: ...\": an approval is missing or does not match the batch, a draft cannot be rendered or does not match its fingerprint, or a footer photo is missing. Nothing is stored.",
+            "description": "The caller lacks the capability, or \"dispatch refused: ...\": an approval is missing or does not match the batch, the copy approval belongs to an earlier venue approval, a venue is no longer eligible, a draft cannot be rendered or does not match its fingerprint, or a footer photo is missing. Nothing is stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "\"dispatch refused: ...\": the Gate 1 approval changed since the revision given was read. Read it again and review the drafts again. Nothing is stored.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4077,7 +4087,7 @@
         ],
         "operationId": "sendOutreachBatch",
         "summary": "Send an approved batch",
-        "description": "Two body forms. With dispatchId (from the preflight) every send parameter comes from the stored dispatch record and any other body field except actor is ignored; the call stops starting new sends after 12 seconds and reports how many venues remain, so call it again until remaining is 0. Without dispatchId the body carries the batch itself, which must pass the same Gate 1 and Gate 2 checks as the preflight, and each venue is checked and sent in turn. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Two body forms. With dispatchId (from the preflight) every send parameter comes from the stored dispatch record and any other body field except actor is ignored; the call stops starting new sends after 12 seconds and reports how many venues remain, so call it again until remaining is 0. Without dispatchId the body carries the batch itself, which must pass the same Gate 1, Gate 2, revision and eligibility checks as the preflight, and each venue is checked and sent in turn. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -4147,6 +4157,16 @@
           },
           "404": {
             "description": "\"dispatch refused: unknown dispatchId '...'\"",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Without dispatchId: the Gate 1 approval changed since the revision given was read. Nothing is sent.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4361,7 +4381,7 @@
             "name": "targetWeekend",
             "in": "query",
             "required": false,
-            "description": "Target weekend as one string, for example \"2026-10-16 to 2026-10-18\". Bracketed names such as targetWeekend[start] are not read.",
+            "description": "Target weekend as one string, for example \"2027-04-02 to 2027-04-04\". It decides the venue's pitch history, and so which template is used, while targetDates stays the date text in the email. A value that is not a valid range answers 400. Bracketed names such as targetWeekend[start] are not read.",
             "schema": {
               "type": "string"
             }
@@ -4416,7 +4436,7 @@
             }
           },
           "400": {
-            "description": "A footer photo is missing, or, in the single-venue form, venueId is invalid, the venue is missing, archived or has no valid primary email, or no active template exists.",
+            "description": "targetWeekend is not a valid date range, a footer photo is missing, or, in the single-venue form, venueId is invalid, the venue is missing, archived or has no valid primary email, or no active template exists.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4907,7 +4927,7 @@
         ],
         "operationId": "recordVenueSetApproval",
         "summary": "Record the Gate 1 venue-set approval",
-        "description": "Replaces the approval with the same batchId, or else the latest one for the same weekend, otherwise creates one. A venue set may only be widened. Carried-over venues keep their approval time unless named in reapproveVenueIds. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Records the venues for the weekend, replacing the approval with the same batchId, or else the latest one for the same weekend, otherwise creating one. The write is conditional: expectedRevision must name the stored revision, and a stored approval that changed since it was read answers 409. Repeating the same request after a lost response returns the approval it wrote. Each write returns a new revision. A venue set may only be widened; activeVenueIds names this run's venues within it. New venues and those in reapproveVenueIds are stamped with this approval's time. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -4929,7 +4949,7 @@
         },
         "responses": {
           "200": {
-            "description": "The replaced approval.",
+            "description": "The replaced approval, or the approval this same request already wrote.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4949,7 +4969,7 @@
             }
           },
           "400": {
-            "description": "venueIds or reapproveVenueIds is invalid, the batch is not identified, or a carried-over venue was removed.",
+            "description": "venueIds, activeVenueIds, reapproveVenueIds or expectedRevision is invalid, the batch is not identified, or a carried-over venue was removed.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4964,8 +4984,25 @@
           "403": {
             "$ref": "#/components/responses/OutreachForbidden"
           },
+          "409": {
+            "description": "The stored approval changed since it was read, or no longer exists. Read it again and approve again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "500": {
-            "$ref": "#/components/responses/ServerError"
+            "description": "The stored approval could not be read or written. Nothing is recorded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
           }
         }
       },
@@ -5130,7 +5167,7 @@
         ],
         "operationId": "recordGate1Approval",
         "summary": "Record the Gate 1 venue-set approval",
-        "description": "Replaces the approval with the same batchId, or else the latest one for the same weekend, otherwise creates one. A venue set may only be widened. Carried-over venues keep their approval time unless named in reapproveVenueIds. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Records the venues for the weekend, replacing the approval with the same batchId, or else the latest one for the same weekend, otherwise creating one. The write is conditional: expectedRevision must name the stored revision, and a stored approval that changed since it was read answers 409. Repeating the same request after a lost response returns the approval it wrote. Each write returns a new revision. A venue set may only be widened; activeVenueIds names this run's venues within it. New venues and those in reapproveVenueIds are stamped with this approval's time. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -5152,7 +5189,7 @@
         },
         "responses": {
           "200": {
-            "description": "The replaced approval.",
+            "description": "The replaced approval, or the approval this same request already wrote.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5172,7 +5209,7 @@
             }
           },
           "400": {
-            "description": "venueIds or reapproveVenueIds is invalid, the batch is not identified, or a carried-over venue was removed.",
+            "description": "venueIds, activeVenueIds, reapproveVenueIds or expectedRevision is invalid, the batch is not identified, or a carried-over venue was removed.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5187,8 +5224,25 @@
           "403": {
             "$ref": "#/components/responses/OutreachForbidden"
           },
+          "409": {
+            "description": "The stored approval changed since it was read, or no longer exists. Read it again and approve again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "500": {
-            "$ref": "#/components/responses/ServerError"
+            "description": "The stored approval could not be read or written. Nothing is recorded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
           }
         }
       },
@@ -5353,7 +5407,7 @@
         ],
         "operationId": "recordDraftFingerprintsApproval",
         "summary": "Record the Gate 2 draft fingerprint approval",
-        "description": "Replaces an approval with the same batchId or weekend, otherwise creates one. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Records the fingerprints of every reviewed email for the batch, replacing the approval with the same batchId or weekend, otherwise creating one. Once the Gate 1 approval carries a revision, venueApprovalRevision must match it and every fingerprint must name a venue in that run's activeVenueIds. A new copy approval replaces the earlier fingerprints and gets a new revision, which ends any dispatch checked against the earlier one; repeating the same fingerprints for the same Gate 1 revision changes nothing. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -5375,7 +5429,7 @@
         },
         "responses": {
           "200": {
-            "description": "The replaced approval.",
+            "description": "The replaced approval, or the unchanged approval when the same fingerprints were approved again.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5395,7 +5449,7 @@
             }
           },
           "400": {
-            "description": "The fingerprints are missing or invalid, or the batch is not identified.",
+            "description": "The fingerprints or venueApprovalRevision are missing or invalid, a fingerprint names a venue outside the run, or the batch is not identified.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5410,8 +5464,25 @@
           "403": {
             "$ref": "#/components/responses/OutreachForbidden"
           },
+          "409": {
+            "description": "There is no Gate 1 approval for the revision given, or the Gate 1 approval changed since it was read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "500": {
-            "$ref": "#/components/responses/ServerError"
+            "description": "The Gate 1 approval could not be read, or the approval could not be stored. Nothing is recorded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
           }
         }
       },
@@ -5576,7 +5647,7 @@
         ],
         "operationId": "recordGate2Approval",
         "summary": "Record the Gate 2 draft fingerprint approval",
-        "description": "Replaces an approval with the same batchId or weekend, otherwise creates one. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Records the fingerprints of every reviewed email for the batch, replacing the approval with the same batchId or weekend, otherwise creating one. Once the Gate 1 approval carries a revision, venueApprovalRevision must match it and every fingerprint must name a venue in that run's activeVenueIds. A new copy approval replaces the earlier fingerprints and gets a new revision, which ends any dispatch checked against the earlier one; repeating the same fingerprints for the same Gate 1 revision changes nothing. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -5598,7 +5669,7 @@
         },
         "responses": {
           "200": {
-            "description": "The replaced approval.",
+            "description": "The replaced approval, or the unchanged approval when the same fingerprints were approved again.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5618,7 +5689,7 @@
             }
           },
           "400": {
-            "description": "The fingerprints are missing or invalid, or the batch is not identified.",
+            "description": "The fingerprints or venueApprovalRevision are missing or invalid, a fingerprint names a venue outside the run, or the batch is not identified.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5633,8 +5704,25 @@
           "403": {
             "$ref": "#/components/responses/OutreachForbidden"
           },
+          "409": {
+            "description": "There is no Gate 1 approval for the revision given, or the Gate 1 approval changed since it was read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "500": {
-            "$ref": "#/components/responses/ServerError"
+            "description": "The Gate 1 approval could not be read, or the approval could not be stored. Nothing is recorded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
           }
         }
       },
@@ -9493,6 +9581,10 @@
                     }
                   }
                 }
+              },
+              "venueApprovalRevision": {
+                "type": "string",
+                "description": "The Gate 1 revision the batch was reviewed against. Required once the Gate 1 approval carries a revision."
               }
             }
           }
@@ -9876,7 +9968,8 @@
             "minItems": 1,
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Every venue in the weekend's approval: the stored set together with this run's selection. The set may only be widened."
           },
           "reapproveVenueIds": {
             "type": "array",
@@ -9884,7 +9977,23 @@
             "items": {
               "type": "string"
             },
-            "description": "A subset of venueIds to approve afresh."
+            "description": "A subset of activeVenueIds to approve afresh, such as a stored venue due a repeat pitch. Every other carried-over venue keeps its earlier approval time, or none on an older record."
+          },
+          "activeVenueIds": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            },
+            "description": "The venues approved for this run, a subset of venueIds. Only these form a batch. Defaults to venueIds."
+          },
+          "expectedRevision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The revision read from the stored approval. Omit or send null when the read found no approval, or one with no revision."
           }
         },
         "anyOf": [
@@ -9974,6 +10083,10 @@
           },
           "fingerprints": {
             "$ref": "#/components/schemas/OutreachDraftFingerprintsValue"
+          },
+          "venueApprovalRevision": {
+            "type": "string",
+            "description": "The Gate 1 revision the drafts were reviewed against. Required once the Gate 1 approval carries a revision."
           }
         },
         "allOf": [
@@ -10074,6 +10187,24 @@
                 }
               }
             }
+          },
+          "activeVenueIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The venues approved for this run. Absent on an older record, whose whole venueIds set is the run."
+          },
+          "revision": {
+            "type": "string",
+            "description": "Server-generated on every write. Carry it into the Gate 2 approval and the preflight."
+          },
+          "previousRevision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The revision this write replaced."
           }
         }
       },
@@ -10124,6 +10255,14 @@
             "items": {
               "$ref": "#/components/schemas/OutreachDraftFingerprint"
             }
+          },
+          "revision": {
+            "type": "string",
+            "description": "Server-generated whenever the approved copy changes."
+          },
+          "venueApprovalRevision": {
+            "type": "string",
+            "description": "The Gate 1 revision this copy belongs to."
           }
         }
       },

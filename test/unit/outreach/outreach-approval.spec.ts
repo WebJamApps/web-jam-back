@@ -146,7 +146,9 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
       const existingId = oid();
       const vId = oid();
       vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValue({ _id: existingId, batchId: 'batch-oct-16', venueIds: [vId] });
-      (venueApprovalModel as any).findOneAndUpdate = vi.fn((query, update) => Promise.resolve({ _id: query._id, ...update }));
+      vi.spyOn(venueApprovalModel, 'findOneAndUpdate').mockImplementation(async (query, update) => ({
+        _id: (query as { _id: string })._id, ...(update as Record<string, unknown>),
+      }));
 
       const req: any = {
         user: oid(),
@@ -244,7 +246,7 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
   describe('Gate 2: recordDraftApproval (POST /outreach/approval/draft-fingerprints)', () => {
     // No Gate 1 record: the copy approval is recorded unbound, as before #1299.
     beforeEach(() => {
-      (venueApprovalModel as any).findOne = vi.fn(() => Promise.resolve(null));
+      (venueApprovalModel as unknown as { findOne: ReturnType<typeof vi.fn> }).findOne = vi.fn(() => Promise.resolve(null));
     });
 
     it('rejects unauthenticated requests (401)', async () => {
