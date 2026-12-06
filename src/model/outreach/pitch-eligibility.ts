@@ -68,3 +68,10 @@ export function dueFromApproval(state: PitchEligibility, approvedAt: unknown): b
   const time = timestamp(approvedAt);
   return time !== null && time > state.lastPitchAt;
 }
+
+// Pitched at or after its Gate 1 approval: delivered under that approval, which
+// is how a resumed run leaves a venue no longer due (web-jam-back#1299).
+export function pitchedSinceApproval(state: PitchEligibility, approvedAt: unknown): boolean {
+  const time = timestamp(approvedAt);
+  return time !== null && state.lastPitchAt !== null && state.lastPitchAt >= time;
+}
