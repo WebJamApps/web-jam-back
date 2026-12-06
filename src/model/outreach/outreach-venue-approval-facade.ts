@@ -1,8 +1,37 @@
+import crypto from 'crypto';
 import Model from '../../lib/facade.js';
 import outreachVenueApprovalSchema from './outreach-venue-approval-schema.js';
 import { venueApprovalTime } from './pitch-eligibility.js';
 
 export class VenueApprovalRevisionError extends Error {}
+
+// A write against a revision other than the stored one (web-jam-back#1299).
+export class VenueApprovalConflictError extends Error {}
+
+// The venues approved for the current run. A legacy record has no
+// activeVenueIds, so its whole venue set stays the run, as before.
+export function runVenueIds(approval: Record<string, unknown>): string[] {
+  const ids = Array.isArray(approval.activeVenueIds) ? approval.activeVenueIds : approval.venueIds;
+  return (Array.isArray(ids) ? ids : []).map((id) => String(id).trim());
+}
+
+// Identifies a Gate 1 request, so the same request repeated after a lost
+// response is recognised and answered with the record it already wrote.
+export function venueApprovalRequestHash(docData: Record<string, unknown>, renewedIds: string[]): string {
+  const sorted = (ids: unknown) => (Array.isArray(ids) ? ids.map(String).sort() : []);
+  const tw = docData.targetWeekend as { start?: Date; end?: Date } | undefined;
+  const key = JSON.stringify({
+    batchId: docData.batchId,
+    weekend: docData.weekend ?? null,
+    targetWeekend: tw ? [tw.start?.toISOString(), tw.end?.toISOString()] : null,
+    approver: docData.approver,
+    venueIds: sorted(docData.venueIds),
+    activeVenueIds: sorted(docData.activeVenueIds),
+    reapproveVenueIds: sorted(renewedIds),
+    revisionRequired: docData.revisionRequired === true,
+  });
+  return crypto.createHash('sha256').update(key, 'utf8').digest('hex');
+}
 
 export function preserveVenueApprovalTimes(
   venueIds: string[],

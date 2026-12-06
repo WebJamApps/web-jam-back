@@ -569,7 +569,7 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
         expect(status).toBe(403);
         expect(payload.message).toContain('approval records changed since preflight check');
         expect(payload.unsentVenues).toEqual(['Venue Alpha', 'Venue Beta']);
-        expect(updateSpy).toHaveBeenCalledWith({ dispatchId: 'disp-1' }, { $set: { status: 'aborted' } });
+        expect(updateSpy).toHaveBeenCalledWith({ dispatchId: 'disp-1' }, { $set: { status: 'aborted', abortReason: 'approval records changed since preflight check' } });
         expect(sendMail).not.toHaveBeenCalled();
       });
 
