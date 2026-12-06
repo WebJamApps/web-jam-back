@@ -37,6 +37,9 @@ const outreachVenueApprovalSchema = new Schema({
   revision: { type: String, required: false, trim: true },
   previousRevision: { type: String, required: false, trim: true },
   requestHash: { type: String, required: false, trim: true },
+  // Set when the write carried expectedRevision: a run opened by a client that
+  // tracks revisions, whose copy and batches must then name the revision.
+  revisionRequired: { type: Boolean, required: false },
 }, options);
 indexCreateKey(outreachVenueApprovalSchema);
 

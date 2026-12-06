@@ -46,15 +46,16 @@ export const baseApprovalFields = {
     required: false,
     default: () => ({}),
   },
-  // Set once, when a record is created, from its batch or weekend identity, and
-  // unique among records that carry it, so two requests that both find no
-  // approval cannot both create one (web-jam-back#1299). Legacy records lack it.
-  createKey: {
-    type: String,
-    required: false,
+  // Set once, when a record is created, to every identity a lookup resolves to
+  // it by (its batch and, when it has one, its weekend). Each key is unique
+  // across records, so two requests that both find no approval cannot both
+  // create one, whatever shape each used (web-jam-back#1299). Legacy records lack it.
+  createKeys: {
+    type: [String],
+    default: undefined,
   },
 };
 
 export function indexCreateKey(schema: { index: (fields: Record<string, 1>, options: Record<string, unknown>) => unknown }): void {
-  schema.index({ createKey: 1 }, { unique: true, partialFilterExpression: { createKey: { $type: 'string' } } });
+  schema.index({ createKeys: 1 }, { unique: true, partialFilterExpression: { createKeys: { $exists: true } } });
 }

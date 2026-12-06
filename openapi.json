@@ -4087,7 +4087,7 @@
         ],
         "operationId": "sendOutreachBatch",
         "summary": "Send an approved batch",
-        "description": "Two body forms. With dispatchId (from the preflight) every send parameter comes from the stored dispatch record and any other body field except actor is ignored; the call stops starting new sends after 12 seconds and reports how many venues remain, so call it again until remaining is 0. Both approvals are read again after the drafts are re-rendered and before the first email is sent, so a dispatch whose approval changed in between sends nothing. Without dispatchId the body carries the batch itself, which must pass the same Gate 1, Gate 2, revision and eligibility checks as the preflight, and each venue is checked and sent in turn. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Two body forms. With dispatchId (from the preflight) every send parameter comes from the stored dispatch record and any other body field except actor is ignored; the call stops starting new sends after 12 seconds and reports how many venues remain, so call it again until remaining is 0. Both approvals are read again immediately before each email is handed to the mailer, after its venue is resolved, so a dispatch whose approval changed sends nothing more, ends, and names the venues left unsent. Without dispatchId the body carries the batch itself, which must pass the same Gate 1, Gate 2, revision and eligibility checks as the preflight, and each venue is checked and sent in turn. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -4381,7 +4381,7 @@
             "name": "targetWeekend",
             "in": "query",
             "required": false,
-            "description": "Target weekend as one string, for example \"2027-04-02 to 2027-04-04\". It decides the venue's pitch history, and so which template is used, while targetDates stays the date text in the email. A value that is not a valid range answers 400. Bracketed names such as targetWeekend[start] are not read.",
+            "description": "Target weekend as one string, for example \"2027-04-02 to 2027-04-04\". It decides the venue's pitch history, and so which template is used, while targetDates stays the date text in the email. Both dates must be real calendar days written as YYYY-MM-DD: any other value, such as \"February 30, 2027 to March 4, 2027\" or \"2027-02-30 to 2027-03-04\", answers 400. Bracketed names such as targetWeekend[start] are not read.",
             "schema": {
               "type": "string"
             }
@@ -4927,7 +4927,7 @@
         ],
         "operationId": "recordVenueSetApproval",
         "summary": "Record the Gate 1 venue-set approval",
-        "description": "Records the venues for the weekend, replacing the approval with the same batchId, or else the latest one for the same weekend, otherwise creating one. The write is conditional: expectedRevision must name the stored revision, and a stored approval that changed since it was read answers 409. Repeating the same request after a lost response returns the approval it wrote. Two requests that both find no approval create only one: the same request answers with it, and a different one answers 409. Each write returns a new revision. A venue set may only be widened; activeVenueIds names this run's venues within it. New venues and those in reapproveVenueIds are stamped with this approval's time. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Records the venues for the weekend, replacing the approval with the same batchId, or else the latest one for the same weekend, otherwise creating one. The write is conditional: expectedRevision must name the stored revision, and a stored approval that changed since it was read answers 409. Repeating the same request after a lost response returns the approval it wrote. Two requests that both find no approval create only one, whether or not each names the weekend: the same request answers with it, and a different one answers 409. Each write returns a new revision. A venue set may only be widened; activeVenueIds names this run's venues within it. New venues and those in reapproveVenueIds are stamped with this approval's time. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -5167,7 +5167,7 @@
         ],
         "operationId": "recordGate1Approval",
         "summary": "Record the Gate 1 venue-set approval",
-        "description": "Records the venues for the weekend, replacing the approval with the same batchId, or else the latest one for the same weekend, otherwise creating one. The write is conditional: expectedRevision must name the stored revision, and a stored approval that changed since it was read answers 409. Repeating the same request after a lost response returns the approval it wrote. Two requests that both find no approval create only one: the same request answers with it, and a different one answers 409. Each write returns a new revision. A venue set may only be widened; activeVenueIds names this run's venues within it. New venues and those in reapproveVenueIds are stamped with this approval's time. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Records the venues for the weekend, replacing the approval with the same batchId, or else the latest one for the same weekend, otherwise creating one. The write is conditional: expectedRevision must name the stored revision, and a stored approval that changed since it was read answers 409. Repeating the same request after a lost response returns the approval it wrote. Two requests that both find no approval create only one, whether or not each names the weekend: the same request answers with it, and a different one answers 409. Each write returns a new revision. A venue set may only be widened; activeVenueIds names this run's venues within it. New venues and those in reapproveVenueIds are stamped with this approval's time. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -5407,7 +5407,7 @@
         ],
         "operationId": "recordDraftFingerprintsApproval",
         "summary": "Record the Gate 2 draft fingerprint approval",
-        "description": "Records the fingerprints of every reviewed email for the batch, replacing the approval with the same batchId or weekend, otherwise creating one. Once the Gate 1 approval carries a revision, venueApprovalRevision must match it and every fingerprint must name a venue in that run's activeVenueIds. A new copy approval replaces the earlier fingerprints and gets a new revision, which ends any dispatch checked against the earlier one; repeating the same fingerprints for the same Gate 1 revision changes nothing. The write is conditional on the copy it replaces and on the Gate 1 revision still being the one given, so copy reviewed against a replaced Gate 1 approval never replaces newer copy, and identical concurrent approvals answer with one revision. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Records the fingerprints of every reviewed email for the batch, replacing the approval with the same batchId or weekend, otherwise creating one. Once the Gate 1 approval carries a revision, venueApprovalRevision must match it and every fingerprint must name a venue in that run's activeVenueIds. A new copy approval replaces the earlier fingerprints and gets a new revision, which ends any dispatch checked against the earlier one; repeating the same fingerprints for the same Gate 1 revision changes nothing. The write is conditional on the copy it replaces, and the Gate 1 revision is checked before it, including for a repeated approval, and again after it, so copy reviewed against a replaced Gate 1 approval answers 409 and never replaces newer copy, and identical concurrent approvals answer with one revision. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -5647,7 +5647,7 @@
         ],
         "operationId": "recordGate2Approval",
         "summary": "Record the Gate 2 draft fingerprint approval",
-        "description": "Records the fingerprints of every reviewed email for the batch, replacing the approval with the same batchId or weekend, otherwise creating one. Once the Gate 1 approval carries a revision, venueApprovalRevision must match it and every fingerprint must name a venue in that run's activeVenueIds. A new copy approval replaces the earlier fingerprints and gets a new revision, which ends any dispatch checked against the earlier one; repeating the same fingerprints for the same Gate 1 revision changes nothing. The write is conditional on the copy it replaces and on the Gate 1 revision still being the one given, so copy reviewed against a replaced Gate 1 approval never replaces newer copy, and identical concurrent approvals answer with one revision. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Records the fingerprints of every reviewed email for the batch, replacing the approval with the same batchId or weekend, otherwise creating one. Once the Gate 1 approval carries a revision, venueApprovalRevision must match it and every fingerprint must name a venue in that run's activeVenueIds. A new copy approval replaces the earlier fingerprints and gets a new revision, which ends any dispatch checked against the earlier one; repeating the same fingerprints for the same Gate 1 revision changes nothing. The write is conditional on the copy it replaces, and the Gate 1 revision is checked before it, including for a repeated approval, and again after it, so copy reviewed against a replaced Gate 1 approval answers 409 and never replaces newer copy, and identical concurrent approvals answer with one revision. approver defaults to actor, then to the caller's user id. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -9584,7 +9584,7 @@
               },
               "venueApprovalRevision": {
                 "type": "string",
-                "description": "The Gate 1 revision the batch was reviewed against. Once the Gate 1 approval carries a revision, a different value or null answers 409. Until both booking clients send it, a batch that omits it is checked by the Gate 2 approval's binding to the current revision alone."
+                "description": "The Gate 1 revision the batch was reviewed against. Once the Gate 1 approval carries a revision, a different value or null answers 409. It may be omitted only for a run whose Gate 1 approval was written without expectedRevision, by a client released before revisions; such a batch is checked by the Gate 2 approval's binding to the current revision alone. Omitting it otherwise answers 400."
               }
             }
           }
@@ -9993,7 +9993,7 @@
               "string",
               "null"
             ],
-            "description": "The revision read from the stored approval, or null when the read found no approval, or one with no revision. Until both booking clients send it, a request that omits it is written conditionally on the revision the server reads."
+            "description": "The revision read from the stored approval, or null when the read found no approval, or one with no revision. Until both booking clients send it, a request that omits it is written conditionally on the revision the server reads, and the run it opens accepts copy and batches that omit venueApprovalRevision. A run opened with expectedRevision, even null, requires venueApprovalRevision on every later Gate 2, preflight and batch request."
           }
         },
         "anyOf": [
@@ -10086,7 +10086,7 @@
           },
           "venueApprovalRevision": {
             "type": "string",
-            "description": "The Gate 1 revision the drafts were reviewed against. Once the Gate 1 approval carries a revision, a different value or null answers 409. Until both booking clients send it, copy that omits it is bound to the current Gate 1 revision."
+            "description": "The Gate 1 revision the drafts were reviewed against. Once the Gate 1 approval carries a revision, a different value or null answers 409. It may be omitted only for a run whose Gate 1 approval was written without expectedRevision, by a client released before revisions; such copy is bound to the current Gate 1 revision. Omitting it otherwise answers 400."
           }
         },
         "allOf": [

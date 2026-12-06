@@ -143,6 +143,28 @@ describe('concurrent approvals on the real routes converge on one record (web-ja
     expect(await venueApprovalModel.find({ batchId: ids.batchId })).toHaveLength(1);
   });
 
+  it('first Gate 1 writes for one batch, with and without a weekend, create one approval', async () => {
+    const { batchId } = fresh();
+    const replies = await Promise.all([
+      post('/outreach/approval/gate1', { batchId, weekend: `${batchId}-weekend`, approver: 'Josh', venueIds: venueIds.slice(0, 2), expectedRevision: null }),
+      post('/outreach/approval/gate1', { batchId, approver: 'Josh', venueIds: venueIds.slice(0, 2), expectedRevision: null }),
+    ]);
+    expect(replies.map((res) => res.status).sort()).toEqual([201, 409]);
+    expect(await venueApprovalModel.find({ batchId })).toHaveLength(1);
+  });
+
+  it('first Gate 2 writes for one batch, with and without a weekend, create one copy approval', async () => {
+    const ids = fresh();
+    const gate1 = await post('/outreach/approval/gate1', { ...ids, venueIds: venueIds.slice(0, 1), expectedRevision: null });
+    const copy = { venueApprovalRevision: gate1.body.revision, draftFingerprints: [{ venueId: venueIds[0], fingerprint: 'mixed-copy' }] };
+    const replies = await Promise.all([
+      post('/outreach/approval/gate2', { ...ids, ...copy }),
+      post('/outreach/approval/gate2', { batchId: ids.batchId, approver: 'Josh', ...copy }),
+    ]);
+    expect(replies.every((res) => [200, 201].includes(res.status))).toBe(true);
+    expect(await draftApprovalModel.find({ batchId: ids.batchId })).toHaveLength(1);
+  });
+
   it('two identical first Gate 2 writes create one copy approval with one revision', async () => {
     const ids = fresh();
     const gate1 = await post('/outreach/approval/gate1', { ...ids, venueIds: venueIds.slice(0, 1), expectedRevision: null });

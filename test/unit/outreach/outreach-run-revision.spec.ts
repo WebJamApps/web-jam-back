@@ -7,7 +7,7 @@ const sendMail = vi.fn(() => Promise.resolve({ messageId: 'fake-transport' }));
 vi.mock('#src/lib/mailer.js', () => ({ sendMail, default: { sendMail } }));
 
 const {
-  default: controller, checkApprovalsChanged, parseCalendarDate, parseTargetWeekend, runRevisionError,
+  default: controller, checkApprovalsChanged, parseCalendarDate, parseExplicitWeekend, parseTargetWeekend, runRevisionError,
 } = await import('#src/model/outreach/outreach-controller.js');
 const { default: userModel } = await import('#src/model/user/user-facade.js');
 const { default: venueModel } = await import('#src/model/venue/venue-facade.js');
@@ -89,7 +89,7 @@ describe('Gate 1 from a client released before run revisions', () => {
     const update = vi.spyOn(venueApprovalModel, 'findOneAndUpdate').mockImplementation(async (_query, doc) => ({ _id: 'v', ...(doc as Doc) }));
     const result = await invoke('recordVenueApproval', { ...run, approver: 'Josh', venueIds: ids });
     expect(result.status).toBe(200);
-    expect(update).toHaveBeenCalledWith({ _id: 'v', revision: 'r1' }, expect.objectContaining({ previousRevision: 'r1' }));
+    expect(update).toHaveBeenCalledWith({ _id: 'v', revision: 'r1' }, expect.objectContaining({ previousRevision: 'r1', revisionRequired: false }));
     expect(result.payload.revision).not.toBe('r1');
   });
 });
@@ -107,7 +107,9 @@ describe('Gate 1 when two requests both find no approval', () => {
   it('creates with a key unique to the batch or weekend', async () => {
     const create = vi.spyOn(venueApprovalModel, 'create').mockImplementation(async (doc) => ({ _id: oid(), ...doc }) as never);
     expect((await invoke('recordVenueApproval', body)).status).toBe(201);
-    expect(create).toHaveBeenCalledWith(expect.objectContaining({ createKey: 'weekend:2027-04-02-to-2027-04-04' }));
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      createKeys: ['batch:april', 'weekend:2027-04-02-to-2027-04-04'], revisionRequired: true,
+    }));
   });
 
   it('answers the losing identical request with the winner (200)', async () => {
@@ -215,7 +217,45 @@ describe('Gate 2 binding to the run', () => {
     const create = vi.spyOn(draftApprovalModel, 'create').mockImplementation(async (doc) => ({ _id: 'd', ...doc }) as never);
     const result = await invoke('recordDraftApproval', body);
     expect(result.status).toBe(201);
-    expect(create).toHaveBeenCalledWith(expect.objectContaining({ venueApprovalRevision: 'r1', createKey: 'weekend:2027-04-02-to-2027-04-04' }));
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      venueApprovalRevision: 'r1', createKeys: ['batch:april', 'weekend:2027-04-02-to-2027-04-04'],
+    }));
+  });
+
+  it('refuses (400) copy that omits the revision for a run opened by a client that sends revisions', async () => {
+    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValue({
+      _id: oid(), batchId: 'april', venueIds: [venueId], revision: 'r1', revisionRequired: true,
+    });
+    const write = vi.spyOn(draftApprovalModel, 'findOne');
+    const result = await invoke('recordDraftApproval', body);
+    expect(result.status).toBe(400);
+    expect(result.payload.message).toContain('venueApprovalRevision is required');
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('refuses (409) a repeated approval once Gate 1 has moved on, instead of reporting the old copy current', async () => {
+    vi.spyOn(venueApprovalModel, 'findOne')
+      .mockResolvedValueOnce({ _id: 'v', batchId: 'april', venueIds: [venueId], revision: 'r1' })
+      .mockResolvedValue({ _id: 'v', batchId: 'april', venueIds: [venueId], revision: 'r2' });
+    vi.spyOn(draftApprovalModel, 'findOne').mockResolvedValue({
+      _id: 'd', batchId: 'april', revision: 'd1', venueApprovalRevision: 'r1', draftFingerprints: [{ venueId, fingerprint: 'fp' }],
+    });
+    const result = await invoke('recordDraftApproval', { ...body, venueApprovalRevision: 'r1' });
+    expect(result.status).toBe(409);
+  });
+
+  it('refuses (409) when Gate 1 changes between the copy write and the check after it', async () => {
+    const gate1 = { _id: 'v', batchId: 'april', venueIds: [venueId] };
+    vi.spyOn(venueApprovalModel, 'findOne')
+      .mockResolvedValueOnce({ ...gate1, revision: 'r1' })
+      .mockResolvedValueOnce({ ...gate1, revision: 'r1' })
+      .mockResolvedValue({ ...gate1, revision: 'r2' });
+    vi.spyOn(draftApprovalModel, 'findOne').mockResolvedValue(null);
+    const create = vi.spyOn(draftApprovalModel, 'create').mockImplementation(async (doc) => ({ _id: 'd', ...doc }) as never);
+    const result = await invoke('recordDraftApproval', { ...body, venueApprovalRevision: 'r1' });
+    expect(create).toHaveBeenCalled();
+    expect(result.status).toBe(409);
+    expect(result.payload.message).toContain('changed since these drafts were reviewed');
   });
 
   it('refuses (409) a stale write when Gate 1 changed after the binding was checked, writing nothing', async () => {
@@ -331,6 +371,12 @@ describe('revision checks on dispatch', () => {
     expect(runRevisionError({ batchId: 'a', revision: 'r1' }, { venueApprovalRevision: 'r0' }, 'r1')!.status).toBe(403);
   });
 
+  it('runRevisionError requires the revision for a run opened by a client that sends revisions', () => {
+    const result = runRevisionError({ batchId: 'a', revision: 'r1', revisionRequired: true }, { venueApprovalRevision: 'r1' }, undefined);
+    expect(result!.status).toBe(400);
+    expect(result!.message).toContain('venueApprovalRevision is required');
+  });
+
   it('runRevisionError checks a client that omits the revision by the copy binding alone', () => {
     expect(runRevisionError({ batchId: 'a', revision: 'r1' }, { venueApprovalRevision: 'r1' }, undefined)).toBeNull();
     expect(runRevisionError({ batchId: 'a', revision: 'r1' }, { venueApprovalRevision: 'r0' }, undefined)!.status).toBe(403);
@@ -406,60 +452,78 @@ describe('a venue that drops out of the run before preflight', () => {
   });
 });
 
-describe('a dispatch whose approval changes during the render pass', () => {
-  it('sends nothing and ends the dispatch', async () => {
-    const venueId = oid();
-    const venue = { _id: venueId, name: 'Venue', email: 'booking@example.com', venueType: 'Originals', status: 'active', outreachEligible: true };
-    const template = { type: 'Originals', stage: 'cold', subject: 'Hi [Venue Name]', bodyHtml: '<p>[Target Dates]</p>', footerPhotoRef: 'footer-josh-maria' };
-    vi.spyOn(venueModel, 'findById').mockResolvedValue(venue);
-    vi.spyOn(venueModel, 'find').mockResolvedValue([venue]);
-    vi.spyOn(gigModel, 'find').mockResolvedValue([]);
-    vi.spyOn(templateModel, 'findOne').mockResolvedValue(template);
-    vi.spyOn(outreachModel, 'find').mockResolvedValue([]);
-    const preview = await invoke('previewByVenue', {}, { venueId, targetDates: run.targetDates, targetWeekend: '2027-04-02 to 2027-04-04' });
-    const approval = { _id: 'v', batchId: 'april', revision: 'r1', venueIds: [venueId], venueApprovals: [{ venueId, approvedAt: new Date() }] };
-    // The first read passes; the read at the delivery boundary sees a new revision.
-    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValueOnce(approval).mockResolvedValue({ ...approval, revision: 'r2' });
-    vi.spyOn(draftApprovalModel, 'findOne').mockResolvedValue({
-      _id: 'd', batchId: 'april', revision: 'd1', venueApprovalRevision: 'r1',
-      draftFingerprints: [{ venueId, fingerprint: computeDraftFingerprint({ subject: preview.payload.subject, body: preview.payload.html }) }],
-    });
-    vi.spyOn(dispatchModel, 'findOne').mockResolvedValue({
-      dispatchId: 'x', batchId: 'april', targetWeekend: weekend, targetDates: run.targetDates, venueIds: [venueId], attemptedVenueIds: [],
-      venueApprovalId: 'v', draftApprovalId: 'd', venueApprovalRevision: 'r1', draftApprovalRevision: 'd1', status: 'pending',
-    });
-    const update = vi.spyOn(dispatchModel, 'findOneAndUpdate').mockResolvedValue(null);
-    const result = await invoke('sendBatch', { dispatchId: 'x' });
-    expect(result.status).toBe(403);
-    expect(result.payload.message).toContain('approval records changed');
-    expect(update).toHaveBeenCalledWith({ dispatchId: 'x' }, { $set: { status: 'aborted' } });
-    expect(sendMail).not.toHaveBeenCalled();
-  });
+describe('a dispatch whose approval changes before a send', () => {
+  type Method = (...args: unknown[]) => Promise<unknown>;
+  const methods = controller as unknown as Record<string, Method>;
+  let approval: Doc;
+  let venueIds: string[];
 
-  it('refuses (500) when the approvals cannot be read again before delivery', async () => {
-    const venueId = oid();
-    vi.spyOn(venueModel, 'findById').mockResolvedValue({
-      _id: venueId, name: 'Venue', email: 'booking@example.com', venueType: 'Originals', status: 'active', outreachEligible: true,
-    });
+  beforeEach(async () => {
+    venueIds = [oid(), oid()];
+    const venues = venueIds.map((_id, index) => ({
+      _id, name: `Venue ${index}`, email: `booking-${index}@example.com`, venueType: 'Originals', status: 'active', outreachEligible: true,
+    }));
+    vi.spyOn(venueModel, 'findById').mockImplementation(async (id) => venues.find((venue) => venue._id === id) || null);
+    vi.spyOn(venueModel, 'find').mockResolvedValue(venues);
+    vi.spyOn(venueModel, 'findByIdAndUpdate').mockResolvedValue({});
     vi.spyOn(gigModel, 'find').mockResolvedValue([]);
     vi.spyOn(templateModel, 'findOne').mockResolvedValue({
       type: 'Originals', stage: 'cold', subject: 'Hi [Venue Name]', bodyHtml: '<p>[Target Dates]</p>', footerPhotoRef: 'footer-josh-maria',
     });
     vi.spyOn(outreachModel, 'find').mockResolvedValue([]);
-    const preview = await invoke('previewByVenue', {}, { venueId, targetDates: run.targetDates, targetWeekend: '2027-04-02 to 2027-04-04' });
-    const approval = { _id: 'v', batchId: 'april', revision: 'r1', venueIds: [venueId], venueApprovals: [{ venueId, approvedAt: new Date() }] };
-    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValueOnce(approval).mockRejectedValue(new Error('connection reset'));
+    vi.spyOn(outreachModel, 'create').mockImplementation(async (doc) => ({ _id: oid(), ...doc }) as never);
+    const fingerprints = [];
+    for (const venueId of venueIds) {
+      // eslint-disable-next-line no-await-in-loop
+      const preview = await invoke('previewByVenue', {}, { venueId, targetDates: run.targetDates, targetWeekend: '2027-04-02 to 2027-04-04' });
+      fingerprints.push({ venueId, fingerprint: computeDraftFingerprint({ subject: preview.payload.subject, body: preview.payload.html }) });
+    }
+    approval = {
+      _id: 'v', batchId: 'april', revision: 'r1', venueIds, venueApprovals: venueIds.map((venueId) => ({ venueId, approvedAt: new Date() })),
+    };
+    vi.spyOn(venueApprovalModel, 'findOne').mockImplementation(async () => ({ ...approval }));
     vi.spyOn(draftApprovalModel, 'findOne').mockResolvedValue({
-      _id: 'd', batchId: 'april', revision: 'd1', venueApprovalRevision: 'r1',
-      draftFingerprints: [{ venueId, fingerprint: computeDraftFingerprint({ subject: preview.payload.subject, body: preview.payload.html }) }],
+      _id: 'd', batchId: 'april', revision: 'd1', venueApprovalRevision: 'r1', draftFingerprints: fingerprints,
     });
     vi.spyOn(dispatchModel, 'findOne').mockResolvedValue({
-      dispatchId: 'x', batchId: 'april', targetWeekend: weekend, targetDates: run.targetDates, venueIds: [venueId], attemptedVenueIds: [],
+      dispatchId: 'x', batchId: 'april', targetWeekend: weekend, targetDates: run.targetDates, venueIds, attemptedVenueIds: [],
       venueApprovalId: 'v', draftApprovalId: 'd', venueApprovalRevision: 'r1', draftApprovalRevision: 'd1', status: 'pending',
     });
+    vi.spyOn(dispatchModel, 'findOneAndUpdate').mockResolvedValue(null);
+  });
+
+  it('sends nothing when the approval changes while the first recipient is resolved', async () => {
+    const resolve = methods.resolveBatchPitchItem;
+    vi.spyOn(methods, 'resolveBatchPitchItem').mockImplementation(async (...args) => {
+      const item = await resolve.apply(controller, args);
+      approval = { ...approval, revision: 'r2' };
+      return item;
+    });
     const result = await invoke('sendBatch', { dispatchId: 'x' });
-    expect(result.status).toBe(500);
-    expect(result.payload.message).toContain('before delivery');
+    expect(result.status).toBe(403);
+    expect(result.payload.message).toContain('approval records changed');
+    expect(result.payload.message).toContain('Sent before the change: 0');
+    expect(dispatchModel.findOneAndUpdate).toHaveBeenCalledWith({ dispatchId: 'x' }, { $set: { status: 'aborted' } });
+    expect(sendMail).not.toHaveBeenCalled();
+  });
+
+  it('stops after the send that preceded the change and names the venues left unsent', async () => {
+    sendMail.mockImplementationOnce(async () => {
+      approval = { ...approval, revision: 'r2' };
+      return { messageId: 'fake-transport' };
+    });
+    const result = await invoke('sendBatch', { dispatchId: 'x' });
+    expect(sendMail).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe(403);
+    expect(result.payload).toEqual(expect.objectContaining({ sent: 1, unsentVenues: ['Venue 1'] }));
+  });
+
+  it('pauses (502) without sending when the approvals cannot be read before the first send', async () => {
+    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValueOnce({ ...approval }).mockRejectedValue(new Error('connection reset'));
+    const result = await invoke('sendBatch', { dispatchId: 'x' });
+    expect(result.status).toBe(502);
+    expect(result.payload.message).toContain('cannot read approval records: connection reset');
+    expect(dispatchModel.findOneAndUpdate).not.toHaveBeenCalledWith({ dispatchId: 'x' }, { $set: { status: 'aborted' } });
     expect(sendMail).not.toHaveBeenCalled();
   });
 });
@@ -476,8 +540,20 @@ describe('impossible calendar dates', () => {
     expect(parseTargetWeekend('2027-04-02 to 2027-04-04')).not.toBeNull();
   });
 
+  it('accepts only YYYY-MM-DD calendar days in an explicit weekend', () => {
+    expect(parseExplicitWeekend('2027-04-02 to 2027-04-04')).not.toBeNull();
+    expect(parseExplicitWeekend({ start: '2027-04-02', end: '2027-04-04T23:59:59.000Z' })).not.toBeNull();
+    for (const raw of [
+      'February 30, 2027 to March 4, 2027', 'April 2, 2027 to April 4, 2027', '2027-04-02 - 2027-04-04', '2027-04-02',
+      { start: 'February 30, 2027', end: '2027-03-04' }, ['2027-04-02', '2027-04-04'], undefined,
+    ]) expect(parseExplicitWeekend(raw)).toBeNull();
+  });
+
   it('refuses (400) an impossible explicit preview weekend in both shapes', async () => {
-    for (const targetWeekend of ['2027-02-30 to 2027-03-04', { start: '2027-02-30', end: '2027-03-04' }]) {
+    for (const targetWeekend of [
+      '2027-02-30 to 2027-03-04', { start: '2027-02-30', end: '2027-03-04' },
+      'February 30, 2027 to March 4, 2027', { start: 'February 30, 2027', end: 'March 4, 2027' },
+    ]) {
       // eslint-disable-next-line no-await-in-loop
       expect((await invoke('previewByVenue', {}, { venueId: oid(), targetDates: 'April 2–4, 2027', targetWeekend })).status).toBe(400);
     }

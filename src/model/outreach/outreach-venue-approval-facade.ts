@@ -28,6 +28,7 @@ export function venueApprovalRequestHash(docData: Record<string, unknown>, renew
     venueIds: sorted(docData.venueIds),
     activeVenueIds: sorted(docData.activeVenueIds),
     reapproveVenueIds: sorted(renewedIds),
+    revisionRequired: docData.revisionRequired === true,
   });
   return crypto.createHash('sha256').update(key, 'utf8').digest('hex');
 }
