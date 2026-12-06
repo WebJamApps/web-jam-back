@@ -105,3 +105,71 @@ describe('a failed approval lookup refuses the write on the real routes (web-jam
     expect(after!.draftFingerprints).toEqual(before!.draftFingerprints);
   });
 });
+
+describe('concurrent approvals on the real routes converge on one record (web-jam-back#1299)', () => {
+  const batchIds: string[] = [];
+  const fresh = () => {
+    const batchId = `race-${new mongoose.Types.ObjectId().toString()}`;
+    batchIds.push(batchId);
+    return { batchId, weekend: batchId, approver: 'Josh' };
+  };
+  const post = (path: string, body: Record<string, unknown>) => request(app).post(path).set(auth()).send(body);
+
+  beforeAll(async () => {
+    await venueApprovalModel.Schema.createIndexes();
+    await draftApprovalModel.Schema.createIndexes();
+  });
+
+  afterAll(async () => {
+    await venueApprovalModel.deleteMany({ batchId: { $in: batchIds } });
+    await draftApprovalModel.deleteMany({ batchId: { $in: batchIds } });
+  });
+
+  it('two identical first Gate 1 writes create one approval and answer with the same revision', async () => {
+    const body = { ...fresh(), venueIds: venueIds.slice(0, 2), expectedRevision: null };
+    const replies = await Promise.all([post('/outreach/approval/gate1', body), post('/outreach/approval/gate1', body)]);
+    expect(replies.map((res) => res.status).sort()).toEqual([200, 201]);
+    expect(replies[0].body.revision).toBe(replies[1].body.revision);
+    expect(await venueApprovalModel.find({ batchId: body.batchId })).toHaveLength(1);
+  });
+
+  it('two different first Gate 1 writes create one approval and refuse the other (409)', async () => {
+    const ids = fresh();
+    const replies = await Promise.all([
+      post('/outreach/approval/gate1', { ...ids, venueIds: venueIds.slice(0, 2), expectedRevision: null }),
+      post('/outreach/approval/gate1', { ...ids, venueIds: venueIds.slice(0, 3), expectedRevision: null }),
+    ]);
+    expect(replies.map((res) => res.status).sort()).toEqual([201, 409]);
+    expect(await venueApprovalModel.find({ batchId: ids.batchId })).toHaveLength(1);
+  });
+
+  it('two identical first Gate 2 writes create one copy approval with one revision', async () => {
+    const ids = fresh();
+    const gate1 = await post('/outreach/approval/gate1', { ...ids, venueIds: venueIds.slice(0, 1), expectedRevision: null });
+    expect(gate1.status).toBe(201);
+    const body = {
+      ...ids, venueApprovalRevision: gate1.body.revision, draftFingerprints: [{ venueId: venueIds[0], fingerprint: 'race-copy' }],
+    };
+    const replies = await Promise.all([post('/outreach/approval/gate2', body), post('/outreach/approval/gate2', body)]);
+    expect(replies.map((res) => res.status).sort()).toEqual([200, 201]);
+    expect(replies[0].body.revision).toBe(replies[1].body.revision);
+    expect(await draftApprovalModel.find({ batchId: ids.batchId })).toHaveLength(1);
+  });
+
+  it('copy reviewed against a replaced Gate 1 revision never replaces the newer copy (409)', async () => {
+    const ids = fresh();
+    const first = await post('/outreach/approval/gate1', { ...ids, venueIds: venueIds.slice(0, 1), expectedRevision: null });
+    const second = await post('/outreach/approval/gate1', { ...ids, venueIds: venueIds.slice(0, 1), expectedRevision: first.body.revision });
+    expect(second.status).toBe(200);
+    const newer = await post('/outreach/approval/gate2', {
+      ...ids, venueApprovalRevision: second.body.revision, draftFingerprints: [{ venueId: venueIds[0], fingerprint: 'newer-copy' }],
+    });
+    expect(newer.status).toBe(201);
+    const stale = await post('/outreach/approval/gate2', {
+      ...ids, venueApprovalRevision: first.body.revision, draftFingerprints: [{ venueId: venueIds[0], fingerprint: 'stale-copy' }],
+    });
+    expect(stale.status).toBe(409);
+    const stored = await draftApprovalModel.findOne({ batchId: ids.batchId });
+    expect(stored!.revision).toBe(newer.body.revision);
+  });
+});

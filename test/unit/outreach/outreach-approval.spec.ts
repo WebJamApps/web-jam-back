@@ -345,7 +345,7 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
       const vId = oid();
       const fp = computeDraftFingerprint('Updated copy');
       (draftApprovalModel as any).findOne = vi.fn(() => Promise.resolve({ _id: existingId, batchId: 'batch-oct-16' }));
-      (draftApprovalModel as any).findByIdAndUpdate = vi.fn((id, update) => Promise.resolve({ _id: id, ...update }));
+      (draftApprovalModel as any).findOneAndUpdate = vi.fn((conditions, update) => Promise.resolve({ _id: conditions._id, ...update }));
 
       const req: any = {
         user: oid(),

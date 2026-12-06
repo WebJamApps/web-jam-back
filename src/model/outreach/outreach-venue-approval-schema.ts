@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { approvalTimeField, baseApprovalFields } from './approval-schema-base.js';
+import { approvalTimeField, baseApprovalFields, indexCreateKey } from './approval-schema-base.js';
 
 const { Schema } = mongoose;
 
@@ -38,6 +38,7 @@ const outreachVenueApprovalSchema = new Schema({
   previousRevision: { type: String, required: false, trim: true },
   requestHash: { type: String, required: false, trim: true },
 }, options);
+indexCreateKey(outreachVenueApprovalSchema);
 
 export default mongoose.models.OutreachVenueApproval
   || mongoose.model('OutreachVenueApproval', outreachVenueApprovalSchema);

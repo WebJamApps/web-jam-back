@@ -197,6 +197,7 @@ export function defineAprilRun(data: RunData, harness: () => Harness, sendMail: 
     const preview = (query: Json) => client().get('/outreach/preview', { targetDates: label, ...query });
     expect((await preview({ venueIds: eligible.join(','), targetWeekend: 'April 2-4' })).status).toBe(400);
     expect((await preview({ venueId: eligible[0], targetWeekend: `${data.targetWeekend.end} to ${data.targetWeekend.start}` })).status).toBe(400);
+    expect((await preview({ venueIds: eligible.join(','), targetWeekend: '2027-02-30 to 2027-03-04' })).status).toBe(400);
 
     const res = await preview({ venueIds: eligible.join(','), targetWeekend: weekendRange, bookingPeriod: run.bookingPeriod });
     expect(res.status).toBe(200);
@@ -249,7 +250,11 @@ export function defineAprilRun(data: RunData, harness: () => Harness, sendMail: 
     expect(altered.status).toBe(403);
     expect(message(altered)).toContain('fingerprint mismatch');
     expect((await preflight({ venueApprovalRevision: 'an-earlier-revision' })).status).toBe(409);
-    const unread = await client().post('/outreach/batch', { ...run, venueIds: eligible, venueCustomizations: customizations() });
+    // A client that says it read no revision is refused; one that omits the field
+    // is a client from before run revisions, checked by the copy's binding alone.
+    const unread = await client().post('/outreach/batch', {
+      ...run, venueApprovalRevision: null, venueIds: eligible, venueCustomizations: customizations(),
+    });
     expect(unread.status).toBe(409);
 
     // A selected venue that is no longer eligible refuses the batch until the list is refreshed.

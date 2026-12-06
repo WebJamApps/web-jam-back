@@ -90,7 +90,9 @@ function installStore() {
     draftApproval = stamp({ _id: nextId(), ...copy(doc) });
     return copy(draftApproval) as never;
   });
-  vi.spyOn(draftApprovalModel, 'findByIdAndUpdate').mockImplementation(async (_id, doc) => {
+  vi.spyOn(draftApprovalModel, 'findOneAndUpdate').mockImplementation(async (query, doc) => {
+    // Conditional on the copy revision read, as in Mongo.
+    if (!draftApproval || (draftApproval.revision ?? null) !== asFilter<Json>(query).revision) return null;
     draftApproval = stamp({ ...draftApproval, ...copy(doc as Json) });
     return copy(draftApproval);
   });
