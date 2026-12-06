@@ -501,6 +501,12 @@ function approvalCreateKeys(docData: Record<string, unknown>): string[] {
   return [`batch:${docData.batchId}`, ...(docData.weekend ? [`weekend:${docData.weekend}`] : [])];
 }
 
+// The keys of the record as an update leaves it: a request that names only the
+// batch sets no weekend, so the stored weekend stays on the record and stays reserved.
+function persistedCreateKeys(docData: Record<string, unknown>, existing: Record<string, unknown> | null): string[] {
+  return approvalCreateKeys({ batchId: docData.batchId, weekend: docData.weekend ?? existing?.weekend });
+}
+
 function isDuplicateKeyError(e: unknown): boolean {
   return (e as { code?: unknown } | null)?.code === 11000;
 }
@@ -537,7 +543,7 @@ async function upsertVenueApproval(docData: Record<string, unknown>, renewedIds:
   if (existing && existing._id) {
     // The update may move the record to another batch or weekend, so its keys
     // move with it: what it is looked up by is always what it reserves.
-    const createKeys = approvalCreateKeys(docData);
+    const createKeys = persistedCreateKeys(docData, existing);
     let updated: Record<string, unknown> | null;
     try {
       updated = await outreachVenueApprovalModel.findOneAndUpdate({ _id: existing._id, revision: expectedRevision }, { ...docData, createKeys });
@@ -620,7 +626,7 @@ async function attemptDraftApprovalWrite(
     return { status: 200, doc: existing };
   }
   // The keys follow the record's batch and weekend on every write, as on Gate 1.
-  const write = { ...docData, revision: crypto.randomUUID(), createKeys: approvalCreateKeys(docData) };
+  const write = { ...docData, revision: crypto.randomUUID(), createKeys: persistedCreateKeys(docData, existing) };
   let written: { status: number; doc: unknown } | null = null;
   if (existing && existing._id) {
     let updated: unknown;

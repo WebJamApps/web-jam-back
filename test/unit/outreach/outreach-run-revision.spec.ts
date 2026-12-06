@@ -153,6 +153,17 @@ describe('Gate 1 keys follow the record when it is re-recorded', () => {
     }));
   });
 
+  it('keeps the stored weekend\'s key when the request names only the batch', async () => {
+    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValue({ ...stored, batchId: 'april' });
+    const update = vi.spyOn(venueApprovalModel, 'findOneAndUpdate').mockImplementation(async (_query, doc) => ({ _id: 'v', ...(doc as Doc) }));
+    const { targetWeekend: _omitted, ...batchOnly } = body;
+    expect((await invoke('recordVenueApproval', { ...batchOnly, targetDates: undefined })).status).toBe(200);
+    expect(update).toHaveBeenCalledWith({ _id: 'v', revision: 'r1' }, expect.objectContaining({
+      createKeys: ['batch:april', 'weekend:2027-04-02-to-2027-04-04'],
+    }));
+    expect(update.mock.calls[0][1]).not.toHaveProperty('weekend');
+  });
+
   it('refuses (409) a move onto a batch or weekend another approval holds', async () => {
     vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValueOnce(null).mockResolvedValue({ _id: 'other', batchId: 'april', revision: 'o1' });
     vi.spyOn(venueApprovalModel, 'findLatestOne').mockResolvedValue({ ...stored });

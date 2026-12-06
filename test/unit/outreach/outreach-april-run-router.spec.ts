@@ -203,6 +203,40 @@ describe('concurrent approvals on the real routes converge on one record (web-ja
     expect(await venueApprovalModel.find({ batchId: b })).toHaveLength(1);
   });
 
+  it('a Gate 1 update naming only the batch keeps its weekend reserved, so another approval cannot move onto it (409)', async () => {
+    const a = fresh();
+    const b = fresh();
+    const created = await post('/outreach/approval/gate1', { ...a, venueIds: venueIds.slice(0, 1), expectedRevision: null });
+    expect(created.status).toBe(201);
+    const batchOnly = await post('/outreach/approval/gate1', {
+      batchId: a.batchId, approver: 'Josh', venueIds: venueIds.slice(0, 2), expectedRevision: created.body.revision,
+    });
+    expect(batchOnly.status).toBe(200);
+    const stored = await venueApprovalModel.Schema.findById(created.body._id).lean();
+    expect(stored!.weekend).toBe(a.weekend);
+    expect(stored!.createKeys).toEqual([`batch:${a.batchId}`, `weekend:${a.weekend}`]);
+    const other = await post('/outreach/approval/gate1', { ...b, venueIds: venueIds.slice(0, 1), expectedRevision: null });
+    expect(other.status).toBe(201);
+    const moved = await post('/outreach/approval/gate1', {
+      batchId: b.batchId, weekend: a.weekend, approver: 'Josh', venueIds: venueIds.slice(0, 1), expectedRevision: other.body.revision,
+    });
+    expect(moved.status).toBe(409);
+    expect(await venueApprovalModel.find({ weekend: a.weekend })).toHaveLength(1);
+  });
+
+  it('a Gate 2 update naming only the batch keeps its weekend reserved', async () => {
+    const ids = fresh();
+    const gate1 = await post('/outreach/approval/gate1', { ...ids, venueIds: venueIds.slice(0, 1), expectedRevision: null });
+    const copy = (fingerprint: string) => ({ venueApprovalRevision: gate1.body.revision, draftFingerprints: [{ venueId: venueIds[0], fingerprint }] });
+    const first = await post('/outreach/approval/gate2', { ...ids, ...copy('first-copy') });
+    expect(first.status).toBe(201);
+    const batchOnly = await post('/outreach/approval/gate2', { batchId: ids.batchId, approver: 'Josh', ...copy('batch-only-copy') });
+    expect(batchOnly.status).toBe(200);
+    const stored = await draftApprovalModel.Schema.findById(first.body._id).lean();
+    expect(stored!.weekend).toBe(ids.weekend);
+    expect(stored!.createKeys).toEqual([`batch:${ids.batchId}`, `weekend:${ids.weekend}`]);
+  });
+
   it('copy reviewed against a replaced Gate 1 revision never replaces the newer copy (409)', async () => {
     const ids = fresh();
     const first = await post('/outreach/approval/gate1', { ...ids, venueIds: venueIds.slice(0, 1), expectedRevision: null });
