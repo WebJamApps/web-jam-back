@@ -178,6 +178,31 @@ describe('concurrent approvals on the real routes converge on one record (web-ja
     expect(await draftApprovalModel.find({ batchId: ids.batchId })).toHaveLength(1);
   });
 
+  it('an approval re-recorded through a weekend match releases its old batch and reserves the new one', async () => {
+    const a = fresh();
+    const b = `${a.batchId}-b`;
+    batchIds.push(b);
+    const created = await post('/outreach/approval/gate1', { ...a, venueIds: venueIds.slice(0, 1), expectedRevision: null });
+    expect(created.status).toBe(201);
+    // Batch b is new, so the lookup resolves the request by its weekend to the record created as a.
+    const moved = await post('/outreach/approval/gate1', {
+      batchId: b, weekend: a.weekend, approver: 'Josh', venueIds: venueIds.slice(0, 1), expectedRevision: created.body.revision,
+    });
+    expect(moved.status).toBe(200);
+    expect(moved.body._id).toBe(created.body._id);
+    const stored = await venueApprovalModel.Schema.findById(created.body._id).lean();
+    expect(stored!.createKeys).toEqual([`batch:${b}`, `weekend:${a.weekend}`]);
+    // Batch a is free again for a different weekend.
+    const reused = await post('/outreach/approval/gate1', {
+      batchId: a.batchId, weekend: `${a.weekend}-later`, approver: 'Josh', venueIds: venueIds.slice(0, 1), expectedRevision: null,
+    });
+    expect(reused.status).toBe(201);
+    // A first write for batch b now finds the moved record instead of creating a second one.
+    const again = await post('/outreach/approval/gate1', { batchId: b, approver: 'Josh', venueIds: venueIds.slice(0, 2), expectedRevision: null });
+    expect(again.status).toBe(409);
+    expect(await venueApprovalModel.find({ batchId: b })).toHaveLength(1);
+  });
+
   it('copy reviewed against a replaced Gate 1 revision never replaces the newer copy (409)', async () => {
     const ids = fresh();
     const first = await post('/outreach/approval/gate1', { ...ids, venueIds: venueIds.slice(0, 1), expectedRevision: null });

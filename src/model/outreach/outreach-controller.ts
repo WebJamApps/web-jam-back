@@ -492,10 +492,11 @@ function isRetriedVenueApproval(stored: Record<string, unknown> | null, expected
   return Boolean(stored) && storedRevision(stored, 'previousRevision') === expectedRevision && stored!.requestHash === requestHash;
 }
 
-// Every identity a lookup would resolve a new record by: its batch, and its
-// weekend when it has one. Records created since web-jam-back#1299 carry these
-// keys, each unique, so two first writes for the same approval create one,
-// whether or not each named the weekend.
+// Every identity a lookup would resolve a record by: its batch, and its weekend
+// when it has one. Records written since web-jam-back#1299 carry these keys,
+// each unique, and every write sets them again, so two first writes for the same
+// approval create one, whether or not each named the weekend, and a re-recorded
+// approval reserves exactly the batch and weekend it can now be found by.
 function approvalCreateKeys(docData: Record<string, unknown>): string[] {
   return [`batch:${docData.batchId}`, ...(docData.weekend ? [`weekend:${docData.weekend}`] : [])];
 }
@@ -534,7 +535,17 @@ async function upsertVenueApproval(docData: Record<string, unknown>, renewedIds:
     requestHash,
   });
   if (existing && existing._id) {
-    const updated = await outreachVenueApprovalModel.findOneAndUpdate({ _id: existing._id, revision: expectedRevision }, docData);
+    // The update may move the record to another batch or weekend, so its keys
+    // move with it: what it is looked up by is always what it reserves.
+    const createKeys = approvalCreateKeys(docData);
+    let updated: Record<string, unknown> | null;
+    try {
+      updated = await outreachVenueApprovalModel.findOneAndUpdate({ _id: existing._id, revision: expectedRevision }, { ...docData, createKeys });
+    } catch (e) {
+      if (!isDuplicateKeyError(e)) throw e;
+      // Another approval already holds the batch or weekend this one would move to.
+      throw venueApprovalConflict(await outreachVenueApprovalModel.findOne({ createKeys: { $in: createKeys }, _id: { $ne: existing._id } }));
+    }
     if (updated) return { status: 200, doc: updated };
     // Another write landed between the read and this one.
     const current = await outreachVenueApprovalModel.findById(String(existing._id));
@@ -579,6 +590,10 @@ function sameFingerprints(stored: Record<string, unknown>, fingerprints: DraftFi
 
 export class DraftApprovalConflictError extends Error {}
 
+function approvalChangeReason(reason: 'missing' | 'changed'): string {
+  return `approval records ${reason} since preflight check`;
+}
+
 const DRAFT_APPROVAL_WRITE_ATTEMPTS = 3;
 
 function staleCopyConflict(batchId: unknown): DraftApprovalConflictError {
@@ -604,17 +619,25 @@ async function attemptDraftApprovalWrite(
     && sameFingerprints(existing, docData.draftFingerprints as DraftFingerprintItem[])) {
     return { status: 200, doc: existing };
   }
-  const write = { ...docData, revision: crypto.randomUUID() };
+  // The keys follow the record's batch and weekend on every write, as on Gate 1.
+  const write = { ...docData, revision: crypto.randomUUID(), createKeys: approvalCreateKeys(docData) };
   let written: { status: number; doc: unknown } | null = null;
   if (existing && existing._id) {
-    const updated = await outreachDraftApprovalModel.findOneAndUpdate(
-      { _id: existing._id, revision: storedRevision(existing, 'revision') },
-      write,
-    );
+    let updated: unknown;
+    try {
+      updated = await outreachDraftApprovalModel.findOneAndUpdate(
+        { _id: existing._id, revision: storedRevision(existing, 'revision') },
+        write,
+      );
+    } catch (e) {
+      if (!isDuplicateKeyError(e)) throw e;
+      throw new DraftApprovalConflictError(`another Gate 2 copy approval already holds batch '${docData.batchId}'`
+        + `${docData.weekend ? ` or weekend '${docData.weekend}'` : ''}; read it again and approve the drafts again`);
+    }
     written = updated ? { status: 200, doc: updated } : null;
   } else {
     try {
-      written = { status: 201, doc: await outreachDraftApprovalModel.create({ ...write, createKeys: approvalCreateKeys(docData) }) };
+      written = { status: 201, doc: await outreachDraftApprovalModel.create(write) };
     } catch (e) {
       if (!isDuplicateKeyError(e)) throw e;
     }
@@ -2114,8 +2137,9 @@ class OutreachController extends Controller {
     // A refused call ends the dispatch for good: an aborted id never sends again,
     // even if the check that refused it would pass now. Re-run the preflight instead.
     if (dispatch.status === 'aborted') {
+      const why = typeof dispatch.abortReason === 'string' && dispatch.abortReason ? ` because ${dispatch.abortReason}` : '';
       return res.status(403).json({
-        message: `dispatch refused: dispatch '${dispatchId}' has ended (aborted); run a new preflight`,
+        message: `dispatch refused: dispatch '${dispatchId}' has ended (aborted)${why}; run a new preflight`,
       });
     }
     if (dispatch.status === 'completed') {
@@ -2208,7 +2232,10 @@ class OutreachController extends Controller {
     );
     if (result.superseded) {
       const unsentIds = pendingIds.filter((id) => !result.newlyAttempted.includes(id));
-      return this.refuseChangedApprovals(res, dispatchId, unsentIds, result.superseded, result.sent);
+      if (result.sent === 0 && result.skipped.length === 0) {
+        return this.refuseChangedApprovals(res, dispatchId, unsentIds, result.superseded);
+      }
+      return this.replySupersededAfterProgress(res, dispatchId, result, unsentIds, storedVenueIds, attemptedSet);
     }
 
     const noLongerDue = pendingIds.filter((id) => !unsentIds.includes(id));
@@ -2241,15 +2268,39 @@ class OutreachController extends Controller {
     dispatchId: string,
     unsentIds: string[],
     reason: 'missing' | 'changed',
-    sent = 0,
   ): Promise<unknown> {
     const unsentNames = await getUnsentVenueNames(unsentIds);
-    await outreachDispatchModel.findOneAndUpdate({ dispatchId }, { $set: { status: 'aborted' } });
+    await outreachDispatchModel.findOneAndUpdate({ dispatchId }, { $set: { status: 'aborted', abortReason: approvalChangeReason(reason) } });
     return res.status(403).json({
-      message: `dispatch refused: approval records ${reason} since preflight check. Sent before the change: ${sent}. `
+      message: `dispatch refused: ${approvalChangeReason(reason)}. Sent before the change: 0. `
         + `Unsent venues: ${unsentNames.join(', ')}`,
-      sent,
+      sent: 0,
       unsentVenues: unsentNames,
+    });
+  }
+
+  // An approval changed after this call had already sent or skipped venues. Those
+  // results reach the caller in the usual 200 reply, so a client that reads only
+  // the message of a refusal still counts them; the dispatch ends here, and the
+  // caller's next call is refused with the reason (web-jam-back#1299).
+  private async replySupersededAfterProgress(
+    res: Response,
+    dispatchId: string,
+    result: Awaited<ReturnType<OutreachController['executeDispatchLoop']>>,
+    unsentIds: string[],
+    storedVenueIds: string[],
+    attemptedSet: Set<string>,
+  ): Promise<unknown> {
+    const reason = approvalChangeReason(result.superseded!);
+    const unsentNames = await getUnsentVenueNames(unsentIds);
+    await outreachDispatchModel.findOneAndUpdate({ dispatchId }, { $set: { status: 'aborted', abortReason: reason } });
+    const attempted = new Set([...attemptedSet, ...result.newlyAttempted]);
+    return res.status(200).json({
+      sent: result.sent,
+      skipped: result.skipped,
+      records: result.records,
+      remaining: storedVenueIds.filter((id) => !attempted.has(id)).length,
+      superseded: { reason, unsentVenues: unsentNames },
     });
   }
 

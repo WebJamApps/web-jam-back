@@ -138,6 +138,37 @@ describe('Gate 1 when two requests both find no approval', () => {
   });
 });
 
+describe('Gate 1 keys follow the record when it is re-recorded', () => {
+  const ids = [oid()];
+  const stored = { _id: 'v', batchId: 'old-batch', weekend: '2027-04-02-to-2027-04-04', venueIds: ids, revision: 'r1' };
+  const body = { ...run, approver: 'Josh', venueIds: ids, expectedRevision: 'r1' };
+
+  it('writes the keys of the batch and weekend it now carries', async () => {
+    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValue(null);
+    vi.spyOn(venueApprovalModel, 'findLatestOne').mockResolvedValue({ ...stored });
+    const update = vi.spyOn(venueApprovalModel, 'findOneAndUpdate').mockImplementation(async (_query, doc) => ({ _id: 'v', ...(doc as Doc) }));
+    expect((await invoke('recordVenueApproval', body)).status).toBe(200);
+    expect(update).toHaveBeenCalledWith({ _id: 'v', revision: 'r1' }, expect.objectContaining({
+      batchId: 'april', createKeys: ['batch:april', 'weekend:2027-04-02-to-2027-04-04'],
+    }));
+  });
+
+  it('refuses (409) a move onto a batch or weekend another approval holds', async () => {
+    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValueOnce(null).mockResolvedValue({ _id: 'other', batchId: 'april', revision: 'o1' });
+    vi.spyOn(venueApprovalModel, 'findLatestOne').mockResolvedValue({ ...stored });
+    vi.spyOn(venueApprovalModel, 'findOneAndUpdate').mockRejectedValue(Object.assign(new Error('E11000 duplicate key error'), { code: 11000 }));
+    const result = await invoke('recordVenueApproval', body);
+    expect(result.status).toBe(409);
+    expect(result.payload.message).toContain("batch 'april' changed since it was read (current revision 'o1')");
+  });
+
+  it('answers 500 for any other update failure', async () => {
+    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValue({ ...stored });
+    vi.spyOn(venueApprovalModel, 'findOneAndUpdate').mockRejectedValue(new Error('disk full'));
+    expect((await invoke('recordVenueApproval', body)).status).toBe(500);
+  });
+});
+
 describe('Gate 1 when another write lands between the read and the write', () => {
   const ids = [oid()];
   const stored = { _id: oid(), batchId: 'april', venueIds: ids, revision: 'r1' };
@@ -326,6 +357,38 @@ describe('Gate 2 binding to the run', () => {
     expect(result.payload.revision).not.toBe('d1');
     expect(result.payload.draftFingerprints).toEqual([{ venueId, fingerprint: 'fp' }]);
   });
+
+  it('writes the keys of the batch and weekend the copy approval now carries', async () => {
+    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValue({ _id: oid(), batchId: 'april', venueIds: [venueId], revision: 'r1' });
+    vi.spyOn(draftApprovalModel, 'findOne').mockResolvedValue({
+      _id: 'd', batchId: 'old-batch', revision: 'd1', venueApprovalRevision: 'r0', draftFingerprints: [{ venueId, fingerprint: 'old' }],
+    });
+    const update = vi.spyOn(draftApprovalModel, 'findOneAndUpdate').mockImplementation(async (_query, doc) => ({ _id: 'd', ...(doc as Doc) }));
+    expect((await invoke('recordDraftApproval', { ...body, venueApprovalRevision: 'r1' })).status).toBe(200);
+    expect(update).toHaveBeenCalledWith({ _id: 'd', revision: 'd1' }, expect.objectContaining({
+      batchId: 'april', createKeys: ['batch:april', 'weekend:2027-04-02-to-2027-04-04'],
+    }));
+  });
+
+  it('refuses (409) a move onto a batch or weekend another copy approval holds', async () => {
+    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValue({ _id: oid(), batchId: 'april', venueIds: [venueId], revision: 'r1' });
+    vi.spyOn(draftApprovalModel, 'findOne').mockResolvedValue({
+      _id: 'd', batchId: 'old-batch', revision: 'd1', venueApprovalRevision: 'r0', draftFingerprints: [{ venueId, fingerprint: 'old' }],
+    });
+    vi.spyOn(draftApprovalModel, 'findOneAndUpdate').mockRejectedValue(Object.assign(new Error('E11000 duplicate key error'), { code: 11000 }));
+    const result = await invoke('recordDraftApproval', { ...body, venueApprovalRevision: 'r1' });
+    expect(result.status).toBe(409);
+    expect(result.payload.message).toContain("another Gate 2 copy approval already holds batch 'april'");
+  });
+
+  it('answers 500 for an update failure other than a held key', async () => {
+    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValue({ _id: oid(), batchId: 'april', venueIds: [venueId], revision: 'r1' });
+    vi.spyOn(draftApprovalModel, 'findOne').mockResolvedValue({
+      _id: 'd', batchId: 'april', revision: 'd1', venueApprovalRevision: 'r0', draftFingerprints: [{ venueId, fingerprint: 'old' }],
+    });
+    vi.spyOn(draftApprovalModel, 'findOneAndUpdate').mockRejectedValue(new Error('disk full'));
+    expect((await invoke('recordDraftApproval', { ...body, venueApprovalRevision: 'r1' })).status).toBe(500);
+  });
 });
 
 describe('the run\'s own list decides batch membership', () => {
@@ -503,19 +566,39 @@ describe('a dispatch whose approval changes before a send', () => {
     expect(result.status).toBe(403);
     expect(result.payload.message).toContain('approval records changed');
     expect(result.payload.message).toContain('Sent before the change: 0');
-    expect(dispatchModel.findOneAndUpdate).toHaveBeenCalledWith({ dispatchId: 'x' }, { $set: { status: 'aborted' } });
+    expect(dispatchModel.findOneAndUpdate).toHaveBeenCalledWith(
+      { dispatchId: 'x' }, { $set: { status: 'aborted', abortReason: 'approval records changed since preflight check' } },
+    );
     expect(sendMail).not.toHaveBeenCalled();
   });
 
-  it('stops after the send that preceded the change and names the venues left unsent', async () => {
+  it('reports the send that preceded the change in the usual reply, ends the dispatch, and refuses the next call with the reason', async () => {
     sendMail.mockImplementationOnce(async () => {
       approval = { ...approval, revision: 'r2' };
       return { messageId: 'fake-transport' };
     });
     const result = await invoke('sendBatch', { dispatchId: 'x' });
     expect(sendMail).toHaveBeenCalledTimes(1);
-    expect(result.status).toBe(403);
-    expect(result.payload).toEqual(expect.objectContaining({ sent: 1, unsentVenues: ['Venue 1'] }));
+    expect(result.status).toBe(200);
+    expect(result.payload).toEqual(expect.objectContaining({
+      sent: 1,
+      skipped: [],
+      remaining: 1,
+      superseded: { reason: 'approval records changed since preflight check', unsentVenues: ['Venue 1'] },
+    }));
+    expect((result.payload as unknown as { records: unknown[] }).records).toHaveLength(1);
+    expect(dispatchModel.findOneAndUpdate).toHaveBeenCalledWith(
+      { dispatchId: 'x' }, { $set: { status: 'aborted', abortReason: 'approval records changed since preflight check' } },
+    );
+
+    vi.spyOn(dispatchModel, 'findOne').mockResolvedValue({
+      dispatchId: 'x', status: 'aborted', abortReason: 'approval records changed since preflight check',
+    });
+    const next = await invoke('sendBatch', { dispatchId: 'x' });
+    expect(next.status).toBe(403);
+    expect(next.payload.message).toBe("dispatch refused: dispatch 'x' has ended (aborted) because approval records changed "
+      + 'since preflight check; run a new preflight');
+    expect(sendMail).toHaveBeenCalledTimes(1);
   });
 
   it('pauses (502) without sending when the approvals cannot be read before the first send', async () => {
@@ -523,7 +606,7 @@ describe('a dispatch whose approval changes before a send', () => {
     const result = await invoke('sendBatch', { dispatchId: 'x' });
     expect(result.status).toBe(502);
     expect(result.payload.message).toContain('cannot read approval records: connection reset');
-    expect(dispatchModel.findOneAndUpdate).not.toHaveBeenCalledWith({ dispatchId: 'x' }, { $set: { status: 'aborted' } });
+    expect(dispatchModel.findOneAndUpdate).not.toHaveBeenCalledWith({ dispatchId: 'x' }, { $set: expect.objectContaining({ status: 'aborted' }) });
     expect(sendMail).not.toHaveBeenCalled();
   });
 });
