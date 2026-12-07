@@ -4,6 +4,7 @@ import Controller from '#src/lib/controller.js';
 import { Icontroller } from '#src/lib/routeUtils.js';
 import { isValidEmail } from '#src/lib/email.js';
 import { isFacebookPageId } from '#src/lib/instagram-fields.js';
+import { normalizeFacebookUrl } from '#src/lib/facebook-url.js';
 import venueModel from './venue-facade.js';
 import { normalizeAddress } from './normalize-address.js';
 import { censusLocationUpdate, hasVenueAddressUpdate } from './census-geocoder.js';
@@ -90,6 +91,8 @@ interface VenueBody {
   website?: string;
   instagramUsername?: string;
   facebookPageId?: string;
+  // #895 — public Facebook page link; checked and normalized by applyFacebookUrl.
+  facebookUrl?: unknown;
   status?: string;
   outreachEligible?: boolean;
   // #1059 — payAmount replaces payTier; audienceAttention/personalFavorite
@@ -311,7 +314,23 @@ function applyFamilyNearbyOnWrite(body: VenueBody, source: LocatableVenue, inten
   body.familyNearbyOverride = false;
 }
 
+const FACEBOOK_URL_ERROR = 'facebookUrl must be a Facebook page address, such as https://www.facebook.com/YourVenue, or empty to clear it';
+
+// #895 — omission leaves the stored link alone, '' clears it, a valid link is stored
+// normalized (https:// added when missing); anything else, or an operator or dotted
+// update aimed at facebookUrl, is refused before any write.
+function applyFacebookUrl(body: VenueBody): string {
+  if (hasAlternateFieldUpdate(body, 'facebookUrl')) return FACEBOOK_URL_ERROR;
+  if (body.facebookUrl === undefined) return '';
+  const normalized = normalizeFacebookUrl(body.facebookUrl);
+  if (normalized === null) return FACEBOOK_URL_ERROR;
+  body.facebookUrl = normalized;
+  return '';
+}
+
 function validateFormatFields(body: VenueBody): string {
+  const facebookUrlErr = applyFacebookUrl(body);
+  if (facebookUrlErr) return facebookUrlErr;
   if (hasAlternateFieldUpdate(body, 'facebookPageId') || (body.facebookPageId !== undefined
     && body.facebookPageId !== '' && !isFacebookPageId(body.facebookPageId))) {
     return 'facebookPageId must contain only digits, up to 20 characters';

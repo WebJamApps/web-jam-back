@@ -167,6 +167,96 @@ describe('Venue Controller', () => {
     }
   });
 
+  // #895 — closed case list: test/unit/lib/facebook-url.spec.ts; these check the write paths.
+  describe('facebookUrl writes', () => {
+    const id = '507f1f77bcf86cd799439011';
+    const base = { name: 'The Spot', address: '1 Main St', zipCode: '24153' };
+    for (const method of ['createVenue', 'updateVenue'] as const) {
+      it.each(['https://facebook.com', 'https://parkwaybrewing.com', 'javascript:alert(1)', 'none', null, 123, {}])(
+        `${method} refuses invalid link %j before writing`, async (facebookUrl) => {
+          const create = vi.fn();
+          const update = vi.fn();
+          c.model.create = create;
+          c.model.findByIdAndUpdate = update;
+          await c[method]({ user: 'a', params: { id }, body: { ...base, facebookUrl } }, resStub);
+          expect(status).toBe(400);
+          expect(payload.message).toContain('facebookUrl');
+          expect(create).not.toHaveBeenCalled();
+          expect(update).not.toHaveBeenCalled();
+        },
+      );
+      it.each([
+        ['facebook.com/ApocalypseAleWorks', 'https://facebook.com/ApocalypseAleWorks'],
+        ['https://www.facebook.com/TwinCreeksBrewing', 'https://www.facebook.com/TwinCreeksBrewing'],
+        ['   ', ''],
+        ['', ''],
+      ])(`${method} stores %j as %j`, async (facebookUrl, stored) => {
+        c.model.find = vi.fn().mockResolvedValue([]);
+        c.model.findById = vi.fn().mockResolvedValue(null);
+        const create = vi.fn((body: Record<string, unknown>) => Promise.resolve({ _id: id, ...body }));
+        const update = vi.fn((_id: string, body: Record<string, unknown>) => Promise.resolve({ _id, ...body }));
+        c.model.create = create;
+        c.model.findByIdAndUpdate = update;
+        await c[method]({ user: 'a', params: { id }, body: { ...base, facebookUrl } }, resStub);
+        expect(status).toBe(method === 'createVenue' ? 201 : 200);
+        expect(payload.facebookUrl).toBe(stored);
+        const written = method === 'createVenue' ? create.mock.calls[0][0] : update.mock.calls[0][1];
+        expect(written.facebookUrl).toBe(stored);
+        expect(new venueSchema(written).toObject().facebookUrl).toBe(stored);
+      });
+      it.each([
+        { $set: { facebookUrl: 'https://facebook.com/x' } }, { $unset: { facebookUrl: '' } },
+        { $rename: { notes: 'facebookUrl' } }, { 'facebookUrl.nested': 'https://facebook.com/x' },
+      ])(`${method} refuses alternate link update %j`, async (alternate) => {
+        const create = vi.fn();
+        const update = vi.fn();
+        c.model.create = create;
+        c.model.findByIdAndUpdate = update;
+        await c[method]({ user: 'a', params: { id }, body: { ...base, ...alternate } }, resStub);
+        expect(status).toBe(400);
+        expect(payload.message).toContain('facebookUrl');
+        expect(create).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
+      });
+      it(`${method} preserves a stored link when omitted`, async () => {
+        const existing = { _id: id, ...base, facebookUrl: 'https://www.facebook.com/TheSpot' };
+        c.model.find = vi.fn().mockResolvedValue([existing]);
+        c.model.findById = vi.fn().mockResolvedValue(existing);
+        const update = vi.fn((_id: string, body: Record<string, unknown>) => Promise.resolve({ ...existing, ...body }));
+        c.model.findByIdAndUpdate = update;
+        await c[method]({ user: 'a', params: { id }, body: base }, resStub);
+        expect(status).toBe(200);
+        expect(payload.facebookUrl).toBe('https://www.facebook.com/TheSpot');
+        expect(update.mock.calls[0][1]).not.toHaveProperty('facebookUrl');
+      });
+    }
+
+    it('getVenue returns the stored link', async () => {
+      c.model.findById = vi.fn(() => Promise.resolve({ _id: id, ...base, facebookUrl: 'https://fb.me/thespot' }));
+      await c.getVenue({ user: 'a', params: { id } }, resStub);
+      expect(status).toBe(200);
+      expect(payload.facebookUrl).toBe('https://fb.me/thespot');
+    });
+
+    it('listVenues returns the stored link', async () => {
+      c.model.find = vi.fn(() => Promise.resolve([{ _id: id, ...base, facebookUrl: 'https://fb.me/thespot' }]));
+      await c.listVenues({ user: 'a', query: {} }, resStub);
+      expect(status).toBe(200);
+      expect(payload[0].facebookUrl).toBe('https://fb.me/thespot');
+    });
+
+    it('deleteVenue archives without touching the stored link', async () => {
+      const upd = vi.fn((_id: string, body: Record<string, unknown>) => Promise.resolve({
+        _id, ...base, facebookUrl: 'https://fb.me/thespot', ...body,
+      }));
+      c.model.findByIdAndUpdate = upd;
+      await c.deleteVenue({ user: 'a', params: { id }, body: {} }, resStub);
+      expect(status).toBe(200);
+      expect(upd.mock.calls[0][1]).not.toHaveProperty('facebookUrl');
+      expect(JSON.stringify(upd.mock.calls[0][1])).not.toContain('facebookUrl');
+    });
+  });
+
   describe('authorize', () => {
     it('403s when the capability is missing', async () => {
       asAgent(['venue:edit']);
