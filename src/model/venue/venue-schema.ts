@@ -127,6 +127,8 @@ const venueSchema = new Schema({
   phone: { type: String, required: false, trim: true },
   instagramUsername: { type: String, required: false },
   facebookPageId: { type: String, required: false },
+  // web-jam-back#895 — public Facebook page link, validated by src/lib/facebook-url.ts.
+  facebookUrl: { type: String, required: false, trim: true },
   website: { type: String, required: false, trim: true },
   status: {
     type: String, required: false, enum: ['active', 'archived'], default: 'active',

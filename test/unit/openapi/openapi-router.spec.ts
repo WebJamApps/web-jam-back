@@ -36,6 +36,11 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
     expect(input.properties.locationId.maxLength).toBe(20);
     expect(res.body.components.schemas.LegResult.properties.locationDropped.type).toBe('string');
     expect(res.body.components.schemas.VenueUpdateInput.properties.facebookPageId.maxLength).toBe(20);
+    expect(res.body.components.schemas.VenueUpdateInput.properties.facebookUrl.type).toBe('string');
+    expect(res.body.paths['/venue'].post.description).toContain('facebookUrl');
+    expect(res.body.paths['/venue/{id}'].patch.description).toContain('facebookUrl');
+    expect(res.body.paths['/venue/{id}'].get.responses['200'].description).toContain('facebookUrl');
+    expect(res.body.paths['/venue/{id}'].delete.description).toContain('facebookUrl');
     expect(res.body.components.schemas.Gig.allOf[1].properties.announcements.items.required).toEqual(['at', 'imageUrl']);
   });
 
