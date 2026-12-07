@@ -502,6 +502,129 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
     });
   });
 
+  // Closed report publish-token case list, design "Publish-token check on report links" (D-113).
+  describe('publish token on report links (D-113)', () => {
+    const WEEKEND = '2027-04-02-to-2027-04-04';
+    const HTML = '<!DOCTYPE html><html><body><h1>Run tok-1</h1></body></html>';
+
+    const stored = (publishToken: string | null) => {
+      (reportModel as any).findOne = vi.fn(() => Promise.resolve({ weekend: WEEKEND, htmlContent: HTML, publishToken }));
+    };
+    const get = (query?: Record<string, unknown>) => c.getReport({ params: { weekend: WEEKEND }, query } as any, resStub);
+
+    const expectServed = () => {
+      expect(status).toBe(200);
+      expect(headers['Content-Type']).toBe('text/html; charset=utf-8');
+      expect(headers['Cache-Control']).toBe('public, max-age=300');
+      expect(rawBody).toBe(HTML);
+    };
+    const expectReplaced = () => {
+      expect(status).toBe(410);
+      expect(headers['Content-Type']).toBe('text/html; charset=utf-8');
+      expect(headers['Cache-Control']).toBe('no-store');
+      expect(rawBody).not.toBe(HTML);
+      expect(rawBody).toContain('replaced');
+      expect(rawBody).toContain(`href="/outreach/report/${WEEKEND}"`);
+      expect(rawBody).not.toMatch(/<script/i);
+    };
+
+    it('row 1: a bare URL serves the stored HTML', async () => {
+      stored('tok-1');
+      await get({});
+      expectServed();
+    });
+
+    it('row 2: a matching ?v= serves the stored HTML', async () => {
+      stored('tok-1');
+      await get({ v: 'tok-1' });
+      expectServed();
+    });
+
+    it('row 3: a mismatched ?v= gets the replaced-report page', async () => {
+      stored('tok-2');
+      await get({ v: 'tok-1' });
+      expectReplaced();
+    });
+
+    it('row 4: ?v= on a report stored without a token gets the replaced-report page', async () => {
+      stored(null);
+      await get({ v: 'tok-1' });
+      expectReplaced();
+    });
+
+    it('row 5: an empty ?v= gets the replaced-report page', async () => {
+      stored('tok-1');
+      await get({ v: '' });
+      expectReplaced();
+    });
+
+    it('row 6: a repeated ?v= gets the replaced-report page, with no TypeError', async () => {
+      stored('tok-1');
+      await get({ v: ['tok-1', 'tok-2'] });
+      expectReplaced();
+    });
+
+    it('row 7: ?v= for a weekend with no report is a 404', async () => {
+      (reportModel as any).findOne = vi.fn(() => Promise.resolve(null));
+      await get({ v: 'tok-1' });
+      expect(status).toBe(404);
+      expect(payload.message).toContain(`Outreach report for weekend '${WEEKEND}' not found`);
+    });
+
+    it('row 8: an overwrite without a token clears it, so the earlier ?v= link is refused', async () => {
+      asAgent();
+      const id = oid();
+      let doc: any = null;
+      (reportModel as any).findOne = vi.fn(() => Promise.resolve(doc));
+      (reportModel as any).create = vi.fn((data: any) => { doc = { _id: id, ...data }; return Promise.resolve(doc); });
+      (reportModel as any).findByIdAndUpdate = vi.fn((_id: string, data: any) => {
+        doc = { ...doc, ...data };
+        return Promise.resolve(doc);
+      });
+      const body = { weekend: WEEKEND, htmlContent: HTML };
+      await c.saveReport({ user: oid(), body: { ...body, publishToken: ' tok-1 ' } } as any, resStub);
+      expect(status).toBe(201);
+      expect(doc.publishToken).toBe('tok-1');
+      await get({ v: 'tok-1' });
+      expectServed();
+
+      await c.saveReport({ user: oid(), body } as any, resStub);
+      expect(status).toBe(200);
+      expect(doc.publishToken).toBeNull();
+      await get({ v: 'tok-1' });
+      expectReplaced();
+    });
+
+    it('row 9: a non-string publishToken is a 400', async () => {
+      asAgent();
+      (reportModel as any).findOne = vi.fn(() => Promise.resolve(null));
+      (reportModel as any).create = vi.fn();
+      await c.saveReport({ user: oid(), body: { weekend: WEEKEND, htmlContent: HTML, publishToken: 123 } } as any, resStub);
+      expect(status).toBe(400);
+      expect(payload.message).toBe('publishToken must be a string');
+      expect((reportModel as any).create).not.toHaveBeenCalled();
+    });
+
+    it('a blank publishToken is stored as null', async () => {
+      asAgent();
+      (reportModel as any).findOne = vi.fn(() => Promise.resolve(null));
+      (reportModel as any).create = vi.fn((data: any) => Promise.resolve(data));
+      await c.saveReport({ user: oid(), body: { weekend: WEEKEND, htmlContent: HTML, publishToken: '   ' } } as any, resStub);
+      expect(status).toBe(201);
+      expect((reportModel as any).create).toHaveBeenCalledWith(expect.objectContaining({ publishToken: null }));
+    });
+
+    it('escapes the weekend in the replaced-report page', async () => {
+      const weekend = '<b>"x"</b>';
+      (reportModel as any).findOne = vi.fn(() => Promise.resolve({ weekend, htmlContent: HTML, publishToken: 'tok-1' }));
+      await c.getReport({ params: { weekend }, query: { v: 'other' } } as any, resStub);
+      expect(status).toBe(410);
+      expect(rawBody).not.toContain('<b>');
+      expect(rawBody).toContain('&lt;b&gt;&quot;x&quot;&lt;/b&gt;');
+      expect(rawBody).toContain(`href="/outreach/report/${encodeURIComponent(weekend)}"`);
+    });
+  });
+
   describe('OutreachReport Facade and Schema', () => {
     it('findOneAndDelete delegates to mongoose Schema.findOneAndDelete', async () => {
       const mockExec = vi.fn(() => Promise.resolve({ weekend: '2026-10-16-to-2026-10-18' }));
