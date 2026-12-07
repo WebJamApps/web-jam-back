@@ -37,6 +37,14 @@ const outreachReportSchema = new Schema({
     required: false,
     default: 0,
   },
+  // The token of the /book-gig publish this HTML came from (D-113). A link carrying
+  // ?v=<token> is served only while it still names the stored publish; any save
+  // without a token clears it, so earlier tokened links are refused after a replacement.
+  publishToken: {
+    type: String,
+    required: false,
+    default: null,
+  },
   metadata: {
     type: Schema.Types.Mixed,
     required: false,

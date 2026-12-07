@@ -502,6 +502,145 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
     });
   });
 
+  // Closed report publish-token case list, design "Publish-token check on report links" (D-113).
+  describe('publish token on report links (D-113)', () => {
+    const WEEKEND = '2027-04-02-to-2027-04-04';
+    const HTML = '<!DOCTYPE html><html><body><h1>Run tok-1</h1></body></html>';
+
+    // The stored report as the controller reads it, and the request shapes it takes.
+    interface StoredReport { _id?: string; weekend: string; htmlContent: string; publishToken?: string | null }
+    type GetReq = Parameters<typeof controller.getReport>[0];
+    type SaveReq = Parameters<typeof controller.saveReport>[0];
+    type SaveBody = { weekend: string; htmlContent: string; publishToken?: unknown };
+    type FindOne = typeof reportModel.findOne;
+    type FindOneResult = Awaited<ReturnType<FindOne>>;
+    const asFound = (doc: StoredReport | null) => doc as FindOneResult;
+
+    const stored = (publishToken: string | null) => {
+      reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(asFound({ weekend: WEEKEND, htmlContent: HTML, publishToken })));
+    };
+    const getReq = (weekend: string, query?: Record<string, unknown>) => ({ params: { weekend }, query } as unknown as GetReq);
+    const get = (query?: Record<string, unknown>) => controller.getReport(getReq(WEEKEND, query), resStub);
+    const save = (body: SaveBody) => controller.saveReport({ user: oid(), body } as unknown as SaveReq, resStub);
+
+    const expectServed = () => {
+      expect(status).toBe(200);
+      expect(headers['Content-Type']).toBe('text/html; charset=utf-8');
+      expect(headers['Cache-Control']).toBe('public, max-age=300');
+      expect(rawBody).toBe(HTML);
+    };
+    const expectReplaced = () => {
+      expect(status).toBe(410);
+      expect(headers['Content-Type']).toBe('text/html; charset=utf-8');
+      expect(headers['Cache-Control']).toBe('no-store');
+      expect(rawBody).not.toBe(HTML);
+      expect(rawBody).toContain('replaced');
+      expect(rawBody).toContain(`href="/outreach/report/${WEEKEND}"`);
+      expect(rawBody).not.toMatch(/<script/i);
+    };
+
+    it('row 1: a bare URL serves the stored HTML', async () => {
+      stored('tok-1');
+      await get({});
+      expectServed();
+    });
+
+    it('row 2: a matching ?v= serves the stored HTML', async () => {
+      stored('tok-1');
+      await get({ v: 'tok-1' });
+      expectServed();
+    });
+
+    it('row 3: a mismatched ?v= gets the replaced-report page', async () => {
+      stored('tok-2');
+      await get({ v: 'tok-1' });
+      expectReplaced();
+    });
+
+    it('row 4: ?v= on a report stored without a token gets the replaced-report page', async () => {
+      stored(null);
+      await get({ v: 'tok-1' });
+      expectReplaced();
+    });
+
+    it('row 5: an empty ?v= gets the replaced-report page', async () => {
+      stored('tok-1');
+      await get({ v: '' });
+      expectReplaced();
+    });
+
+    it('row 6: a repeated ?v= gets the replaced-report page, with no TypeError', async () => {
+      stored('tok-1');
+      await get({ v: ['tok-1', 'tok-2'] });
+      expectReplaced();
+    });
+
+    it('row 7: ?v= for a weekend with no report is a 404', async () => {
+      reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(null));
+      await get({ v: 'tok-1' });
+      expect(status).toBe(404);
+      expect(payload.message).toContain(`Outreach report for weekend '${WEEKEND}' not found`);
+    });
+
+    it('row 8: an overwrite without a token clears it, so the earlier ?v= link is refused', async () => {
+      asAgent();
+      const id = oid();
+      let doc: StoredReport | null = null;
+      reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(asFound(doc)));
+      reportModel.create = vi.fn<typeof reportModel.create>(data => {
+        doc = { _id: id, ...data } as unknown as StoredReport;
+        return Promise.resolve(doc as unknown as Awaited<ReturnType<typeof reportModel.create>>);
+      });
+      reportModel.findByIdAndUpdate = vi.fn<typeof reportModel.findByIdAndUpdate>((_id, data) => {
+        doc = { ...doc, ...data } as unknown as StoredReport;
+        return Promise.resolve(doc as unknown as Awaited<ReturnType<typeof reportModel.findByIdAndUpdate>>);
+      });
+      const body = { weekend: WEEKEND, htmlContent: HTML };
+      await save({ ...body, publishToken: ' tok-1 ' });
+      expect(status).toBe(201);
+      expect(doc).toMatchObject({ publishToken: 'tok-1' });
+      await get({ v: 'tok-1' });
+      expectServed();
+
+      await save(body);
+      expect(status).toBe(200);
+      expect(doc).toMatchObject({ publishToken: null });
+      await get({ v: 'tok-1' });
+      expectReplaced();
+    });
+
+    it('row 9: a non-string publishToken is a 400', async () => {
+      asAgent();
+      reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(null));
+      const create = vi.fn<typeof reportModel.create>();
+      reportModel.create = create;
+      await save({ weekend: WEEKEND, htmlContent: HTML, publishToken: 123 });
+      expect(status).toBe(400);
+      expect(payload.message).toBe('publishToken must be a string');
+      expect(create).not.toHaveBeenCalled();
+    });
+
+    it('a blank publishToken is stored as null', async () => {
+      asAgent();
+      reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(null));
+      const create = vi.fn<typeof reportModel.create>(data => Promise.resolve(data as unknown as Awaited<ReturnType<typeof reportModel.create>>));
+      reportModel.create = create;
+      await save({ weekend: WEEKEND, htmlContent: HTML, publishToken: '   ' });
+      expect(status).toBe(201);
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ publishToken: null }));
+    });
+
+    it('escapes the weekend in the replaced-report page', async () => {
+      const weekend = '<b>"x"</b>';
+      reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(asFound({ weekend, htmlContent: HTML, publishToken: 'tok-1' })));
+      await controller.getReport(getReq(weekend, { v: 'other' }), resStub);
+      expect(status).toBe(410);
+      expect(rawBody).not.toContain('<b>');
+      expect(rawBody).toContain('&lt;b&gt;&quot;x&quot;&lt;/b&gt;');
+      expect(rawBody).toContain(`href="/outreach/report/${encodeURIComponent(weekend)}"`);
+    });
+  });
+
   describe('OutreachReport Facade and Schema', () => {
     it('findOneAndDelete delegates to mongoose Schema.findOneAndDelete', async () => {
       const mockExec = vi.fn(() => Promise.resolve({ weekend: '2026-10-16-to-2026-10-18' }));

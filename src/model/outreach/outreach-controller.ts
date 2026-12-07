@@ -843,6 +843,32 @@ function escapeHtml(text: string): string {
     .split("'").join('&#39;');
 }
 
+// GET /outreach/report/:weekend?v=<token> (D-113): a link names one /book-gig
+// publish. It is honoured only when `v` is a single non-empty string whose
+// trimmed value equals the stored, non-empty publishToken. An empty or repeated
+// `v`, or a report stored without a token, never matches.
+function publishTokenMatches(v: unknown, stored: unknown): boolean {
+  if (typeof v !== 'string' || typeof stored !== 'string' || !stored) return false;
+  const token = v.trim();
+  return token !== '' && token === stored;
+}
+
+// The page a superseded report link gets instead of a newer run's emails (D-113).
+// Self-contained and script-free: the Helmet CSP blocks inline scripts.
+function replacedReportHtml(weekend: string): string {
+  const href = escapeHtml(`/outreach/report/${encodeURIComponent(weekend)}`);
+  return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    + '<meta name="color-scheme" content="dark"><title>Report link replaced</title>'
+    + '<style>body{background:#121212;color:#f0f0f0;font-family:sans-serif;margin:0;padding:2rem;line-height:1.5}'
+    + 'a{color:#4fc3f7}</style></head><body>'
+    + '<h1>This report link has been replaced</h1>'
+    + `<p>A newer outreach run replaced the report this link pointed to for ${escapeHtml(weekend)}. `
+    + 'Its emails are no longer the ones this link was shared for.</p>'
+    + `<p><a href="${href}">Open the current report</a></p>`
+    + '</body></html>';
+}
+
 // Render one-off custom text (either slot) as its own HTML paragraph(s):
 // escape first, then turn blank-line breaks into paragraph breaks and single
 // newlines into <br>, so a multi-line note reads the way it was typed.
@@ -2867,7 +2893,7 @@ class OutreachController extends Controller {
     const guardErr = await this.authorize(req, OUTREACH_SEND_CAPS);
     if (guardErr) return res.status(guardErr.status).json({ message: guardErr.message });
     const {
-      weekend, title, htmlContent, candidatesCount, dispatchedCount, metadata,
+      weekend, title, htmlContent, candidatesCount, dispatchedCount, metadata, publishToken,
     } = (req.body || {}) as {
       weekend?: string;
       title?: string;
@@ -2875,12 +2901,16 @@ class OutreachController extends Controller {
       candidatesCount?: number;
       dispatchedCount?: number;
       metadata?: Record<string, unknown>;
+      publishToken?: unknown;
     };
     if (!weekend || typeof weekend !== 'string' || !weekend.trim()) {
       return res.status(400).json({ message: 'weekend is required' });
     }
     if (!htmlContent || typeof htmlContent !== 'string' || !htmlContent.trim()) {
       return res.status(400).json({ message: 'htmlContent is required' });
+    }
+    if (publishToken !== undefined && typeof publishToken !== 'string') {
+      return res.status(400).json({ message: 'publishToken must be a string' });
     }
     const trimmedWeekend = weekend.trim();
     const reportTitle = (title && typeof title === 'string' && title.trim())
@@ -2893,6 +2923,8 @@ class OutreachController extends Controller {
       candidatesCount: typeof candidatesCount === 'number' ? candidatesCount : 0,
       dispatchedCount: typeof dispatchedCount === 'number' ? dispatchedCount : 0,
       metadata: metadata && typeof metadata === 'object' ? metadata : {},
+      // Omitted or blank clears the token, so any overwrite invalidates earlier tokened links.
+      publishToken: publishToken?.trim() || null,
     };
     try {
       const existing = await outreachReportModel.findOne({ weekend: trimmedWeekend }) as { _id?: unknown } | null;
@@ -2939,9 +2971,16 @@ class OutreachController extends Controller {
     }
     const trimmedWeekend = weekend.trim();
     try {
-      const doc = await outreachReportModel.findOne({ weekend: trimmedWeekend }) as { htmlContent?: string } | null;
+      const doc = await outreachReportModel.findOne({ weekend: trimmedWeekend }) as
+        { htmlContent?: string; publishToken?: string | null } | null;
       if (!doc || !doc.htmlContent) {
         return res.status(404).json({ message: `Outreach report for weekend '${trimmedWeekend}' not found` });
+      }
+      const v = req.query?.v;
+      if (v !== undefined && !publishTokenMatches(v, doc.publishToken)) {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(410).send(replacedReportHtml(trimmedWeekend));
       }
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('Cache-Control', 'public, max-age=300');
