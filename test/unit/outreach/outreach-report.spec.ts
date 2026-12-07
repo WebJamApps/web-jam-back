@@ -507,10 +507,21 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
     const WEEKEND = '2027-04-02-to-2027-04-04';
     const HTML = '<!DOCTYPE html><html><body><h1>Run tok-1</h1></body></html>';
 
+    // The stored report as the controller reads it, and the request shapes it takes.
+    interface StoredReport { _id?: string; weekend: string; htmlContent: string; publishToken?: string | null }
+    type GetReq = Parameters<typeof controller.getReport>[0];
+    type SaveReq = Parameters<typeof controller.saveReport>[0];
+    type SaveBody = { weekend: string; htmlContent: string; publishToken?: unknown };
+    type FindOne = typeof reportModel.findOne;
+    type FindOneResult = Awaited<ReturnType<FindOne>>;
+    const asFound = (doc: StoredReport | null) => doc as FindOneResult;
+
     const stored = (publishToken: string | null) => {
-      (reportModel as any).findOne = vi.fn(() => Promise.resolve({ weekend: WEEKEND, htmlContent: HTML, publishToken }));
+      reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(asFound({ weekend: WEEKEND, htmlContent: HTML, publishToken })));
     };
-    const get = (query?: Record<string, unknown>) => c.getReport({ params: { weekend: WEEKEND }, query } as any, resStub);
+    const getReq = (weekend: string, query?: Record<string, unknown>) => ({ params: { weekend }, query } as unknown as GetReq);
+    const get = (query?: Record<string, unknown>) => controller.getReport(getReq(WEEKEND, query), resStub);
+    const save = (body: SaveBody) => controller.saveReport({ user: oid(), body } as unknown as SaveReq, resStub);
 
     const expectServed = () => {
       expect(status).toBe(200);
@@ -565,7 +576,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
     });
 
     it('row 7: ?v= for a weekend with no report is a 404', async () => {
-      (reportModel as any).findOne = vi.fn(() => Promise.resolve(null));
+      reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(null));
       await get({ v: 'tok-1' });
       expect(status).toBe(404);
       expect(payload.message).toContain(`Outreach report for weekend '${WEEKEND}' not found`);
@@ -574,50 +585,55 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
     it('row 8: an overwrite without a token clears it, so the earlier ?v= link is refused', async () => {
       asAgent();
       const id = oid();
-      let doc: any = null;
-      (reportModel as any).findOne = vi.fn(() => Promise.resolve(doc));
-      (reportModel as any).create = vi.fn((data: any) => { doc = { _id: id, ...data }; return Promise.resolve(doc); });
-      (reportModel as any).findByIdAndUpdate = vi.fn((_id: string, data: any) => {
-        doc = { ...doc, ...data };
-        return Promise.resolve(doc);
+      let doc: StoredReport | null = null;
+      reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(asFound(doc)));
+      reportModel.create = vi.fn<typeof reportModel.create>(data => {
+        doc = { _id: id, ...data } as unknown as StoredReport;
+        return Promise.resolve(doc as unknown as Awaited<ReturnType<typeof reportModel.create>>);
+      });
+      reportModel.findByIdAndUpdate = vi.fn<typeof reportModel.findByIdAndUpdate>((_id, data) => {
+        doc = { ...doc, ...data } as unknown as StoredReport;
+        return Promise.resolve(doc as unknown as Awaited<ReturnType<typeof reportModel.findByIdAndUpdate>>);
       });
       const body = { weekend: WEEKEND, htmlContent: HTML };
-      await c.saveReport({ user: oid(), body: { ...body, publishToken: ' tok-1 ' } } as any, resStub);
+      await save({ ...body, publishToken: ' tok-1 ' });
       expect(status).toBe(201);
-      expect(doc.publishToken).toBe('tok-1');
+      expect(doc).toMatchObject({ publishToken: 'tok-1' });
       await get({ v: 'tok-1' });
       expectServed();
 
-      await c.saveReport({ user: oid(), body } as any, resStub);
+      await save(body);
       expect(status).toBe(200);
-      expect(doc.publishToken).toBeNull();
+      expect(doc).toMatchObject({ publishToken: null });
       await get({ v: 'tok-1' });
       expectReplaced();
     });
 
     it('row 9: a non-string publishToken is a 400', async () => {
       asAgent();
-      (reportModel as any).findOne = vi.fn(() => Promise.resolve(null));
-      (reportModel as any).create = vi.fn();
-      await c.saveReport({ user: oid(), body: { weekend: WEEKEND, htmlContent: HTML, publishToken: 123 } } as any, resStub);
+      reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(null));
+      const create = vi.fn<typeof reportModel.create>();
+      reportModel.create = create;
+      await save({ weekend: WEEKEND, htmlContent: HTML, publishToken: 123 });
       expect(status).toBe(400);
       expect(payload.message).toBe('publishToken must be a string');
-      expect((reportModel as any).create).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
     });
 
     it('a blank publishToken is stored as null', async () => {
       asAgent();
-      (reportModel as any).findOne = vi.fn(() => Promise.resolve(null));
-      (reportModel as any).create = vi.fn((data: any) => Promise.resolve(data));
-      await c.saveReport({ user: oid(), body: { weekend: WEEKEND, htmlContent: HTML, publishToken: '   ' } } as any, resStub);
+      reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(null));
+      const create = vi.fn<typeof reportModel.create>(data => Promise.resolve(data as unknown as Awaited<ReturnType<typeof reportModel.create>>));
+      reportModel.create = create;
+      await save({ weekend: WEEKEND, htmlContent: HTML, publishToken: '   ' });
       expect(status).toBe(201);
-      expect((reportModel as any).create).toHaveBeenCalledWith(expect.objectContaining({ publishToken: null }));
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ publishToken: null }));
     });
 
     it('escapes the weekend in the replaced-report page', async () => {
       const weekend = '<b>"x"</b>';
-      (reportModel as any).findOne = vi.fn(() => Promise.resolve({ weekend, htmlContent: HTML, publishToken: 'tok-1' }));
-      await c.getReport({ params: { weekend }, query: { v: 'other' } } as any, resStub);
+      reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(asFound({ weekend, htmlContent: HTML, publishToken: 'tok-1' })));
+      await controller.getReport(getReq(weekend, { v: 'other' }), resStub);
       expect(status).toBe(410);
       expect(rawBody).not.toContain('<b>');
       expect(rawBody).toContain('&lt;b&gt;&quot;x&quot;&lt;/b&gt;');
