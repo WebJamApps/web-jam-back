@@ -4759,7 +4759,7 @@
             }
           },
           "400": {
-            "description": "\"weekend is required\" or \"htmlContent is required\".",
+            "description": "\"weekend is required\", \"htmlContent is required\" or \"publishToken must be a string\".",
             "content": {
               "application/json": {
                 "schema": {
@@ -4798,7 +4798,7 @@
         ],
         "operationId": "getOutreachReport",
         "summary": "Read a run report page",
-        "description": "Public. Serves the stored HTML, cacheable for 300 seconds.",
+        "description": "Public. Serves the stored HTML, cacheable for 300 seconds, when the request has no v parameter or v equals the stored publishToken.",
         "security": [],
         "responses": {
           "200": {
@@ -4831,10 +4831,31 @@
               }
             }
           },
+          "410": {
+            "description": "The link's publish token no longer names the stored report. A script-free page linking to the current report, sent with Cache-Control: no-store.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "500": {
             "$ref": "#/components/responses/ServerError"
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "v",
+            "in": "query",
+            "required": false,
+            "description": "Publish token from a /book-gig report link. Present but empty, repeated, different from the stored token, or sent when none is stored returns 410.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       },
       "delete": {
         "tags": [
@@ -9905,6 +9926,10 @@
           },
           "metadata": {
             "type": "object"
+          },
+          "publishToken": {
+            "type": "string",
+            "description": "Token of the /book-gig publish this HTML comes from. Stored trimmed; omitted or blank stores null, so any overwrite invalidates earlier ?v= links."
           }
         }
       },
@@ -9941,6 +9966,13 @@
           },
           "metadata": {
             "type": "object"
+          },
+          "publishToken": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Token of the publish the stored HTML comes from, or null."
           }
         }
       },
