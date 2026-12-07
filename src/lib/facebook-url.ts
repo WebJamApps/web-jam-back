@@ -3,6 +3,10 @@
 // Returns the value to store ('' clears it), or null when the value must be refused.
 
 const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:(?!\d)/;
+// The stored string itself must be an absolute link: a browser resolves forms the URL
+// parser forgives, such as `https:/facebook.com/x` or `https:facebook.com/x`, against
+// the page's own host.
+const ABSOLUTE_HTTP_RE = /^https?:\/\/[^/\\]/i;
 const ALLOWED_EXACT_HOSTS = new Set(['facebook.com', 'fb.com', 'www.fb.com', 'fb.me', 'www.fb.me']);
 
 function isFacebookHost(hostname: string): boolean {
@@ -15,6 +19,7 @@ export function normalizeFacebookUrl(value: unknown): string | null {
   if (trimmed === '') return '';
   if (/\s/.test(trimmed)) return null;
   const candidate = SCHEME_RE.test(trimmed) ? trimmed : `https://${trimmed}`;
+  if (!ABSOLUTE_HTTP_RE.test(candidate)) return null;
   let url: URL;
   try {
     url = new URL(candidate);

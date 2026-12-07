@@ -38,11 +38,34 @@ describe('normalizeFacebookUrl', () => {
     'none',
     'https://www.facebook.com/two words',
     'https://www.facebook.com:abc/venue',
+    'https:/facebook.com/Venue',
+    'https:facebook.com/Venue',
+    'http:facebook.com/Venue',
+    'https:\\\\facebook.com/Venue',
+    '/facebook.com/Venue',
+    '//facebook.com/Venue',
   ])('refuses %j', (input) => {
     expect(normalizeFacebookUrl(input)).toBeNull();
   });
 
   it.each([null, 123, {}, [], true])('refuses the non-string %j', (input) => {
     expect(normalizeFacebookUrl(input)).toBeNull();
+  });
+
+  // web-jam-back PR 1303 review: the stored string, used as a link on an HTTPS admin page,
+  // must open Facebook, never the page's own host.
+  it.each([
+    'https://www.facebook.com/TwinCreeksBrewing',
+    'http://facebook.com/sweetdonkeycoffee',
+    'facebook.com/ApocalypseAleWorks',
+    'https://m.facebook.com/profile.php?id=1000123456789',
+    'fb.me/clementinecafeva',
+    'https://fb.com/thewaterdogtaphouse',
+  ])('stores %j as a link that opens Facebook from an HTTPS page', (input) => {
+    const stored = normalizeFacebookUrl(input);
+    expect(stored).not.toBeNull();
+    const opened = new URL(stored as string, 'https://web-jam.com/admin/venues');
+    expect(opened.hostname).not.toBe('web-jam.com');
+    expect(/(^|\.)facebook\.com$|^(www\.)?fb\.(com|me)$/.test(opened.hostname)).toBe(true);
   });
 });
