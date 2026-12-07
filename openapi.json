@@ -770,7 +770,7 @@
         ],
         "operationId": "createVenue",
         "summary": "Create or update a matching venue",
-        "description": "Matches an existing venue by name, city and normalized street address, otherwise creates a new record. instagramUsername is checked before writes: only letters, numbers, periods and underscores, at most 30 characters, without @. Empty string clears it; omission leaves an existing username unchanged. Operator and dotted updates targeting instagramUsername are refused.",
+        "description": "Matches an existing venue by name, city and normalized street address, otherwise creates a new record. instagramUsername is checked before writes: only letters, numbers, periods and underscores, at most 30 characters, without @. Empty string clears it; omission leaves an existing username unchanged. Operator and dotted updates targeting instagramUsername are refused. facebookUrl is checked before writes: a Facebook page address on facebook.com (or a subdomain), fb.com or fb.me with a page path; https:// is added when no scheme is given. Empty string clears it; omission leaves an existing link unchanged. Operator and dotted updates targeting facebookUrl are refused.",
         "security": [
           {
             "bearerAuth": []
@@ -811,7 +811,7 @@
             }
           },
           "400": {
-            "description": "Invalid venue fields, including instagramUsername; nothing is written.",
+            "description": "Invalid venue fields, including instagramUsername and facebookUrl; nothing is written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -850,7 +850,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Matching venues with derived booking status and gig links.",
+            "description": "Matching venues with derived booking status and gig links, including facebookUrl when set.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1056,7 +1056,7 @@
         ],
         "operationId": "updateVenue",
         "summary": "Update one venue",
-        "description": "Merges only the submitted fields into the selected venue. instagramUsername is checked before writes: only letters, numbers, periods and underscores, at most 30 characters, without @. Empty string clears it; omission leaves an existing username unchanged. Operator and dotted updates targeting instagramUsername are refused. An existing address cannot be removed. An existing ZIP code cannot be removed.",
+        "description": "Merges only the submitted fields into the selected venue. instagramUsername is checked before writes: only letters, numbers, periods and underscores, at most 30 characters, without @. Empty string clears it; omission leaves an existing username unchanged. Operator and dotted updates targeting instagramUsername are refused. facebookUrl is checked before writes: a Facebook page address on facebook.com (or a subdomain), fb.com or fb.me with a page path; https:// is added when no scheme is given. Empty string clears it; omission leaves an existing link unchanged. Operator and dotted updates targeting facebookUrl are refused. An existing address cannot be removed. An existing ZIP code cannot be removed.",
         "security": [
           {
             "bearerAuth": []
@@ -1087,7 +1087,7 @@
             }
           },
           "400": {
-            "description": "Invalid venue fields, including instagramUsername; nothing is written.",
+            "description": "Invalid venue fields, including instagramUsername and facebookUrl; nothing is written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1125,7 +1125,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The venue, including instagramUsername when set.",
+            "description": "The venue, including instagramUsername and facebookUrl when set.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1166,7 +1166,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Soft-deletes the venue by setting its status to archived. An optional actor overrides the authenticated subject.",
+        "description": "Soft-deletes the venue by setting its status to archived; every other field, including facebookUrl, is kept. An optional actor overrides the authenticated subject.",
         "x-required-capabilities": [
           "venue:delete"
         ],
@@ -7758,6 +7758,14 @@
             "maxLength": 20,
             "pattern": "^[0-9]{0,20}(?![\\s\\S])",
             "description": "Optional Facebook Page ID for Instagram location tagging, stored as digits. Empty string clears it; omission preserves the stored value on updates."
+          },
+          "facebookUrl": {
+            "type": "string",
+            "description": "Optional public Facebook page address, separate from facebookPageId. Accepts facebook.com or any subdomain, fb.com or fb.me with a page path; https:// is added when no scheme is given. Empty string clears it; omission preserves the stored value on updates.",
+            "examples": [
+              "https://www.facebook.com/TwinCreeksBrewing",
+              ""
+            ]
           },
           "instagramUsername": {
             "type": "string",
