@@ -20,6 +20,13 @@ import {
   type MapListingModelLike,
   type RawOvertureListingRow,
 } from '#src/model/venue/map-listing-refresh.js';
+import {
+  MORE_THAN_ONE_LISTING,
+  NO_LISTING,
+  NO_META_SOURCE,
+  matchListing,
+  namesMatch,
+} from '#src/model/venue/facebook-page-id-match.js';
 
 interface StoredLockDoc {
   listingId: string;
@@ -1230,5 +1237,83 @@ describe('map-listing-refresh.ts: refreshMapListings outcomes table', () => {
     expect(store.snapshot().map((d) => d.listingId)).toEqual(['ov-B', 'ov-C']);
     expect(store.docs.get('ov-B')?.name).toBe('Replacement Venue B');
     expect(store.docs.get('ov-C')?.name).toBe('Replacement Venue C');
+  });
+});
+
+describe('map-listing-refresh.ts: the Meta source (#1253)', () => {
+  it('selects the record_id of the source whose dataset is meta in the DuckDB query', () => {
+    expect(buildOvertureDuckDbQuery('2026-10-21.0'))
+      .toContain("list_filter(sources, lambda s: s.dataset = 'meta')[1].record_id), '') AS metaPlaceId");
+  });
+
+  it('keeps a numeric metaPlaceId and drops a missing, blank or non-numeric one', () => {
+    expect(normalizeMapListing(sampleRow({ metaPlaceId: ' 378590115336095 ' }), SAMPLE_RELEASE, SAMPLE_DOWNLOADED_AT)?.metaPlaceId)
+      .toBe('378590115336095');
+    for (const metaPlaceId of [undefined, '', '   ', 'abc123', '1'.repeat(21), 378590115336095]) {
+      const rec = normalizeMapListing(sampleRow({ metaPlaceId }), SAMPLE_RELEASE, SAMPLE_DOWNLOADED_AT);
+      expect(rec).not.toBeNull();
+      expect(rec).not.toHaveProperty('metaPlaceId');
+    }
+  });
+
+  it('unsets a metaPlaceId a later refresh no longer carries', async () => {
+    const ops: MapListingBulkOperation[] = [];
+    const model: MapListingModelLike = {
+      findOneAndUpdate: vi.fn(async (_f, update) => ({
+        listingId: MAP_LISTING_LOCK_ID,
+        lockOwner: 'owner-1',
+        lockEpoch: 1,
+        ...((update as { $set?: Record<string, unknown> }).$set || {}),
+      })),
+      countDocuments: vi.fn(async () => 0),
+      bulkWrite: vi.fn(async (batch: MapListingBulkOperation[]) => { ops.push(...batch); }),
+      deleteMany: vi.fn(async () => ({ deletedCount: 0 })),
+    };
+    await refreshMapListings({
+      fetchAnswer: async () => ({ release: SAMPLE_RELEASE, rows: [sampleRow(), sampleRow({ listingId: 'ov-2', metaPlaceId: '42' })] }),
+      model,
+      ownerId: 'owner-1',
+    });
+    expect(ops[0].updateOne.update.$unset).toHaveProperty('metaPlaceId', 1);
+    expect(ops[1].updateOne.update.$set.metaPlaceId).toBe('42');
+    expect(ops[1].updateOne.update.$unset ?? {}).not.toHaveProperty('metaPlaceId');
+  });
+});
+
+describe('facebook-page-id-match.ts: the shared match (#1253)', () => {
+  const venue = { name: 'Durty Bull Brewing Company', city: 'Gastonia', address: '126 South Trenton Street' };
+  const durty = { name: "Durty Bull Brewing Co.", street: '126 S Trenton St', metaPlaceId: '378590115336095' };
+
+  it('matches names the way /venue-mining dedupes', () => {
+    expect(namesMatch("Macado's", 'Macados')).toBe(true);
+    expect(namesMatch('Durty Bull', 'Durty Bull Brewing Company')).toBe(true);
+    expect(namesMatch('Spot', 'Spot on Kirk')).toBe(false);
+    expect(namesMatch('', 'Anything')).toBe(false);
+    expect(namesMatch('Olde Salem', 'Parkway Brewing')).toBe(false);
+  });
+
+  it('returns the number of the one listing whose name matches', () => {
+    expect(matchListing(venue, [durty, { name: 'Other Place', street: '1 Main St', metaPlaceId: '9' }]))
+      .toEqual({ found: true, metaPlaceId: '378590115336095' });
+  });
+
+  it('tells two same-name listings apart by the normalized street', () => {
+    const elsewhere = { name: 'Durty Bull Brewing Company', street: '900 Other Rd', metaPlaceId: '111' };
+    expect(matchListing(venue, [elsewhere, durty])).toEqual({ found: true, metaPlaceId: '378590115336095' });
+  });
+
+  it('finds no listing when the street cannot tell same-name listings apart', () => {
+    const twin = { ...durty, metaPlaceId: '222' };
+    expect(matchListing(venue, [durty, twin])).toEqual({ found: false, reason: MORE_THAN_ONE_LISTING });
+    const neither = [{ ...durty, street: '1 A St' }, { ...durty, street: '2 B St' }];
+    expect(matchListing(venue, neither)).toEqual({ found: false, reason: MORE_THAN_ONE_LISTING });
+    expect(matchListing({ ...venue, address: '' }, [durty, twin])).toEqual({ found: false, reason: MORE_THAN_ONE_LISTING });
+  });
+
+  it('reports no listing, and a listing with no Meta source, without guessing', () => {
+    expect(matchListing(venue, [])).toEqual({ found: false, reason: NO_LISTING });
+    expect(matchListing(venue, [{ name: 'Elsewhere Tavern', street: '1 Main St', metaPlaceId: '5' }]))
+      .toEqual({ found: false, reason: NO_LISTING });
+    expect(matchListing(venue, [{ name: durty.name, street: durty.street }])).toEqual({ found: false, reason: NO_META_SOURCE });
   });
 });

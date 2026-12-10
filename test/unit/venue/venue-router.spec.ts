@@ -2,6 +2,7 @@ import app from '#src/index.js';
 import venueModel from '#src/model/venue/venue-facade.js';
 import userModel from '#src/model/user/user-facade.js';
 import authUtils from '#src/auth/authUtils.js';
+import MapListing from '#src/model/venue/map-listing-schema.js';
 import request, { type ApiResponse } from '../../helpers/api.js';
 
 const realFetch = globalThis.fetch.bind(globalThis);
@@ -366,5 +367,124 @@ describe('Venue Router (PATCH /venue/:id)', () => {
 
     expect(rDiscover.status).toBe(403);
     expect(rDiscover.body.message).not.toBe('Find id is invalid');
+  });
+});
+
+describe('Venue Facebook Page ID fill from the Overture listing (#1253)', () => {
+  const allowedUrl = JSON.parse(process.env.AllowUrl || '{}').urls[0];
+  const ADMIN_EMAIL = 'fb-fill-admin@example.com';
+  const AGENT_EMAIL = 'fb-fill-agent@example.com';
+  let adminId = '';
+  let agentId = '';
+  let r: ApiResponse;
+  const auth = (id: string) => ({ origin: allowedUrl, Authorization: `Bearer ${authUtils.createJWT({ _id: id })}` });
+  const listing = (listingId: string, name: string, street: string, city: string, metaPlaceId?: string) => ({
+    listingId, name, street, city, kind: 'brewery', location: { type: 'Point', coordinates: [-81.18, 35.26] },
+    release: '2026-10-21.0', downloadedAt: new Date('2026-11-02T06:00:00.000Z'), ...(metaPlaceId ? { metaPlaceId } : {}),
+  });
+
+  beforeEach(async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+      if (String(url).startsWith('https://geocoding.geo.census.gov/')) {
+        return Promise.resolve(Response.json({ result: { addressMatches: [] } }));
+      }
+      return realFetch(url, init);
+    });
+    await venueModel.deleteMany({});
+    await MapListing.deleteMany({});
+    await userModel.deleteMany({ email: { $in: [ADMIN_EMAIL, AGENT_EMAIL] } });
+    const admin = await userModel.create({ name: 'fb-admin', email: ADMIN_EMAIL, userType: 'JaM-admin' }) as unknown as { _id: object };
+    const agent = await userModel.create({
+      name: 'fb-agent', email: AGENT_EMAIL, privileges: ['venue:create', 'venue:edit', 'venue:delete'],
+    }) as unknown as { _id: object };
+    adminId = String(admin._id);
+    agentId = String(agent._id);
+    await MapListing.create([
+      listing('ov-durty', 'Durty Bull Brewing Company', '126 S Trenton St', 'Gastonia', '378590115336095'),
+      listing('ov-macado-1', "Macado's", '120 Church Ave SW', 'Roanoke', '111'),
+      listing('ov-macado-2', "Macado's", '4237 Electric Rd', 'Roanoke', '222'),
+      listing('ov-twin-1', 'Twin Tavern', '1 Main St', 'Salem', '333'),
+      listing('ov-twin-2', 'Twin Tavern', '2 Main St', 'Salem', '444'),
+      listing('ov-nometa', 'Quiet Cafe', '5 Main St', 'Salem'),
+    ]);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await MapListing.deleteMany({});
+  });
+
+  it('fills every empty venue, never changes a set number, reports the rest, and changes nothing on a second run', async () => {
+    const durty = await venueModel.create({ name: 'Durty Bull Brewing', address: '126 South Trenton Street', city: 'gastonia' });
+    const macado = await venueModel.create({ name: "Macado's", address: '4237 Electric Road', city: 'Roanoke' });
+    const kept = await venueModel.create({ name: "Macado's", address: '120 Church Ave SW', city: 'Roanoke', facebookPageId: '999' });
+    await venueModel.create({ name: 'Twin Tavern', address: '9 Elm St', city: 'Salem', facebookPageId: '' });
+    await venueModel.create({ name: 'Quiet Cafe', address: '5 Main St', city: 'Salem' });
+    await venueModel.create({ name: 'Nowhere Pub', address: '7 Oak St', city: 'Salem' });
+    await venueModel.create({ name: 'No City Bar', address: '8 Oak St' });
+
+    r = await request(app).post('/venue/facebook-page-ids').set(auth(adminId));
+    expect(r.status).toBe(200);
+    expect(r.body.filled).toBe(2);
+    expect(r.body.unmatched).toEqual(expect.arrayContaining([
+      { name: 'Twin Tavern', reason: 'more than one listing' },
+      { name: 'Quiet Cafe', reason: 'listing has no Meta source' },
+      { name: 'Nowhere Pub', reason: 'no listing' },
+      { name: 'No City Bar', reason: 'no listing' },
+    ]));
+    expect(r.body.unmatched).toHaveLength(4);
+    expect((await venueModel.findById(String(durty._id)))?.facebookPageId).toBe('378590115336095');
+    expect((await venueModel.findById(String(macado._id)))?.facebookPageId).toBe('222');
+    expect((await venueModel.findById(String(kept._id)))?.facebookPageId).toBe('999');
+
+    r = await request(app).post('/venue/facebook-page-ids').set(auth(adminId));
+    expect(r.status).toBe(200);
+    expect(r.body.filled).toBe(0);
+    expect(r.body.unmatched).toHaveLength(4);
+  });
+
+  it('answers 503 and writes nothing before the listings have loaded', async () => {
+    await MapListing.deleteMany({});
+    const venue = await venueModel.create({ name: 'Durty Bull Brewing', address: '126 S Trenton St', city: 'Gastonia' });
+    r = await request(app).post('/venue/facebook-page-ids').set(auth(adminId));
+    expect(r.status).toBe(503);
+    expect(r.body.message).toBe('Venue listings have not loaded yet');
+    expect((await venueModel.findById(String(venue._id)))?.facebookPageId).toBeUndefined();
+  });
+
+  it('refuses a login without the admin role, a missing login, and reports a failed read', async () => {
+    r = await request(app).post('/venue/facebook-page-ids').set(auth(agentId));
+    expect(r.status).toBe(403);
+    r = await request(app).post('/venue/facebook-page-ids').set({ origin: allowedUrl });
+    expect(r.status).toBe(401);
+    vi.spyOn(venueModel, 'find').mockRejectedValueOnce(new Error('db down'));
+    r = await request(app).post('/venue/facebook-page-ids').set(auth(adminId));
+    expect(r.status).toBe(500);
+    expect(r.body.message).toBe('db down');
+  });
+
+  it('fills a new venue on create, keeps a number the caller sent, and leaves an unmatched venue without one', async () => {
+    r = await request(app).post('/venue').set(auth(agentId))
+      .send({ name: 'Durty Bull Brewing Company', address: '126 S Trenton St', city: 'Gastonia', zipCode: '28052' });
+    expect(r.status).toBe(201);
+    expect(r.body.facebookPageId).toBe('378590115336095');
+
+    r = await request(app).post('/venue').set(auth(agentId))
+      .send({ name: "Macado's", address: '120 Church Ave SW', city: 'Roanoke', zipCode: '24011', facebookPageId: '555' });
+    expect(r.status).toBe(201);
+    expect(r.body.facebookPageId).toBe('555');
+
+    r = await request(app).post('/venue').set(auth(agentId))
+      .send({ name: 'Twin Tavern', address: '9 Elm St', city: 'Salem', zipCode: '24153' });
+    expect(r.status).toBe(201);
+    expect(r.body.facebookPageId).toBeUndefined();
+  });
+
+  it('never fails a create when the listing lookup fails', async () => {
+    vi.spyOn(MapListing, 'find').mockImplementationOnce(() => { throw new Error('listings down'); });
+    r = await request(app).post('/venue').set(auth(agentId))
+      .send({ name: 'Durty Bull Brewing Company', address: '126 S Trenton St', city: 'Gastonia', zipCode: '28052' });
+    expect(r.status).toBe(201);
+    expect(r.body.facebookPageId).toBeUndefined();
   });
 });
