@@ -249,6 +249,49 @@ describe('The Gig API', () => {
     });
   });
 
+  describe('GET /gig/:id/announce-image/<stamp>.jpg (#1252)', () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    const mockSource = (answer: () => Response) => vi.spyOn(global, 'fetch').mockImplementation((url, init) => (
+      String(url) === 'https://example.com/source.png' ? Promise.resolve(answer()) : realFetch(url, init)
+    ));
+    const makeGig = () => GigModel.create({ venue: 'Announce Venue', announceImageUrl: 'https://example.com/source.png' });
+
+    it('serves the saved picture without auth for any stamp, the same as the unstamped address', async () => {
+      const pngImage = await sharp({
+        create: {
+          width: 120, height: 120, channels: 3, background: { r: 10, g: 20, b: 30 },
+        },
+      }).png().toBuffer();
+      const gig = await makeGig();
+      const source = mockSource(() => new Response(new Uint8Array(pngImage)));
+      const unstamped = await request(app).get(`/gig/${gig._id}/announce-image.jpg`).set({ origin: allowedUrl });
+      expect(unstamped.status).toBe(200);
+
+      for (const stamp of ['1790000000000', '1790000060000', 'anything']) {
+        r = await request(app).get(`/gig/${gig._id}/announce-image/${stamp}.jpg`).set({ origin: allowedUrl });
+        expect(r.status).toBe(200);
+        expect(r.headers['content-type']).toContain('image/jpeg');
+        expect(r.body).toBe(unstamped.body);
+      }
+      expect(source.mock.calls.filter(([url]) => String(url) === 'https://example.com/source.png')).toHaveLength(4);
+    });
+
+    it.each(['6ae4fa4e3ad5019fd1248d7b', 'not-a-valid-id'])('404s for the unknown gig %s', async (gigId) => {
+      r = await request(app).get(`/gig/${gigId}/announce-image/1790000000000.jpg`).set({ origin: allowedUrl });
+      expect(r.status).toBe(404);
+      expect(r.body.message).toBe('gig not found');
+    });
+
+    it('502s when the source image cannot be fetched', async () => {
+      const gig = await makeGig();
+      mockSource(() => new Response('gone', { status: 404 }));
+      r = await request(app).get(`/gig/${gig._id}/announce-image/1790000000000.jpg`).set({ origin: allowedUrl });
+      expect(r.status).toBe(502);
+      expect(r.body.message).toBe('source image could not be fetched or read');
+    });
+  });
+
   describe('POST /gig/:id/announce (#962)', () => {
     const META_ENV_KEYS = ['META_IG_USER_ID', 'META_IG_ACCESS_TOKEN'] as const;
     let originalEnv: Record<string, string | undefined>;
@@ -314,7 +357,7 @@ describe('The Gig API', () => {
       expect(calls).toHaveLength(3);
       expect(String(calls[1][0])).toMatch(/\/container-1\?fields=status_code%2Cstatus/);
       const form = new URLSearchParams(calls[0][1]?.body as string);
-      expect(form.get('image_url')).toMatch(/\/gig\/[^/]+\/announce-image\.jpg$/);
+      expect(form.get('image_url')).toMatch(/\/gig\/[^/]+\/announce-image\/\d{13}\.jpg$/);
       expect(JSON.parse(form.get('user_tags')!)).toEqual([
         { username: 'chemmariasherman', x: 0.25, y: 0.85 }, { username: 'venue', x: 0.75, y: 0.85 },
       ]);

@@ -258,6 +258,57 @@
         }
       }
     },
+    "/gig/{id}/announce-image/{stamp}.jpg": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/GigId"
+        },
+        {
+          "name": "stamp",
+          "in": "path",
+          "required": true,
+          "description": "The time of the announce in milliseconds. It only makes the address new and never changes what is served.",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "tags": [
+          "gigs"
+        ],
+        "operationId": "getStampedAnnounceImage",
+        "summary": "Public padded-JPEG image address given to Instagram for one announce",
+        "description": "Public. Serves the same picture as /gig/{id}/announce-image.jpg at an address no earlier announce used, so Instagram fetches it again.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The image.",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/MessageNotFound"
+          },
+          "502": {
+            "description": "Source image could not be fetched or read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/gig/{id}": {
       "parameters": [
         {
@@ -424,7 +475,7 @@
         ],
         "operationId": "announceGig",
         "summary": "Announce a gig on the Josh Sherman Instagram",
-        "description": "Converts the caption to plain text, saves the chosen image source as announceImageUrl, and publishes the public /gig/{id}/announce-image.jpg with tags and collaborators through Instagram v25.0. A failed media request with a location is retried once without it before waiting and publishing. Success sets announcedAt and appends the time and chosen image source to announcements. The image source is imageUrl, else promoImageUrl, else /gig/promo-default.jpg.",
+        "description": "Converts the caption to plain text, saves the chosen image source as announceImageUrl, and publishes the public /gig/{id}/announce-image/{stamp}.jpg, a new address for every announce, with tags and collaborators through Instagram v25.0. A failed media request with a location is retried once without it before waiting and publishing. Success sets announcedAt and appends the time and chosen image source to announcements. The image source is imageUrl, else promoImageUrl, else /gig/promo-default.jpg.",
         "security": [
           {
             "bearerAuth": []

@@ -26,10 +26,11 @@ describe('Gig announce', () => {
     user: 'admin', params: { id: gigId }, body, protocol: 'http', get: () => 'localhost:7000',
   } as unknown as Request, res);
   it('saves the source before publishing the public JPEG with both tags', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1790000000000);
     await announce({ caption: '<p>Hi <a href="https://example.com">there</a></p>', imageUrl: 'https://example.com/custom.png',
       userTags: ['chemmariasherman', 'venue.name'] });
     expect(c.model.findByIdAndUpdate).toHaveBeenNthCalledWith(1, id, { announceImageUrl: 'https://example.com/custom.png' });
-    expect(publishToInstagram).toHaveBeenCalledWith('Hi https://example.com', `http://localhost:7000/gig/${id}/announce-image.jpg`, [
+    expect(publishToInstagram).toHaveBeenCalledWith('Hi https://example.com', `http://localhost:7000/gig/${id}/announce-image/1790000000000.jpg`, [
       { username: 'chemmariasherman', x: 0.25, y: 0.85 }, { username: 'venue.name', x: 0.75, y: 0.85 },
     ], key, { collaborators: [], locationId: undefined });
     expect(c.model.findByIdAndUpdate).toHaveBeenNthCalledWith(2, id, {
@@ -37,6 +38,16 @@ describe('Gig announce', () => {
       $push: { announcements: { at: expect.any(Date), imageUrl: 'https://example.com/custom.png' } },
     });
     expect(res.json).toHaveBeenCalledWith({ instagram: { ok: true, id: 'post' } });
+  });
+  it('gives Instagram a new image address for every announcement of one gig (#1252)', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1790000000000);
+    await announce({ caption: 'Hi' });
+    now.mockReturnValue(1790000060000);
+    await announce({ caption: 'Hi' });
+    expect(vi.mocked(publishToInstagram).mock.calls.map((call) => call[1])).toEqual([
+      `http://localhost:7000/gig/${id}/announce-image/1790000000000.jpg`,
+      `http://localhost:7000/gig/${id}/announce-image/1790000060000.jpg`,
+    ]);
   });
   it('uses the gig source and preserves the venue position when Maria is cleared', async () => {
     await announce({ caption: 'Hi', userTags: ['', 'venue'] });
