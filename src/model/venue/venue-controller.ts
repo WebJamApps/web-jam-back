@@ -871,8 +871,6 @@ class VenueController extends Controller {
     if ('error' in resolved) return res.status(resolved.error.status).json({ message: resolved.error.message });
     const { existing } = resolved;
     const locationUpdate = await censusLocationUpdate(body, existing);
-    const facebookPageId = await VenueController.matchFacebookPageId(body, existing);
-    if (facebookPageId) body.facebookPageId = facebookPageId;
 
     // #983/#985 — non-blocking "email also on '<venueName>'" notice: never
     // awaited in a way that could fail the create, and never used to
@@ -908,6 +906,8 @@ class VenueController extends Controller {
     }
     const createBody: Record<string, unknown> = { ...body, ...locationUpdate, status: body.status || 'active', lastModifiedBy: actor };
     if (emailNote) createBody.notes = VenueController.appendNote(body.notes, emailNote);
+    const facebookPageId = await VenueController.matchFacebookPageId(body);
+    if (facebookPageId) createBody.facebookPageId = facebookPageId;
     let doc;
     try {
       doc = await this.model.create(createBody);
@@ -915,17 +915,15 @@ class VenueController extends Controller {
     return res.status(201).json(doc);
   }
 
-  // #1253 — the fill on create: a venue that will have no facebookPageId gets
+  // #1253 — the fill on create: a new venue sent with no facebookPageId gets
   // the number of its Overture listing's Meta source, when the match finds
-  // one. Best effort: a failed lookup never fails the create.
-  static async matchFacebookPageId(body: VenueBody, existing: Record<string, unknown> | null): Promise<string | undefined> {
-    if (body.facebookPageId || (existing && existing.facebookPageId)) return undefined;
+  // one. Only a fresh insert is filled: an upsert onto an existing venue never
+  // writes a matched number, so it cannot overwrite one an admin saves while
+  // the request runs. Best effort: a failed lookup never fails the create.
+  static async matchFacebookPageId(body: VenueBody): Promise<string | undefined> {
+    if (body.facebookPageId) return undefined;
     try {
-      return await findFacebookPageId({
-        name: body.name || String(existing?.name || ''),
-        city: body.city || String(existing?.city || ''),
-        address: body.address || String(existing?.address || ''),
-      });
+      return await findFacebookPageId({ name: body.name, city: body.city, address: body.address });
     } catch {
       return undefined;
     }

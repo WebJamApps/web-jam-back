@@ -480,6 +480,23 @@ describe('Venue Facebook Page ID fill from the Overture listing (#1253)', () => 
     expect(r.body.facebookPageId).toBeUndefined();
   });
 
+  it('keeps a number an admin saves between the duplicate lookup and the update of a duplicate POST', async () => {
+    const venue = await venueModel.create({ name: 'Durty Bull Brewing Company', address: '126 S Trenton St', city: 'Gastonia' });
+    const realFind = venueModel.find.bind(venueModel);
+    vi.spyOn(venueModel, 'find').mockImplementationOnce(async (query) => {
+      const candidates = await realFind(query);
+      await venueModel.findByIdAndUpdate(String(venue._id), { facebookPageId: '777' });
+      return candidates;
+    });
+    r = await request(app).post('/venue').set(auth(agentId))
+      .send({ name: 'Durty Bull Brewing Company', address: '126 S Trenton St', city: 'Gastonia', zipCode: '28052', phone: '704-555-0100' });
+    expect(r.status).toBe(200);
+    const stored = await venueModel.findById(String(venue._id));
+    expect(stored?.facebookPageId).toBe('777');
+    expect(stored?.phone).toBe('704-555-0100');
+    expect(await realFind({})).toHaveLength(1);
+  });
+
   it('never fails a create when the listing lookup fails', async () => {
     vi.spyOn(MapListing, 'find').mockImplementationOnce(() => { throw new Error('listings down'); });
     r = await request(app).post('/venue').set(auth(agentId))
