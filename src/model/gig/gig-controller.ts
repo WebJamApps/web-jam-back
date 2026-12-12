@@ -141,9 +141,10 @@ class GigController extends ArtistController {
     return res.sendFile(assetPath);
   }
 
-  // GET /gig/:id/announce-image.jpg — public, no auth (#1202). Serves the gig's
-  // announce image converted to JPEG and padded to an allowed Instagram
-  // aspect ratio (4:5 to 1.91:1) without cropping.
+  // GET /gig/:id/announce-image.jpg and /gig/:id/announce-image/:stamp.jpg —
+  // public, no auth (#1202). Serves the gig's announce image converted to JPEG
+  // and padded to an allowed Instagram aspect ratio (4:5 to 1.91:1) without
+  // cropping. The stamp is never read (#1252).
   async getAnnounceImage(req: Request<{ id: string }>, res: Response): Promise<unknown> {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(404).json({ message: 'gig not found' });
@@ -208,7 +209,9 @@ class GigController extends ArtistController {
       return res.status(500).json({ message: 'Announce image could not be saved' });
     }
     const captionText = htmlCaptionToText(body.caption);
-    const publicImageUrl = `${selfBaseUrl(req)}/gig/${req.params.id}/announce-image.jpg`;
+    // A new address for every announcement, so Instagram cannot post a copy it
+    // kept from an earlier fetch of this gig (#1252).
+    const publicImageUrl = `${selfBaseUrl(req)}/gig/${req.params.id}/announce-image/${Date.now()}.jpg`;
     const instagram = await publishToInstagram(captionText, publicImageUrl, tags, key, instagramOptions);
     if (instagram.ok) {
       // A stamp failure must not invite a duplicate post by hiding publish success.
