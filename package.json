@@ -68,7 +68,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.prod.json && tsc --noEmit",
     "cleanup": "rimraf yarn.lock && rimraf package-lock.json && rimraf node_modules && rimraf JaMmusic && rimraf build && rimraf coverage",
     "cleaninstall": "npm install -g npm@latest && npm install -g rimraf && npm run cleanup && npm cache clean --force && npm install",
-    "smoketest": "npm run cleanup && npm install --omit=dev",
+    "smoketest": "npm ci --omit=dev",
     "node:debug": "node --inspect-brk index.js",
     "jscpd": "jscpd src",
     "lint:openapi": "redocly lint openapi.json",
