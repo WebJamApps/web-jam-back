@@ -16,6 +16,7 @@ import {
   undoRejectDiscoverListing,
 } from './discover-listings.js';
 import { MAP_LISTING_LOCK_ID } from './map-listing-refresh.js';
+import { fillFacebookPageIds, findFacebookPageId, listingsLoaded, type VenueModelForFill } from './facebook-page-id-match.js';
 import userModel from '../user/user-facade.js';
 import gigModel from '../gig/gig-facade.js';
 import {
@@ -905,11 +906,27 @@ class VenueController extends Controller {
     }
     const createBody: Record<string, unknown> = { ...body, ...locationUpdate, status: body.status || 'active', lastModifiedBy: actor };
     if (emailNote) createBody.notes = VenueController.appendNote(body.notes, emailNote);
+    const facebookPageId = await VenueController.matchFacebookPageId(body);
+    if (facebookPageId) createBody.facebookPageId = facebookPageId;
     let doc;
     try {
       doc = await this.model.create(createBody);
     } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
     return res.status(201).json(doc);
+  }
+
+  // #1253 — the fill on create: a new venue sent with no facebookPageId gets
+  // the number of its Overture listing's Meta source, when the match finds
+  // one. Only a fresh insert is filled: an upsert onto an existing venue never
+  // writes a matched number, so it cannot overwrite one an admin saves while
+  // the request runs. Best effort: a failed lookup never fails the create.
+  static async matchFacebookPageId(body: VenueBody): Promise<string | undefined> {
+    if (body.facebookPageId) return undefined;
+    try {
+      return await findFacebookPageId({ name: body.name, city: body.city, address: body.address });
+    } catch {
+      return undefined;
+    }
   }
 
   // #987 — validates/normalizes a PATCH body's `address` in place (mutates
@@ -1094,6 +1111,21 @@ class VenueController extends Controller {
   async authorizeAdminOnly(req: AuthRequest): Promise<AuthzResult> {
     const auth = await this.authorizeAdminUser(req);
     return 'error' in auth ? auth.error : null;
+  }
+
+  // POST /venue/facebook-page-ids — admin-only (#1253). Fills every venue with
+  // no facebookPageId from its Overture listing's Meta source; never changes
+  // a number already set; safe to run again.
+  async fillFacebookPageIds(req: Request, res: Response): Promise<unknown> {
+    const guardErr = await this.authorizeAdminOnly(req as AuthRequest);
+    if (guardErr) return res.status(guardErr.status).json({ message: guardErr.message });
+    try {
+      if (!await listingsLoaded()) return res.status(503).json({ message: 'Venue listings have not loaded yet' });
+      const result = await fillFacebookPageIds(this.model as unknown as VenueModelForFill);
+      return res.status(200).json(result);
+    } catch (e) {
+      return res.status(500).json({ message: (e as Error).message });
+    }
   }
 
   // GET /venue/listings/search?q=<text> — admin-only search over the Overture listings copy (#1217).

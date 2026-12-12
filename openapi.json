@@ -971,6 +971,91 @@
         ]
       }
     },
+    "/venue/facebook-page-ids": {
+      "post": {
+        "tags": [
+          "venues"
+        ],
+        "operationId": "fillVenueFacebookPageIds",
+        "summary": "Fill every venue's Facebook Page ID from its Overture listing",
+        "description": "Admin-only. For every venue whose facebookPageId is empty, finds its listing in the mapListing copy (name as /venue-mining dedupes, in the venue's city, then the normalized street when more than one matches) and saves the listing's metaPlaceId. Never changes a number already set and can be run again. Requires JaM-admin or Developer with an empty privileges list.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "How many venues gained a number, and each venue left without one and why.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "filled",
+                    "unmatched"
+                  ],
+                  "properties": {
+                    "filled": {
+                      "type": "integer"
+                    },
+                    "unmatched": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "name",
+                          "reason"
+                        ],
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "type": "string",
+                            "enum": [
+                              "no listing",
+                              "more than one listing",
+                              "listing has no Meta source"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "description": "The venues or listings could not be read or written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The listings copy has not loaded yet; nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/venue/listings/search": {
       "get": {
         "tags": [

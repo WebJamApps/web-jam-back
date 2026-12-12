@@ -12,6 +12,13 @@ vi.mock('#src/model/venue/census-geocoder.js', async (importOriginal) => ({
   censusLocationUpdate: async () => ({}),
 }));
 
+// The location-number match reads the listings copy; its real behavior is
+// exercised in venue-router.spec.ts (#1253). Unit tests here find no listing.
+vi.mock('#src/model/venue/facebook-page-id-match.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('#src/model/venue/facebook-page-id-match.js')>(),
+  findFacebookPageId: async () => undefined,
+}));
+
 const c = controller as any;
 
 describe('Venue Controller', () => {
