@@ -473,4 +473,22 @@ describe('copy-to-dev: the copy', () => {
     expect(result.readBack).toMatchObject({ status: 'none', remaining: 0 });
     expect(result.clean).toBe(true);
   });
+
+  it('excludes musicmemberships and musicrecognition from copy-to-dev', async () => {
+    const s = setup();
+    s.manifests[RUN] = manifestOf({
+      users: USERS.length,
+      venues: VENUES.length,
+      facebooktokens: TOKENS.length,
+      musicmemberships: 3,
+      musicrecognition: 2,
+    });
+    const result = await copyToDev(s.opts);
+    const copiedNames = result.collections.map((c) => c.collection);
+    expect(copiedNames).not.toContain('musicmemberships');
+    expect(copiedNames).not.toContain('musicrecognition');
+    expect(s.dev.data.musicmemberships).toBeUndefined();
+    expect(s.dev.data.musicrecognition).toBeUndefined();
+    expect(result.clean).toBe(true);
+  });
 });

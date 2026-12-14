@@ -6,6 +6,10 @@ import { SKIPPED_BACKUP_COLLECTIONS } from '#src/lib/backup-export.js';
 import dropbox from '#src/lib/dropbox.js';
 import facebookTokenModel from '../facebook/facebook-schema.js';
 import {
+  MUSIC_MEMBERSHIP_COLLECTION,
+  MUSIC_RECOGNITION_COLLECTION,
+} from '../supporter/membership-schema.js';
+import {
   DATABASE,
   RestoreRefusal,
   accessTokenOf,
@@ -34,6 +38,11 @@ type Doc = Record<string, unknown>;
 const USERS = 'users';
 const FACEBOOK_TOKENS = facebookTokenModel.collection.collectionName;
 const PING_TIMEOUT_MS = 10_000;
+
+export const DEV_COPY_EXCLUDED_COLLECTIONS: ReadonlySet<string> = new Set([
+  MUSIC_MEMBERSHIP_COLLECTION,
+  MUSIC_RECOGNITION_COLLECTION,
+]);
 
 export const DEV_SETTING = 'DEV_MONGO_DB_URI';
 export const DEV_ASLEEP = 'the DEV database is asleep or cannot be reached; '
@@ -255,7 +264,9 @@ export async function copyToDev(opts: CopyToDevOptions): Promise<CopyResult> {
     const rawCounts = manifest.databases[DATABASE]?.collections;
     if (!rawCounts) throw new RestoreRefusal('files', `${opts.runName} holds no ${DATABASE} collections`);
     const counts = Object.fromEntries(
-      Object.entries(rawCounts).filter(([name]) => !SKIPPED_BACKUP_COLLECTIONS.has(name)),
+      Object.entries(rawCounts).filter(([name]) => (
+        !SKIPPED_BACKUP_COLLECTIONS.has(name) && !DEV_COPY_EXCLUDED_COLLECTIONS.has(name)
+      )),
     );
 
     progress('downloading and checking the run files');

@@ -10,6 +10,8 @@ import setlist from './model/setlist/setlist-router.js';
 import gig from './model/gig/gig-router.js';
 import subscriber from './model/subscriber/subscriber-router.js';
 import adminSubscriber from './model/subscriber/admin-subscriber-router.js';
+import supporter from './model/supporter/supporter-router.js';
+import adminSupporter from './model/supporter/admin-supporter-router.js';
 import promo from './model/promo/promo-router.js';
 import venue from './model/venue/venue-router.js';
 import template from './model/template/template-router.js';
@@ -38,6 +40,8 @@ export default function route(app: Express): void {
   router.use('/livestream', livestream);
   router.use('/subscriber', subscriber);
   router.use('/admin/subscriber', adminSubscriber);
+  router.use('/supporter', supporter);
+  router.use('/admin/supporter', adminSupporter);
   router.use('/promo', promo);
   router.use('/venue', venue);
   router.use('/template', template);

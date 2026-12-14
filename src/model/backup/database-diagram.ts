@@ -14,6 +14,7 @@ import '#src/model/setlist/setlist-schema.js';
 import '#src/model/song/song-schema.js';
 import '#src/model/asset/asset-schema.js';
 import '#src/model/subscriber/subscriber-schema.js';
+import '#src/model/supporter/membership-schema.js';
 import '#src/model/template/template-schema.js';
 import '#src/model/user/user-schema.js';
 import '#src/model/venue/map-listing-schema.js';
