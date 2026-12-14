@@ -12,6 +12,7 @@ import {
   validateCdBabyReleases,
   validateArchiveSongs,
   isRecordingMatch,
+  findRecordingMatch,
   enrichRecording,
   mergeRecordingsList,
   assembleCatalog,
@@ -409,6 +410,79 @@ IPI: FAKE-IPI-000000000
 
       expect(() => mergeRecordingsList(existingInDb, incoming, 'Conflicted Song'))
         .toThrow('Cannot merge recordings for song "Conflicted Song": Conflicting ISRC');
+    });
+  });
+
+  describe('repeat imports over a documented catalog (#1323)', () => {
+    const documented = {
+      _id: 'recording-1', release: 'Fictional Live', artist: 'Fictional Duo', isrc: 'TEST-ISRC-01', take: 'First set',
+      performers: [{ name: 'Person A', roles: ['guitar'] }], performerAgreements: [{ performer: 'Person A', version: '1', document: 'TEST-AGREEMENT' }],
+      generativeAi: { status: 'none' },
+      livePerformance: { gigId: 'gig-1', venue: 'Fictional Venue', sourceFiles: [{ file: 'TEST-FILE.wav', start: '00:01:00', end: '00:04:00' }] },
+    };
+    const secondTake = { _id: 'recording-2', release: 'Fictional Live', artist: 'Fictional Duo', take: 'Second set' };
+    const source: SongCatalogDoc = {
+      title: 'Fictional Song', artist: 'Fictional Duo', category: 'original', writers: [{ name: 'Source Writer', share: 100 }],
+      recordings: [{ release: 'Fictional Live', artist: 'Fictional Duo', isrc: 'TEST-ISRC-01', year: 2020 }],
+    };
+    const storeOf = (songs: Record<string, unknown>[]): CatalogStore => ({
+      find: () => ({ toArray: () => Promise.resolve(songs) }),
+      findOne: () => Promise.resolve(null),
+      updateOne: (filter, update) => {
+        const song = songs.find((s) => s._id === filter._id);
+        Object.assign(song!, update.$set);
+        return Promise.resolve({ acknowledged: true, matchedCount: 1 });
+      },
+      insertOne: (doc) => {
+        songs.push({ _id: `song-${songs.length + 1}`, ...doc });
+        return Promise.resolve({ acknowledged: true });
+      },
+      countDocuments: () => Promise.resolve(songs.length),
+    });
+
+    it('adds missing source facts once and keeps ids, credits, agreements, disclosures and agreed shares', async () => {
+      const writers = [{ name: 'Person A', contribution: 'music', share: 60 }, { name: 'Person B', contribution: 'lyrics', share: 40 }];
+      const songs: Record<string, unknown>[] = [{
+        _id: 'song-1', title: 'Fictional Song', writers, splitSheets: [{ version: '1', document: 'TEST-SPLIT' }], recordings: [documented, secondTake],
+      }];
+      const store = storeOf(songs);
+      expect(await executeCatalogSync(store, [source], true, vi.fn())).toMatchObject({ updated: 1 });
+      const afterFirst = structuredClone(songs);
+      expect(songs[0]).toMatchObject({ writers, splitSheets: [{ version: '1', document: 'TEST-SPLIT' }] });
+      expect(songs[0].recordings).toEqual([{ ...documented, year: 2020 }, secondTake]);
+      expect(await executeCatalogSync(store, [source], true, vi.fn())).toMatchObject({ updated: 0, unchanged: 1 });
+      expect(songs).toEqual(afterFirst);
+    });
+
+    it('matches by ISRC or URL before release and artist', () => {
+      const takes: SongRecording[] = [secondTake, documented, { ...secondTake, _id: 'recording-3', url: 'https://example.invalid/3' }];
+      const incoming = { release: 'Fictional Live', artist: 'Fictional Duo' };
+      expect(findRecordingMatch(takes, { ...incoming, isrc: 'test-isrc-01' }, 'Fictional Song')?._id).toBe('recording-1');
+      expect(findRecordingMatch(takes, { ...incoming, url: 'https://example.invalid/3' }, 'Fictional Song')?._id).toBe('recording-3');
+      expect(findRecordingMatch(takes, { release: 'Other', artist: 'Fictional Duo' }, 'Fictional Song')).toBeUndefined();
+    });
+
+    it('refuses a source record that fits several takes, before writing anything', async () => {
+      const songs: Record<string, unknown>[] = [{ _id: 'song-1', title: 'Fictional Song', recordings: [documented, secondTake] }];
+      const untouched = structuredClone(songs);
+      const vague = { ...source, recordings: [{ release: 'Fictional Live', artist: 'Fictional Duo' }] };
+      await expect(executeCatalogSync(storeOf(songs), [vague], true, vi.fn()))
+        .rejects.toThrow('2 recordings share release "Fictional Live" and artist "Fictional Duo"');
+      expect(songs).toEqual(untouched);
+    });
+
+    it('gives new and older recordings an id once', async () => {
+      const songs: Record<string, unknown>[] = [{
+        _id: 'song-1', title: 'Fictional Song', writers: source.writers, recordings: [{ ...source.recordings[0] }],
+      }];
+      const store = storeOf(songs);
+      const catalog = [source, { ...source, title: 'Fictional New Song' }];
+      await executeCatalogSync(store, catalog, true, vi.fn());
+      const ids = songs.map((s) => String((s.recordings as SongRecording[])[0]._id));
+      expect(new Set(ids).size).toBe(2);
+      expect(ids).not.toContain('undefined');
+      expect(await executeCatalogSync(store, catalog, true, vi.fn())).toMatchObject({ inserted: 0, updated: 0, unchanged: 2 });
+      expect(songs.map((s) => String((s.recordings as SongRecording[])[0]._id))).toEqual(ids);
     });
   });
 

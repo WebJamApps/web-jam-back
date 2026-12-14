@@ -49,7 +49,7 @@ describe('staged song catalog migration', () => {
     expect(updateOne).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledWith(expect.stringContaining('DRY RUN'));
     await migrateSongCatalog(store, true, log);
-    expect(songs[0]).toEqual({ ...initial[0], recordings: [{ artist: 'Performer', url: 'https://example.invalid/a' }] });
+    expect(songs[0]).toEqual({ ...initial[0], recordings: [{ _id: expect.anything(), artist: 'Performer', url: 'https://example.invalid/a' }] });
     expect(songs[1].recordings).toEqual([]);
     expect(songs[2]).toEqual(initial[2]);
     expect(await migrateSongCatalog(store, true, log)).toEqual({ songs: 0, indexChanges: 0 });
