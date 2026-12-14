@@ -8,7 +8,9 @@ import gigModel from './gig-facade.js';
 import { Icontroller } from '../../lib/routeUtils.js';
 import userModel from '../user/user-facade.js';
 import { htmlCaptionToText } from '#src/lib/caption-text.js';
-import { getInstagramKey, publishToInstagram, type InstagramTag, type InstagramOptions } from '#src/lib/meta-publish.js';
+import {
+  getFacebookPage, getInstagramKey, publishToFacebookPage, publishToInstagram, type InstagramTag, type InstagramOptions,
+} from '#src/lib/meta-publish.js';
 import { fetchAndProcessAnnounceImage } from '../../lib/announce-image.js';
 import { isFacebookPageId, isInstagramUsername } from '#src/lib/instagram-fields.js';
 
@@ -19,6 +21,7 @@ const GIG_ANNOUNCE_CAPS = ['gig:announce'];
 const GIG_CREATE_CAPS = ['gig:create', 'tour:create'];
 const GIG_EDIT_CAPS = ['gig:edit', 'tour:edit'];
 const GIG_DELETE_CAPS = ['gig:delete', 'tour:delete'];
+const NOT_CONFIGURED = 'Instagram announce is not configured';
 
 interface AuthedUser { userType?: string; privileges?: string[] }
 type AuthRequest = Request & { user?: string };
@@ -27,6 +30,7 @@ type AuthzError = { status: number; message: string };
 type AuthzResult = AuthzError | null;
 
 interface AnnounceBody {
+  announcementId?: unknown;
   caption?: string;
   imageUrl?: unknown;
   userTags?: unknown;
@@ -49,6 +53,10 @@ function readInstagramOptions(body: AnnounceBody): InstagramOptions | { error: s
     return { error: 'locationId must contain 1 to 20 digits' };
   }
   return { collaborators, locationId: isFacebookPageId(body.locationId) ? body.locationId : undefined };
+}
+
+function isAnnouncementId(value: unknown): value is string {
+  return typeof value === 'string' && /^[\w-]{1,64}$/.test(value);
 }
 
 // Privilege-first, role-fallback gate (mirrors VenueController/TemplateController).
@@ -171,7 +179,9 @@ class GigController extends ArtistController {
     }
   }
 
-  // Publish the approved caption and tags to the Josh Sherman Instagram.
+  // Publish the approved caption and picture. A request without an announcementId comes
+  // from a preview that names only the Josh Sherman Instagram, so it posts only there.
+  // With one, the duo's Facebook Page gets its own post at the same time (#1255).
   async announce(req: AuthIdRequest, res: Response): Promise<unknown> {
     const guardErr = await this.authorize(req, GIG_ANNOUNCE_CAPS);
     if (guardErr) return res.status(guardErr.status).json({ message: guardErr.message });
@@ -180,6 +190,10 @@ class GigController extends ArtistController {
     const body = (req.body || {}) as AnnounceBody;
     if (typeof body.caption !== 'string' || !body.caption.trim()) return res.status(400).json({ message: 'caption is required' });
 
+    const { announcementId } = body;
+    if (announcementId !== undefined && !isAnnouncementId(announcementId)) {
+      return res.status(400).json({ message: 'announcementId must be 1 to 64 letters, digits, hyphens or underscores' });
+    }
     const usernames = body.userTags ?? [];
     if (!Array.isArray(usernames) || usernames.length > 2
       || usernames.some((name) => name !== '' && !isInstagramUsername(name))) {
@@ -194,7 +208,8 @@ class GigController extends ArtistController {
       username ? [{ username, x: index === 0 ? 0.25 : 0.75, y: 0.85 }] : []
     ));
     const key = getInstagramKey();
-    if (!key) return res.status(500).json({ message: 'Instagram announce is not configured' });
+    const page = announcementId ? getFacebookPage() : null;
+    if (!key && !page) return res.status(500).json({ message: NOT_CONFIGURED });
 
     let gig: GigDoc | null;
     try { gig = await this.model.findById(req.params.id) as unknown as GigDoc | null; } catch (e) {
@@ -209,11 +224,15 @@ class GigController extends ArtistController {
       return res.status(500).json({ message: 'Announce image could not be saved' });
     }
     const captionText = htmlCaptionToText(body.caption);
-    // A new address for every announcement, so Instagram cannot post a copy it
-    // kept from an earlier fetch of this gig (#1252).
+    // A new address for every announcement, so Meta cannot post a copy it kept from
+    // an earlier fetch of this gig (#1252).
     const publicImageUrl = `${selfBaseUrl(req)}/gig/${req.params.id}/announce-image/${Date.now()}.jpg`;
-    const instagram = await publishToInstagram(captionText, publicImageUrl, tags, key, instagramOptions);
-    if (instagram.ok) {
+    // Neither post waits on the other, and neither call throws.
+    const [instagram, facebook] = await Promise.all([
+      key ? publishToInstagram(captionText, publicImageUrl, tags, key, instagramOptions) : { ok: false, error: NOT_CONFIGURED },
+      announcementId ? publishToFacebookPage(captionText, publicImageUrl, page, instagramOptions.locationId) : null,
+    ]);
+    if (instagram.ok || facebook?.state === 'posted') {
       // A stamp failure must not invite a duplicate post by hiding publish success.
       const at = new Date();
       try {
@@ -223,7 +242,7 @@ class GigController extends ArtistController {
       } catch { /* ignore */ }
     }
 
-    return res.status(200).json({ instagram });
+    return res.status(200).json(facebook ? { announcementId, instagram, facebook } : { instagram });
   }
 }
 

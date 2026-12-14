@@ -474,8 +474,8 @@
           "gigs"
         ],
         "operationId": "announceGig",
-        "summary": "Announce a gig on the Josh Sherman Instagram",
-        "description": "Converts the caption to plain text, saves the chosen image source as announceImageUrl, and publishes the public /gig/{id}/announce-image/{stamp}.jpg, a new address for every announce, with tags and collaborators through Instagram v25.0. A failed media request with a location is retried once without it before waiting and publishing. Success sets announcedAt and appends the time and chosen image source to announcements. The image source is imageUrl, else promoImageUrl, else /gig/promo-default.jpg.",
+        "summary": "Announce a gig on the Josh Sherman Instagram and the duo's Facebook Page",
+        "description": "Converts the caption to plain text, saves the chosen image source as announceImageUrl, and publishes the public /gig/{id}/announce-image/{stamp}.jpg, a new address for every announce, with tags and collaborators through Instagram v25.0. A failed media request with a location is retried once without it before waiting and publishing. With an announcementId, the Josh & Maria Sherman Facebook Page also gets the same picture and caption as its own photo post, independently of Instagram; without one, only Instagram is used and the response holds only instagram. The id is returned but not yet used to recognize a repeated request. A post confirmed by either sets announcedAt and appends the time and chosen image source to announcements. The image source is imageUrl, else promoImageUrl, else /gig/promo-default.jpg.",
         "security": [
           {
             "bearerAuth": []
@@ -494,6 +494,13 @@
                   "caption"
                 ],
                 "properties": {
+                  "announcementId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+                    "description": "Unique id for this confirmation. Send it only after showing the administrator that the Facebook Page will get a post."
+                  },
                   "caption": {
                     "type": "string",
                     "description": "The caption as editor HTML; it is converted to plain text."
@@ -517,7 +524,7 @@
                     "type": "string",
                     "maxLength": 20,
                     "pattern": "^[0-9]{0,20}(?![\\s\\S])",
-                    "description": "Facebook Page ID for the Instagram location. Omission or an empty string sends no location. A rejected location is dropped on one retry."
+                    "description": "Facebook Page ID for the Instagram location and the Facebook place. Omission or an empty string sends no location. A rejected location is dropped on one retry."
                   },
                   "userTags": {
                     "type": "array",
@@ -536,14 +543,21 @@
         },
         "responses": {
           "200": {
-            "description": "The Instagram publish result, including Instagram error text on refusal.",
+            "description": "The result for each destination, including the reason for a refusal. One can succeed when the other fails.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "announcementId": {
+                      "type": "string",
+                      "description": "Present when the request sent one."
+                    },
                     "instagram": {
                       "$ref": "#/components/schemas/LegResult"
+                    },
+                    "facebook": {
+                      "$ref": "#/components/schemas/FacebookResult"
                     }
                   }
                 }
@@ -551,7 +565,7 @@
             }
           },
           "400": {
-            "description": "Invalid gig id, caption, imageUrl, userTags, collaborators or locationId, or gig not found.",
+            "description": "Invalid gig id, announcementId, caption, imageUrl, userTags, collaborators or locationId, or gig not found.",
             "content": {
               "application/json": {
                 "schema": {
@@ -567,7 +581,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "500": {
-            "description": "Instagram announce is not configured, or its key or gig could not be read, or the image source could not be saved.",
+            "description": "No destination the request asked for is configured, or the gig could not be read, or the image source could not be saved.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7653,6 +7667,36 @@
           }
         }
       },
+      "FacebookResult": {
+        "type": "object",
+        "description": "Present when the request sent an announcementId.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "posted",
+              "failed",
+              "unknown",
+              "unconfigured"
+            ],
+            "description": "failed means nothing was posted. unknown means Facebook did not confirm the post, so check the Page before sending it again."
+          },
+          "id": {
+            "type": "string",
+            "description": "The Facebook post ID."
+          },
+          "error": {
+            "type": "string"
+          },
+          "placeDropped": {
+            "type": "string",
+            "description": "Facebook's reason for refusing the place, when the photo was sent again without it."
+          }
+        }
+      },
       "GigInput": {
         "type": "object",
         "properties": {
@@ -7725,7 +7769,7 @@
               "announcements": {
                 "type": "array",
                 "readOnly": true,
-                "description": "Successful Instagram posts, appended in order. Absent on gigs without recorded history.",
+                "description": "Successful announcements, appended in order. Absent on gigs without recorded history.",
                 "items": {
                   "type": "object",
                   "required": [
