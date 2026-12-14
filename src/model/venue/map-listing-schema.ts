@@ -58,6 +58,10 @@ export interface MapListingRecord {
   website?: string;
   email?: string;
   phone?: string;
+  // Meta's ID for the place a listing was built from: the record_id of its
+  // source whose dataset is `meta` (web-jam-back#1253). Absent when the
+  // listing has no Meta source. It is the venue's Instagram location number.
+  metaPlaceId?: string;
   kind: MapListingKind;
   location: MapListingPoint;
   release: string;
@@ -105,6 +109,7 @@ const mapListingSchema = new Schema({
     type: String, required: false, lowercase: true, trim: true,
   },
   phone: { type: String, required: false, trim: true },
+  metaPlaceId: { type: String, required: false, trim: true },
   kind: { type: String, required: true, enum: MAP_LISTING_KINDS },
   location: { type: mapListingPointSchema, required: true },
   release: { type: String, required: true, trim: true },
@@ -117,6 +122,10 @@ const mapListingSchema = new Schema({
 mapListingSchema.index({ location: '2dsphere' });
 mapListingSchema.index({ kind: 1 });
 mapListingSchema.index({ name: 1, city: 1 });
+// The location-number match reads every listing in a venue's city, compared
+// without regard to case (web-jam-back#1253).
+export const CITY_COLLATION = { locale: 'en', strength: 2 } as const;
+mapListingSchema.index({ city: 1 }, { collation: CITY_COLLATION });
 
 export default mongoose.models.MapListing
   || mongoose.model('MapListing', mapListingSchema, MAP_LISTING_COLLECTION);
