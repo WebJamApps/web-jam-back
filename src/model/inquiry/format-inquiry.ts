@@ -13,6 +13,7 @@
 // entity-free by construction (same lesson as #909's mailer.ts fix, but this
 // controller has its own transporter and doesn't go through mailer.ts).
 
+import { parseInquiryService } from '#src/model/inquiry/inquiry-checks.js';
 import type { VenuePlaceLookup } from '#src/model/inquiry/lookup-venue.js';
 
 export type InquiryBody = Record<string, unknown>;
@@ -84,6 +85,8 @@ function buildFields(body: InquiryBody, label: string, origin: string, venue?: V
   const fields: Array<[string, string]> = [];
   if (label) fields.push(['Form', label]);
   if (origin) fields.push(['Site', origin]);
+  const service = parseInquiryService(body.form, body.service);
+  if (service) fields.push(['Service', service]);
   const name = displayName(body);
   if (name) fields.push(['Name', name]);
   const email = extractCustomerEmail(body);

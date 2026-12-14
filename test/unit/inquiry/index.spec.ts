@@ -263,6 +263,83 @@ describe('Inquiry Router', () => {
     expect(sendEmailSpy.mock.calls[0][5]).toContain('Venue address: not verified (lookup unavailable)');
   });
 
+  it('preserves a known service on webjam-homepage and ignores invalid or booking-form service values on POST /inquiry', async () => {
+    const sendEmailSpy = vi.spyOn(InquiryController.prototype, 'sendEmail');
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith('https://places.googleapis.com/')) {
+        return Promise.resolve(Response.json({
+          formattedAddress: '106 Eagle Dr, Salem, VA 24153, USA',
+          addressComponents: [
+            { longText: '106', types: ['street_number'] },
+            { longText: 'Eagle Dr', types: ['route'] },
+          ],
+        }));
+      }
+      return realFetch(input, init);
+    });
+    process.env.GOOGLE_PLACES_API_KEY = 'default-places-test-key';
+
+    const okService = await request(app)
+      .post('/inquiry')
+      .set('Origin', 'https://web-jam.com')
+      .set('X-Forwarded-For', '198.51.100.20')
+      .send({
+        form: 'webjam-homepage',
+        website: '',
+        formLoadedAt: Date.now() - 10_000,
+        service: 'music-media',
+        name: 'Alex Morgan',
+        email: 'alex@example.com',
+        message: 'Licensing question.',
+      });
+    expect(okService.status).toBe(200);
+
+    const badService = await request(app)
+      .post('/inquiry')
+      .set('Origin', 'https://web-jam.com')
+      .set('X-Forwarded-For', '198.51.100.21')
+      .send({
+        form: 'webjam-homepage',
+        website: '',
+        formLoadedAt: Date.now() - 10_000,
+        service: 'unknown-service',
+        name: 'Alex Morgan',
+        email: 'alex@example.com',
+        message: 'General note.',
+      });
+    expect(badService.status).toBe(200);
+
+    const future = new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10);
+    const bookingWithService = await request(app)
+      .post('/inquiry')
+      .set('Origin', 'https://joshandmariamusic.com')
+      .set('X-Forwarded-For', '198.51.100.22')
+      .send({
+        form: 'jam-bookus',
+        website: '',
+        formLoadedAt: Date.now() - 10_000,
+        service: 'software-ai',
+        name: 'Jane Smith',
+        email: 'jane@example.com',
+        phone: '555-123-4567',
+        eventDate: future,
+        eventType: 'brewery-winery',
+        venuePlaceId: 'place-id',
+        message: 'Booking for Friday night.',
+      });
+    expect(bookingWithService.status).toBe(200);
+
+    expect(sendEmailSpy).toHaveBeenCalledTimes(3);
+    expect(sendEmailSpy.mock.calls[0][5]).toContain('Service: Music & Media');
+    expect(sendEmailSpy.mock.calls[0][5]).toContain('Message: Licensing question.');
+    expect(sendEmailSpy.mock.calls[0][0]).toContain('>Music &amp; Media</td>');
+    expect(sendEmailSpy.mock.calls[1][5]).not.toContain('Service:');
+    expect(sendEmailSpy.mock.calls[1][5]).toContain('Message: General note.');
+    expect(sendEmailSpy.mock.calls[2][5]).not.toContain('Service:');
+    expect(sendEmailSpy.mock.calls[2][5]).toContain('Event Type: brewery-winery');
+  });
+
   it('should wait unit tests finish before exiting', async () => { // eslint-disable-line vitest/expect-expect
     // eslint-disable-next-line no-promise-executor-return
     const delay = (ms: unknown) => new Promise((resolve) => setTimeout(() => resolve(true), ms as number));

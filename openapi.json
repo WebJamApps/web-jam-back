@@ -6869,7 +6869,7 @@
         ],
         "operationId": "sendInquiry",
         "summary": "Submit a contact or booking form",
-        "description": "Emails the submission to the artist's booking contact. Limited to 5 submissions per hour from one client address. A submission without a known form value or an allowed Origin header, with a value in website, or filled in less than 3 seconds by formLoadedAt, is answered 200 and not sent. The booking forms jam-bookus and tim-booking also require the contact and event fields and have the venue address checked, and their message wording can cause the same unsent 200.",
+        "description": "Emails the submission to the artist's booking contact. Limited to 5 submissions per hour from one client address. A submission without a known form value or an allowed Origin header, with a value in website, or filled in less than 3 seconds by formLoadedAt, is answered 200 and not sent. On webjam-homepage, an optional known service choice (software-ai, music-media or general-inquiry) is mapped to a Service line while keeping the message separate; unknown choices and values on other forms are ignored. The booking forms jam-bookus and tim-booking also require the contact and event fields and have the venue address checked, and their message wording can cause the same unsent 200.",
         "security": [],
         "parameters": [
           {
@@ -11699,6 +11699,10 @@
           "artist": {
             "type": "string",
             "description": "Artist whose booking contact receives the email; the default contact is used when absent or unknown."
+          },
+          "service": {
+            "type": "string",
+            "description": "Optional service choice for webjam-homepage: software-ai, music-media or general-inquiry (also accepts Software & AI, Music & Media or General inquiry). Unknown choices and values on other forms are ignored."
           },
           "name": {
             "type": "string",
