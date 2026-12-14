@@ -120,6 +120,7 @@ export const FACEBOOK_DEADLINE_MS = 25_000;
 const INVALID_PARAMETER = 100;
 // Meta's "unknown error" and "service temporarily unavailable".
 const UNCERTAIN_CODES = new Set([1, 2]);
+const UNREACHED = 'Facebook could not be reached, so nothing was posted';
 
 // The Page posts with the same GigPublisher key as Instagram.
 export function getFacebookPage(): FacebookPage | null {
@@ -141,10 +142,12 @@ async function getPageToken({ pageId, accessToken }: FacebookPage, signal: Abort
     const response = await fetch(`${GRAPH}/me/accounts?${query.toString()}`, { signal });
     const { data, error } = await response.json() as AccountsResponse;
     if (error) return { error: hideTokens(error.message || 'Facebook refused the publishing key', [accessToken]) };
+    // A failed reply says nothing about what the key may access.
+    if (!response.ok) return { error: UNREACHED };
     const token = data?.find((account) => account.id === pageId)?.access_token;
     return token ? { token } : { error: 'The publishing key has no access to the Facebook Page' };
   } catch {
-    return { error: 'Facebook could not be reached, so nothing was posted' };
+    return { error: UNREACHED };
   }
 }
 

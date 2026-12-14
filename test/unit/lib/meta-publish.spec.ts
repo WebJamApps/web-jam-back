@@ -257,6 +257,7 @@ describe('Facebook Page publishing', () => {
     ['the Page is missing', () => Response.json({ data: [{ id: 'other-page', access_token: 'other-token' }] }), 'The publishing key has no access to the Facebook Page'],
     ['the Page has no token', () => Response.json({ data: [{ id: 'duo-page' }] }), 'The publishing key has no access to the Facebook Page'],
     ['the list is missing', () => Response.json({}), 'The publishing key has no access to the Facebook Page'],
+    ['the lookup fails without saying why', () => Response.json({}, { status: 503 }), 'Facebook could not be reached, so nothing was posted'],
   ])('sends no photo when %s', async (_label, answer, error) => {
     const http = vi.spyOn(global, 'fetch').mockResolvedValueOnce(answer());
     expect(await publishToFacebookPage('Caption', image, page)).toEqual({ state: 'failed', error });
