@@ -26,6 +26,7 @@ import {
   NO_META_SOURCE,
   matchListing,
   namesMatch,
+  type MatchableListing,
 } from '#src/model/venue/facebook-page-id-match.js';
 
 interface StoredLockDoc {
@@ -1316,4 +1317,45 @@ describe('facebook-page-id-match.ts: the shared match (#1253)', () => {
       .toEqual({ found: false, reason: NO_LISTING });
     expect(matchListing(venue, [{ name: durty.name, street: durty.street }])).toEqual({ found: false, reason: NO_META_SOURCE });
   });
+
+  // The promote-gigs design, "Location match examples", row by row. `use` is the
+  // index of the listing whose number the venue gets; its number is index + 1.
+  type Example = {
+    name: string;
+    address?: string;
+    listings: Array<[name: string, street?: string]>;
+    noMeta?: boolean;
+    use?: number;
+    reason?: string;
+  };
+  const examples: Example[] = [
+    { name: 'Olde Salem', address: '1 Main St', listings: [['Olde Salem Brewing', '9 Elm St']], reason: NO_LISTING },
+    { name: 'Olde Salem', listings: [['Olde Salem Brewing', '9 Elm St']], reason: NO_LISTING },
+    { name: 'Olde Salem', address: '   ', listings: [['Olde Salem Brewing', '9 Elm St']], reason: NO_LISTING },
+    { name: 'Olde Salem', address: '9 Elm Street', listings: [['Olde Salem Brewing', '9 Elm St']], use: 0 },
+    { name: 'Olde Salem Brewing', address: '1 Main St', listings: [['Olde Salem', '9 Elm St']], reason: NO_LISTING },
+    { name: 'Olde Salem Brewing', address: '9 Elm St', listings: [['Olde Salem', '9 Elm Street']], use: 0 },
+    { name: 'Olde Salem', address: '9 Elm St', listings: [['Olde Salem Brewing']], reason: NO_LISTING },
+    { name: 'Olde Salem', address: '', listings: [['Olde Salem Brewing', '']], reason: NO_LISTING },
+    { name: 'Macado’s', address: '1 Main St', listings: [['MACADOS', '9 Elm St']], use: 0 },
+    { name: 'Olde Salem', listings: [['Olde Salem', '9 Elm St']], use: 0 },
+    { name: 'Salem', address: '9 Elm St', listings: [['Salem Brewing', '9 Elm St']], reason: NO_LISTING },
+    { name: 'Bistro', address: '9 Elm St', listings: [['Bistro North', '9 Elm St']], use: 0 },
+    { name: 'Olde Salem', address: '9 Elm St', listings: [['Olde Salem', '1 Main St'], ['Olde Salem Brewing', '9 Elm St']], use: 1 },
+    { name: 'Olde Salem', address: '9 Elm St', listings: [['Olde Salem', '9 Elm St'], ['Olde Salem Brewing', '9 Elm St']], reason: MORE_THAN_ONE_LISTING },
+    { name: 'Olde Salem', address: '9 Elm St', listings: [['Olde Salem', '1 Main St'], ['Olde Salem', '2 Main St']], reason: MORE_THAN_ONE_LISTING },
+    { name: 'Olde Salem', address: '9 Elm St', listings: [['Olde Salem Brewing', '9 Elm St']], noMeta: true, reason: NO_META_SOURCE },
+  ];
+  it.each(examples.map((example, i) => ({ row: i + 1, ...example })))(
+    'follows location match example $row ($name, $address)',
+    ({ name, address, listings, noMeta, use, reason }) => {
+      const cityListings = listings.map(([listingName, street], i) => ({
+        name: listingName,
+        street,
+        ...(noMeta ? {} : { metaPlaceId: String(i + 1) }),
+      })) as MatchableListing[];
+      expect(matchListing({ name, city: 'Salem', address }, cityListings))
+        .toEqual(use === undefined ? { found: false, reason } : { found: true, metaPlaceId: String(use + 1) });
+    },
+  );
 });

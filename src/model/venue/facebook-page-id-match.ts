@@ -50,17 +50,18 @@ function streetKey(street: string | undefined): string {
   return normalizeAddress(street).toLowerCase();
 }
 
-// Picks a venue's listing from the listings in its city: the one whose name
-// matches; with more than one, the one whose normalized street matches the
-// venue's; still more than one, or none, is no listing.
+// Picks a venue's listing from the listings in its city. One listing with exactly
+// the venue's name is taken as it is. Any other name match, a single partial one
+// or several of either kind, also needs the one listing whose normalized street
+// equals the venue's, so a similarly named business is never taken for it.
 export function matchListing(venue: MatchableVenue, cityListings: MatchableListing[]): FacebookPageIdMatch {
   const named = cityListings.filter((listing) => namesMatch(venue.name, listing.name));
   if (!named.length) return { found: false, reason: NO_LISTING };
   let chosen = named;
-  if (named.length > 1) {
+  if (named.length > 1 || venueMiningNameKey(named[0].name) !== venueMiningNameKey(venue.name)) {
     const venueStreet = streetKey(venue.address);
     chosen = venueStreet ? named.filter((listing) => streetKey(listing.street) === venueStreet) : [];
-    if (chosen.length !== 1) return { found: false, reason: MORE_THAN_ONE_LISTING };
+    if (chosen.length !== 1) return { found: false, reason: named.length > 1 ? MORE_THAN_ONE_LISTING : NO_LISTING };
   }
   const { metaPlaceId } = chosen[0];
   return metaPlaceId ? { found: true, metaPlaceId } : { found: false, reason: NO_META_SOURCE };

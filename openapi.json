@@ -978,7 +978,7 @@
         ],
         "operationId": "fillVenueFacebookPageIds",
         "summary": "Fill every venue's Facebook Page ID from its Overture listing",
-        "description": "Admin-only. For every venue whose facebookPageId is empty, finds its listing in the mapListing copy (name as /venue-mining dedupes, in the venue's city, then the normalized street when more than one matches) and saves the listing's metaPlaceId. Never changes a number already set and can be run again. Requires JaM-admin or Developer with an empty privileges list.",
+        "description": "Admin-only. For every venue whose facebookPageId is empty, finds its listing in the mapListing copy for the venue's city, comparing names as /venue-mining does, and saves the listing's metaPlaceId. A single listing with exactly the same name is used without checking the street. A single listing whose name only partly matches is used only when both streets are present and equal once normalized; otherwise the venue is reported as \"no listing\". When several names match, the one listing on the venue's street is used; otherwise the venue is reported as \"more than one listing\". Never changes a number already set and can be run again. Requires JaM-admin or Developer with an empty privileges list.",
         "security": [
           {
             "bearerAuth": []

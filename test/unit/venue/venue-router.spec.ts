@@ -443,6 +443,57 @@ describe('Venue Facebook Page ID fill from the Overture listing (#1253)', () => 
     expect(r.body.unmatched).toHaveLength(4);
   });
 
+  // The promote-gigs design, "The post's location": a partial name match needs
+  // both streets present and equal, so another business's number is never saved.
+  it('fills a partial name match only when the streets agree, and changes nothing on a second run', async () => {
+    await MapListing.create(listing('ov-olde', 'Olde Salem Brewing', '9 Elm St', 'Salem', '555'));
+    const differs = await venueModel.create({ name: 'Olde Salem', address: '1 Main St', city: 'Salem' });
+    const noStreet = await venueModel.create({ name: 'Olde Salem', city: 'Salem' });
+    const agrees = await venueModel.create({ name: 'Olde Salem', address: '9 Elm Street', city: 'Salem' });
+    const stored = async (venue: { _id?: unknown }) => (await venueModel.findById(String(venue._id)))?.facebookPageId;
+
+    for (const filled of [1, 0]) {
+      r = await request(app).post('/venue/facebook-page-ids').set(auth(adminId));
+      expect(r.status).toBe(200);
+      expect(r.body).toEqual({
+        filled,
+        unmatched: [
+          { name: 'Olde Salem', reason: 'no listing' },
+          { name: 'Olde Salem', reason: 'no listing' },
+        ],
+      });
+      expect(await stored(agrees)).toBe('555');
+      expect(await stored(differs)).toBeUndefined();
+      expect(await stored(noStreet)).toBeUndefined();
+    }
+  });
+
+  it('keeps a number an admin saves while the every-venue fill runs, and does not count it', async () => {
+    const venue = await venueModel.create({ name: 'Durty Bull Brewing', address: '126 S Trenton St', city: 'Gastonia' });
+    const realFind = venueModel.find.bind(venueModel);
+    vi.spyOn(venueModel, 'find').mockImplementationOnce(async (query) => {
+      const venues = await realFind(query);
+      await venueModel.findByIdAndUpdate(String(venue._id), { facebookPageId: '777' });
+      return venues;
+    });
+    r = await request(app).post('/venue/facebook-page-ids').set(auth(adminId));
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({ filled: 0, unmatched: [] });
+    expect((await venueModel.findById(String(venue._id)))?.facebookPageId).toBe('777');
+  });
+
+  it('fills a new venue from a partial name match only when the streets agree', async () => {
+    await MapListing.create(listing('ov-olde', 'Olde Salem Brewing', '9 Elm St', 'Salem', '555'));
+    for (const [address, expected] of [['1 Main St', undefined], ['9 Elm Street', '555']]) {
+      await venueModel.deleteMany({});
+      r = await request(app).post('/venue').set(auth(agentId))
+        .send({ name: 'Olde Salem', address, city: 'Salem', zipCode: '24153' });
+      expect(r.status).toBe(201);
+      expect(r.body.facebookPageId).toBe(expected);
+      expect((await venueModel.findById(String(r.body._id)))?.facebookPageId).toBe(expected);
+    }
+  });
+
   it('answers 503 and writes nothing before the listings have loaded', async () => {
     await MapListing.deleteMany({});
     const venue = await venueModel.create({ name: 'Durty Bull Brewing', address: '126 S Trenton St', city: 'Gastonia' });
