@@ -891,7 +891,7 @@ describe('InquiryController test mail transport (#1340)', () => {
     expect(sent.text).toContain('Message: Looking to book live music for our wedding.');
   });
 
-  it('returns 502 with provider details when the mail transport rejects', async () => {
+  it('returns a generic 502 when the mail transport rejects', async () => {
     const transporter = {
       sendMail: vi.fn().mockRejectedValue(Object.assign(new Error('smtp down'), { code: 'ECONNREFUSED' })),
     } as unknown as Transporter;
@@ -912,8 +912,6 @@ describe('InquiryController test mail transport (#1340)', () => {
     expect(res.statusCode).toBe(502);
     expect(res.body).toEqual({
       message: 'email provider error',
-      code: 'ECONNREFUSED',
-      error: 'smtp down',
     });
   });
 });
