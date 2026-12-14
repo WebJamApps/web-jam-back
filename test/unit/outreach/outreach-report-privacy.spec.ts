@@ -23,13 +23,7 @@ const readPage = (name: string): string => fs.readFileSync(
 const DATA_BLOCK = /(<script id="book-gig-run-data" type="application\/json">\n)(.*)(\n {2}<\/script>)/;
 const dataText = (html: string) => DATA_BLOCK.exec(html)![2];
 const runData = (html: string) => JSON.parse(dataText(html)) as TestRun;
-const withDataText = (html: string, text: string) => html.replace(DATA_BLOCK, (_all, open, _text, close) => `${open}${text}${close}`);
 const encodeLessThan = (text: string) => text.replaceAll('<', () => ENCODED_LESS_THAN);
-const withData = (html: string, edit: (run: TestRun) => void) => {
-  const run = runData(html);
-  edit(run);
-  return withDataText(html, JSON.stringify(run));
-};
 
 const ENCODED_LESS_THAN = String.raw`\u003c`;
 
@@ -61,6 +55,12 @@ const refusal = (problem: ReportProblem) => ({ status: 'unreadable', problem });
 
 const current = readPage('current');
 const legacy = readPage('table-only-with-pay');
+const withDataText = (text: string) => current.replace(DATA_BLOCK, (_all, open, _text, close) => `${open}${text}${close}`);
+const withData = (edit: (run: TestRun) => void) => {
+  const run = runData(current);
+  edit(run);
+  return withDataText(JSON.stringify(run));
+};
 
 describe('cleanReportHtml (web-jam-back#1313)', () => {
   describe('pages with embedded run data', () => {
@@ -109,13 +109,13 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
     it('reads a page written without notes as clean, with or without `<` encoded', () => {
       const run = runData(cleanedHtml(current));
       for (const text of [JSON.stringify(run), encodeLessThan(JSON.stringify(run))]) {
-        const html = withDataText(current, text);
+        const html = withDataText(text);
         expect(cleanReportHtml(html)).toEqual({ status: 'clean', html });
       }
     });
 
     it('cleans a venue record nested in a gig, dispatch record, skipped entry, pitch or earlier batch', () => {
-      const html = withData(current, (run) => {
+      const html = withData((run) => {
         run.candidates[0].nextGig = { _id: 'gig-2', venue: privateVenue() };
         run.batchDispatch.records[0].venueId = privateVenue();
         run.batchDispatch.skipped[0].venueId = privateVenue();
@@ -130,7 +130,7 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
     });
 
     it('encodes `<`, so no kept value can end the data block', () => {
-      const html = withDataText(current, encodeLessThan(dataText(withData(current, (run) => {
+      const html = withDataText(encodeLessThan(dataText(withData((run) => {
         run.pitches[0].customIntro = '</script><b>Hi</b>';
       }))));
       const after = cleanedHtml(html);
@@ -154,17 +154,17 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
     const cases: [string, ReportProblem, string][] = [
       ['a second data block', 'duplicate-data', current.replace(DATA_BLOCK, (block) => `${block}\n  ${block}`)],
       ['a block cut off before its end', 'truncated-page', current.slice(0, current.indexOf('PRIVATE-C'))],
-      ['incomplete JSON', 'invalid-data', withDataText(current, '{"candidates":')],
-      ['a note that ends the block early', 'unknown-text', withData(current, (run) => { run.candidates[0].notes = 'PRIVATE-A </script> PRIVATE-F'; })],
+      ['incomplete JSON', 'invalid-data', withDataText('{"candidates":')],
+      ['a note that ends the block early', 'unknown-text', withData((run) => { run.candidates[0].notes = 'PRIVATE-A </script> PRIVATE-F'; })],
       ['a repeated key hiding an earlier list', 'invalid-data',
-        withDataText(current, '{"candidates":[{"notes":"PRIVATE-A"}],"candidates":[],"pitches":[]}')],
-      ['no candidate list', 'unknown-data', withDataText(current, '{"pitches":[]}')],
-      ['an unknown field on the run', 'unknown-data', withData(current, (run) => { run.venueNotes = 'PRIVATE-A'; })],
-      ['an unknown field on a venue', 'unknown-data', withData(current, (run) => { run.candidates[0].ownerRemarks = 'PRIVATE-A'; })],
-      ['an object where a plain value belongs', 'unknown-data', withData(current, (run) => { run.candidates[0].phone = { notes: 'PRIVATE-A' }; })],
-      ['a plain value where a record belongs', 'unknown-data', withData(current, (run) => { run.draftReview = 'PRIVATE-A'; })],
-      ['a plain value where a list belongs', 'unknown-data', withData(current, (run) => { run.candidates[0].touches = 'PRIVATE-E' as never; })],
-      ['a note used as a saved status', 'unknown-data', withData(current, (run) => { run.candidates[0].statusBadge = 'PRIVATE-A'; })],
+        withDataText('{"candidates":[{"notes":"PRIVATE-A"}],"candidates":[],"pitches":[]}')],
+      ['no candidate list', 'unknown-data', withDataText('{"pitches":[]}')],
+      ['an unknown field on the run', 'unknown-data', withData((run) => { run.venueNotes = 'PRIVATE-A'; })],
+      ['an unknown field on a venue', 'unknown-data', withData((run) => { run.candidates[0].ownerRemarks = 'PRIVATE-A'; })],
+      ['an object where a plain value belongs', 'unknown-data', withData((run) => { run.candidates[0].phone = { notes: 'PRIVATE-A' }; })],
+      ['a plain value where a record belongs', 'unknown-data', withData((run) => { run.draftReview = 'PRIVATE-A'; })],
+      ['a plain value where a list belongs', 'unknown-data', withData((run) => { run.candidates[0].touches = 'PRIVATE-E' as never; })],
+      ['a note used as a saved status', 'unknown-data', withData((run) => { run.candidates[0].statusBadge = 'PRIVATE-A'; })],
       ['a draft script that is not text', 'unknown-data',
         readPage('draft-text-scripts').replace(/(id="pitch-body-1-plain">)[^<]*/, '$1{"notes":"PRIVATE-A"}')],
     ];
@@ -174,7 +174,7 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
     });
 
     it('accepts null in place of a record or a list', () => {
-      expect(cleanReportHtml(withData(current, (run) => {
+      expect(cleanReportHtml(withData((run) => {
         run.draftReview = null;
         run.candidates[0].touches = null as never;
       })).status).toBe('cleaned');
@@ -213,6 +213,47 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
     it.each(cases)('refuses %s', (_what, problem, from, to) => {
       expect(legacy).toContain(from);
       expect(cleanReportHtml(legacy.replace(from, () => to))).toEqual(refusal(problem));
+    });
+
+    it.each([['main', legacy], ['main', current], ['td', legacy], ['iframe', current], ['html', current]])(
+      'refuses an attribute on the end tag </%s>',
+      (tag, page) => {
+        expect(page).toContain(`</${tag}>`);
+        expect(cleanReportHtml(page.replace(`</${tag}>`, () => `</${tag} data-notes="PRIVATE-A">`))).toEqual(refusal('unknown-markup'));
+      },
+    );
+
+    const copyDraft = (what: string) => `${what}; this.innerText='Copied!'; setTimeout(() => this.innerText='Copy Email', 2000)`;
+    const copyNote = copyDraft("navigator.clipboard.writeText('PRIVATE-A')");
+    const draftText = '<script type="application/json" id="pitch-body-1-plain">"PRIVATE-A"</script>';
+    const misplaced: [string, string, string | RegExp, string][] = [
+      ['an email body on a cell', legacy, '<td>', '<td srcdoc="PRIVATE-A">'],
+      ['an email body on the stylesheet', legacy, '<style>', '<style srcdoc="PRIVATE-A">'],
+      ['a draft title on a cell', legacy, '<td>', '<td title="Draft email for PRIVATE-A">'],
+      ['a copy script on a cell', legacy, '<td>', `<td onclick="${copyNote}">`],
+      ['a link on a cell', legacy, '<td>', '<td href="mailto:PRIVATE-A">'],
+      ['a venue ID on a cell', legacy, '<td>', '<td data-venue-id="PRIVATE-A">'],
+      ['a comment in a cell style', legacy, '<td>', '<td style="color: /* PRIVATE-A */ red">'],
+      ['a note as a style value', legacy, '<td>', '<td style="color: PRIVATE-A;">'],
+      ['a note in a copy button', current, / onclick="[^"]*"/, ` onclick="${copyNote}"`],
+      ['a note beside the copied draft', current, / onclick="[^"]*"/,
+        ` onclick="${copyDraft("const el = 'PRIVATE-A'; const t = 'PRIVATE-A'; navigator.clipboard.writeText(t)")}"`],
+      ['a note in a loading script', current, / onload="[^"]*"/, ' onload="PRIVATE-A"'],
+      ['a note as a badge class', legacy, 'class="badge badge-eligible"', 'class="badge badge-private-a"'],
+      ['a second class', legacy, 'class="num-col"', 'class="num-col PRIVATE-A"'],
+      ['a note as a venue ID', current, / data-venue-id="[^"]*"/, ' data-venue-id="PRIVATE-A was rude"'],
+      ['draft text outside a draft', current, '</body>', `${draftText}</body>`],
+      ['a second draft text in one draft', readPage('draft-text-scripts'), '<script type="application/json" id="pitch-body-1-plain">',
+        `${draftText}<script type="application/json" id="pitch-body-1-plain">`],
+      ['a sort script outside the end of the page', current, '<main>', '<main><script src="/outreach/table-sort.js?v=2"></script>'],
+      ['text inside the linked sort script', current, '<script src="/outreach/table-sort.js?v=2">',
+        '<script src="/outreach/table-sort.js?v=2">PRIVATE-A'],
+    ];
+
+    it.each(misplaced)('refuses %s', (_what, page, from, to) => {
+      const changed = page.replace(from, () => to);
+      expect(changed).not.toBe(page);
+      expect(cleanReportHtml(changed)).toEqual(refusal('unknown-markup'));
     });
 
     it('refuses a page cut off anywhere', () => {
