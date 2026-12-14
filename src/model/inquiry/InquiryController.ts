@@ -9,6 +9,7 @@ import {
   hasTrapValue,
   hasValidFormLoadTime,
   isBookingForm,
+  parseInquiryService,
   parseKnownForm,
   UNVERIFIED_ADDRESS_MESSAGE,
   validateBookingFields,
@@ -65,8 +66,18 @@ export function googlePlacesKeyForArtist(artist: unknown): string | undefined {
     : process.env.GOOGLE_PLACES_API_KEY;
 }
 
+export interface InquiryControllerOptions {
+  transporter?: Transporter;
+}
+
 class InquiryController {
   private transporters = new Map<string, Transporter>();
+
+  private testTransporter?: Transporter;
+
+  constructor(options: InquiryControllerOptions = {}) {
+    this.testTransporter = options.transporter;
+  }
 
   private getTransporter(user: string, pass: string): Transporter {
     const existing = this.transporters.get(user);
@@ -100,10 +111,13 @@ class InquiryController {
     };
     if (ccemail) msg.cc = ccemail;
     if (replyTo) msg.replyTo = replyTo;
-    /* istanbul ignore if */
-    if (process.env.NODE_ENV !== 'test') {
+    const activeTransporter = this.testTransporter
+      || (process.env.NODE_ENV !== 'test'
+        ? /* istanbul ignore next */ this.getTransporter(activeSender.user, activeSender.pass)
+        : null);
+    if (activeTransporter) {
       try {
-        await this.getTransporter(activeSender.user, activeSender.pass).sendMail(msg);
+        await activeTransporter.sendMail(msg);
       } catch {
         reportFailure('inquiry', 'delivery');
         return res.status(502).json({ message: 'email provider error' });
@@ -158,11 +172,13 @@ class InquiryController {
       }
     }
 
-    // Check 8: Send.
+    // Check 8: Send (preserve only a known service choice for webjam-homepage).
+    const service = parseInquiryService(form, body.service);
+    const inquiryBody = service ? { ...body, service } : { ...body, service: undefined };
     const { to, cc } = recipientForArtist(artist);
     const sender = senderForArtist(artist);
-    const replyTo = extractCustomerEmail(body) || undefined;
-    const { subject, html, text } = formatInquiryEmail(body, req.headers?.origin, venue);
+    const replyTo = extractCustomerEmail(inquiryBody) || undefined;
+    const { subject, html, text } = formatInquiryEmail(inquiryBody, req.headers?.origin, venue);
     return this.sendEmail(html, to, subject, res, cc, text, sender, replyTo);
   }
 }

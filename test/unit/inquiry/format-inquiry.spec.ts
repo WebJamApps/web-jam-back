@@ -72,6 +72,73 @@ describe('formatInquiryEmail', () => {
     expect(rows?.[1]).toContain('>https://web-jam.com</td>');
   });
 
+  it.each([
+    ['software-ai', 'Software & AI', 'Software &amp; AI'],
+    ['music-media', 'Music & Media', 'Music &amp; Media'],
+    ['general-inquiry', 'General inquiry', 'General inquiry'],
+    ['Software & AI', 'Software & AI', 'Software &amp; AI'],
+    ['Music & Media', 'Music & Media', 'Music &amp; Media'],
+    ['General inquiry', 'General inquiry', 'General inquiry'],
+  ])('maps webjam-homepage service %j separately from the visitor message', (service, plainLabel, htmlLabel) => {
+    const { subject, html, text } = formatInquiryEmail({
+      form: 'webjam-homepage',
+      service,
+      name: 'Alex Morgan',
+      email: 'alex@example.com',
+      message: 'Need automation help for our workflow.',
+    }, 'https://web-jam.com');
+
+    expect(subject).toBe('New inquiry from Alex Morgan — Web Jam homepage form');
+    expect(text).toBe([
+      'Form: Web Jam homepage form',
+      'Site: https://web-jam.com',
+      `Service: ${plainLabel}`,
+      'Name: Alex Morgan',
+      'Email: alex@example.com',
+      'Message: Need automation help for our workflow.',
+    ].join('\n'));
+    expect(html).toContain(`>Service</td><td style="padding:4px 0;">${htmlLabel}</td>`);
+    expect(html).toContain('>Message</td><td style="padding:4px 0;">Need automation help for our workflow.</td>');
+  });
+
+  it.each([undefined, '', '  ', 'consulting', '__proto__', 123])(
+    'ignores omitted or unknown webjam-homepage service (%j) without altering the message',
+    (service) => {
+      const { html, text } = formatInquiryEmail({
+        form: 'webjam-homepage',
+        service,
+        name: 'Alex Morgan',
+        comments: 'General question.',
+      }, 'https://web-jam.com');
+
+      expect(text).toBe([
+        'Form: Web Jam homepage form',
+        'Site: https://web-jam.com',
+        'Name: Alex Morgan',
+        'Message: General question.',
+      ].join('\n'));
+      expect(html).not.toContain('>Service</td>');
+    },
+  );
+
+  it.each(['jam-bookus', 'tim-booking', undefined, 'unknown'])(
+    'ignores service on %j while keeping booking details intact',
+    (form) => {
+      const { text, html } = formatInquiryEmail({
+        form,
+        service: 'software-ai',
+        name: 'Jane',
+        eventDate: '2026-12-20',
+        eventType: 'wedding',
+      });
+
+      expect(text).not.toContain('Service:');
+      expect(text).toContain('Event Date: 2026-12-20');
+      expect(text).toContain('Event Type: wedding');
+      expect(html).not.toContain('>Service</td>');
+    },
+  );
+
   it('includes optional booking fields in both email parts without enforcing their values', () => {
     const { html, text } = formatInquiryEmail({
       form: 'jam-bookus', name: 'Jane', eventDate: '2026-12-20',

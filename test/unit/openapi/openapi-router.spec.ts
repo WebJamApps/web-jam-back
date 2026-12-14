@@ -42,6 +42,8 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
     expect(res.body.paths['/venue/{id}'].get.responses['200'].description).toContain('facebookUrl');
     expect(res.body.paths['/venue/{id}'].delete.description).toContain('facebookUrl');
     expect(res.body.components.schemas.Gig.allOf[1].properties.announcements.items.required).toEqual(['at', 'imageUrl']);
+    expect(res.body.components.schemas.InquiryInput.properties.service.type).toBe('string');
+    expect(res.body.paths['/inquiry'].post.description).toContain('software-ai');
   });
 
   describe('Authorization Rules', () => {
