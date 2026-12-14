@@ -3,27 +3,37 @@ import mongoose from 'mongoose';
 import crypto from 'node:crypto';
 import Controller from '#src/lib/controller.js';
 import { Icontroller } from '#src/lib/routeUtils.js';
+import { isValidEmail } from '#src/lib/email.js';
 import { sendMail } from '#src/lib/mailer.js';
-import subscriberModel from './subscriber-facade.js';
+import { escapeHtml } from '../inquiry/format-inquiry.js';
+import subscriberModel, { isDuplicateKey, REQUEST_LIFE_DAYS, type ConfirmResult } from './subscriber-facade.js';
+import {
+  activeTopics, includesNews, FREQUENCIES, TOPICS, TOPIC_NAMES,
+  type Frequency, type PendingRequest, type SubscriberDoc, type Topic,
+} from './subscriber-topics.js';
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s.@]+$/;
 const STATUS_OPTIONS = ['pending', 'active', 'unsubscribed'];
+const SOURCE_RE = /^[a-z0-9-]{1,40}$/;
 
-interface SubscriberDoc {
-  _id: string;
-  name: string;
-  email: string;
-  status: string;
-  unsubscribeToken?: string;
-}
+// Public answers never say whether an address was already on the list, and never carry a
+// storage or mail error, because those can contain the address.
+const SIGNUP_RECEIVED = 'Almost there — check your email to confirm your subscription';
+const SIGNUP_FAILED = 'We could not complete your sign-up. Please try again.';
+const LINK_FAILED = 'Something went wrong. Please try the link again.';
 
-interface OptInBody {
+interface SubscriberBody {
   name?: string;
   email?: string;
   phone?: number;
   status?: string;
   channels?: { email?: boolean; sms?: boolean };
+  consent?: unknown;
+  topics?: unknown;
+  frequency?: unknown;
+  source?: unknown;
 }
+
+type Signup = { error: string } | { email: string; choice: PendingRequest };
 
 // Backend's own public base URL, for the confirm/unsubscribe links emailed to
 // fans. Derived from the request so no extra Heroku env is needed; forces https
@@ -47,91 +57,155 @@ function page(title: string, body = ''): string {
     + '</body></html>';
 }
 
+const REFUSED_LINKS: Record<Exclude<ConfirmResult['outcome'], 'confirmed'>, [number, string, string?]> = {
+  invalid: [404, 'This confirmation link is no longer valid'],
+  expired: [410, 'This confirmation link has expired', 'Please sign up again and we will email you a new one.'],
+  'address-taken': [409, 'This address is already on our list'],
+};
+
 function readToken(req: Request): string {
   return typeof req.query.token === 'string' ? req.query.token : '';
 }
 
+function trimmed(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+// eslint-disable-next-line security/detect-object-injection
+const topicLabels = (topics: Topic[]): string[] => topics.map((topic) => TOPICS[topic]);
+
+// Two public forms share this route. Without `topics` it is the gig-only form, which needs
+// a name. With `topics` the fan has ticked each one, and a name is optional.
+function readSignup(body: SubscriberBody): Signup {
+  const name = trimmed(body.name) || undefined;
+  const email = trimmed(body.email).toLowerCase();
+  const gigForm = body.topics === undefined;
+  if (gigForm && !name) return { error: 'Name is required' };
+  if (!isValidEmail(email)) return { error: 'A valid email is required' };
+  const source = body.source ?? (gigForm ? 'gig-form' : 'topic-form');
+  if (typeof source !== 'string' || !SOURCE_RE.test(source)) return { error: 'source not valid' };
+  if (gigForm) {
+    return { email, choice: { topics: ['gigs'], source, name, emailChannel: body.channels?.email !== false } };
+  }
+  const chosen = Array.isArray(body.topics) ? body.topics as unknown[] : [];
+  if (!chosen.length) return { error: 'Choose at least one topic' };
+  if (chosen.some((topic) => !TOPIC_NAMES.includes(topic as Topic))) return { error: 'topics not valid' };
+  const topics = TOPIC_NAMES.filter((topic) => chosen.includes(topic));
+  if (!includesNews(topics)) return { email, choice: { topics, source, name } };
+  const frequency = (body.frequency ?? 'monthly') as Frequency;
+  if (!Object.keys(FREQUENCIES).includes(frequency)) return { error: 'frequency not valid' };
+  return {
+    email, choice: {
+      topics, frequency, source, name,
+    },
+  };
+}
+
+// Names exactly what the link will do. A fan who already gets releases or stories keeps
+// that frequency, so the email shows the one that will apply.
+function confirmationHtml(doc: SubscriberDoc, link: string): string {
+  const request = doc.pendingRequest ?? {};
+  const topics = request.topics ?? [];
+  const name = request.name ?? doc.name;
+  const choice = includesNews(activeTopics(doc)) ? doc.frequency?.choice : request.frequency;
+  return `<p>Hi${name ? ` ${escapeHtml(name)}` : ''},</p>`
+    + (request.email ? '<p>Please confirm that Josh &amp; Maria Music should use this email address for you from now on.</p>' : '')
+    + (topics.length ? '<p>Please confirm you would like email from Josh &amp; Maria Music about:</p>'
+      + `<ul>${topicLabels(topics).map((label) => `<li>${label}</li>`).join('')}</ul>` : '')
+    // eslint-disable-next-line security/detect-object-injection
+    + (includesNews(topics) && choice ? `<p>How often, for releases and stories: ${FREQUENCIES[choice]}.</p>` : '')
+    + `<p><a href="${link}">${topics.length ? 'Confirm my subscription' : 'Confirm my address'}</a></p>`
+    + `<p>This link works once, within ${REQUEST_LIFE_DAYS} days. If you did not request this, just ignore this email.</p>`;
+}
+
+// The fields an administrator may write directly. Email can only be switched off here.
+function editableFields(body: SubscriberBody): Record<string, unknown> {
+  const { name, phone, consent } = body;
+  const fields = {
+    name,
+    phone,
+    consent,
+    'channels.sms': body.channels?.sms,
+    'channels.email': body.channels?.email === false ? false : undefined,
+  };
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+}
+
 class SubscriberController extends Controller {
+  declare model: typeof subscriberModel;
+
   resErr(res: Response, e: Error) { // eslint-disable-line class-methods-use-this
     return res.status(500).json({ message: e.message });
   }
 
-  // PUBLIC — fan opt-in from the website form. Creates/refreshes a `pending`
-  // record and emails a confirmation link (double opt-in). Already-active
-  // emails are a friendly no-op; previously-unsubscribed emails re-enter as
-  // pending.
-  async optIn(req: Request, res: Response): Promise<unknown> {
-    const body = (req.body || {}) as OptInBody;
-    const name = (body.name || '').trim();
-    const email = (body.email || '').trim().toLowerCase();
-    if (!name) return res.status(400).json({ message: 'Name is required' });
-    if (!EMAIL_RE.test(email)) return res.status(400).json({ message: 'A valid email is required' });
-
-    let existing: SubscriberDoc | null;
-    try { existing = await this.model.findOne({ email }) as unknown as SubscriberDoc | null; } catch (e) { return this.resErr(res, e as Error); }
-    if (existing && existing.status === 'active') {
-      return res.status(200).json({ message: 'You are already subscribed' });
-    }
-
-    const confirmToken = crypto.randomUUID();
-    const channels = { email: body.channels?.email !== false, sms: false };
+  // Emails the link for the request just stored on `doc`. A failure is recorded so the same
+  // sign-up can be sent again straight away.
+  async sendConfirmation(req: Request, doc: SubscriberDoc): Promise<void> {
+    const token = doc.confirmToken ?? '';
     try {
-      if (existing) {
-        await this.model.findByIdAndUpdate(existing._id, {
-          name, status: 'pending', confirmToken, channels,
-        });
-      } else {
-        await this.model.create({
-          name, email, channels, status: 'pending', confirmToken, unsubscribeToken: crypto.randomUUID(),
-        });
-      }
-    } catch (e) { return this.resErr(res, e as Error); }
-
-    const link = `${selfBaseUrl(req)}/subscriber/confirm?token=${confirmToken}`;
-    const html = `<p>Hi ${name},</p>`
-      + '<p>Please confirm you would like gig updates from Josh &amp; Maria Music:</p>'
-      + `<p><a href="${link}">Confirm my subscription</a></p>`
-      + '<p>If you did not request this, just ignore this email.</p>';
-    await sendMail({ to: email, subject: 'Confirm your Josh & Maria Music subscription', html });
-    return res.status(200).json({ message: 'Almost there — check your email to confirm your subscription' });
+      await sendMail({
+        to: doc.pendingRequest?.email ?? doc.email,
+        subject: 'Confirm your Josh & Maria Music subscription',
+        html: confirmationHtml(doc, `${selfBaseUrl(req)}/subscriber/confirm?token=${token}`),
+      });
+    } catch (e) {
+      await this.model.markMailFailed(token);
+      throw e;
+    }
   }
 
-  // PUBLIC — double opt-in confirmation link target. pending -> active.
+  // PUBLIC — fan opt-in from a website form. Stores the choice and emails a
+  // confirmation link (double opt-in). Nothing changes for an address already on
+  // the list until its owner opens the link.
+  async optIn(req: Request, res: Response): Promise<unknown> {
+    const signup = readSignup((req.body || {}) as SubscriberBody);
+    if ('error' in signup) return res.status(400).json({ message: signup.error });
+    try {
+      const doc = await this.model.requestTopics(signup.email, signup.choice);
+      if (doc) await this.sendConfirmation(req, doc);
+    } catch { return res.status(500).json({ message: SIGNUP_FAILED }); }
+    return res.status(200).json({ message: SIGNUP_RECEIVED });
+  }
+
+  // PUBLIC — double opt-in confirmation link target.
   async confirm(req: Request, res: Response): Promise<unknown> {
     const token = readToken(req);
     if (!token) return res.status(400).send(page('Invalid confirmation link'));
-    let doc: SubscriberDoc | null;
-    try {
-      doc = await this.model.findOne({ confirmToken: token }) as unknown as SubscriberDoc | null;
-    } catch (e) { return this.resErr(res, e as Error); }
-    if (!doc) return res.status(404).send(page('This confirmation link is no longer valid'));
-    try { await this.model.findByIdAndUpdate(doc._id, { status: 'active', confirmToken: '' }); } catch (e) { return this.resErr(res, e as Error); }
-    return res.status(200).send(page("You're subscribed!", 'Thanks for joining — we will let you know about upcoming gigs.'));
+    let result;
+    try { result = await this.model.confirm(token); } catch { return res.status(500).json({ message: LINK_FAILED }); }
+    if (result.outcome !== 'confirmed') {
+      const [status, title, body] = REFUSED_LINKS[result.outcome];
+      return res.status(status).send(page(title, body));
+    }
+    if (!result.topicsConfirmed) return res.status(200).send(page('Your email address is updated'));
+    const labels = topicLabels(activeTopics(result.doc)).join(', ');
+    return res.status(200).send(page("You're subscribed!", `Thanks for joining. We will email you about: ${labels}.`));
   }
 
-  // PUBLIC — unsubscribe link target embedded in every send. -> unsubscribed.
+  // PUBLIC — unsubscribe link target embedded in every send. Stops every topic.
   async unsubscribe(req: Request, res: Response): Promise<unknown> {
     const token = readToken(req);
     if (!token) return res.status(400).send(page('Invalid unsubscribe link'));
     let doc: SubscriberDoc | null;
     try {
-      doc = await this.model.findOne({ unsubscribeToken: token }) as unknown as SubscriberDoc | null;
-    } catch (e) { return this.resErr(res, e as Error); }
+      doc = await this.model.optOut({ unsubscribeToken: token }, 'unsubscribe-link');
+    } catch { return res.status(500).json({ message: LINK_FAILED }); }
     if (!doc) return res.status(404).send(page('This unsubscribe link is no longer valid'));
-    try { await this.model.findByIdAndUpdate(doc._id, { status: 'unsubscribed' }); } catch (e) { return this.resErr(res, e as Error); }
-    return res.status(200).send(page("You've been unsubscribed", 'You will not receive any more gig emails from us. Sorry to see you go!'));
+    return res.status(200).send(page("You've been unsubscribed", 'You will not receive any more emails from us. Sorry to see you go!'));
   }
 
-  // ADMIN — manually add a subscriber (defaults to active/trusted; mints an
-  // unsubscribe token so admin-added people can still opt out).
+  // ADMIN — manually add a subscriber to gig mail (defaults to active/trusted; mints an
+  // unsubscribe token so admin-added people can still opt out). An address already on the
+  // list is left exactly as it is, so an import never undoes an opt-out. Other topics need
+  // the subscriber's own confirmation.
   async create(req: Request, res: Response): Promise<unknown> {
-    const body = (req.body || {}) as OptInBody & { _id?: string };
-    delete body._id;
-    const name = (body.name || '').trim();
-    const email = (body.email || '').trim().toLowerCase();
+    const body = (req.body || {}) as SubscriberBody;
+    const name = trimmed(body.name);
+    const email = trimmed(body.email).toLowerCase();
     if (!name) return res.status(400).json({ message: 'Name is required' });
-    if (!EMAIL_RE.test(email)) return res.status(400).json({ message: 'A valid email is required' });
+    if (!isValidEmail(email)) return res.status(400).json({ message: 'A valid email is required' });
     if (body.status && STATUS_OPTIONS.indexOf(body.status) === -1) return res.status(400).json({ message: 'status not valid' });
+    const status = body.status || 'active';
     let doc;
     try {
       doc = await this.model.create({
@@ -139,27 +213,73 @@ class SubscriberController extends Controller {
         email,
         phone: body.phone,
         channels: { email: body.channels?.email !== false, sms: !!body.channels?.sms },
-        status: body.status || 'active',
+        status,
+        ...(status === 'active' ? {
+          topics: { gigs: { on: true } },
+          history: [{
+            at: new Date(), action: 'added', topics: ['gigs'], source: 'admin',
+          }],
+        } : {}),
         unsubscribeToken: crypto.randomUUID(),
       });
-    } catch (e) { return this.resErr(res, e as Error); }
+    } catch (e) {
+      if (isDuplicateKey(e)) return res.status(409).json({ message: 'This address is already on the list. Nothing was changed.' });
+      return this.resErr(res, e as Error);
+    }
     return res.status(201).json(doc);
   }
 
-  // ADMIN — edit a subscriber (status / channels / name / email).
-  findByIdAndUpdate(req: Request<{ id: string }>, res: Response): Response<unknown> | Promise<unknown> {
-    if (!req.params.id || !mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(400).json({ message: 'Update id is invalid' });
-    }
-    const body = (req.body || {}) as OptInBody;
+  // ADMIN — edit name, phone, text-message settings, or stop mail. An administrator can
+  // turn mail off but never on, and a new address is only asked to confirm. Any other
+  // field sent (topics, frequency, history, tokens) is ignored.
+  async findByIdAndUpdate(req: Request<{ id: string }>, res: Response): Promise<unknown> {
+    const { id } = req.params;
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ message: 'Update id is invalid' });
+    const body = (req.body || {}) as SubscriberBody;
     if (body.status && STATUS_OPTIONS.indexOf(body.status) === -1) return res.status(400).json({ message: 'status not valid' });
     if (body.name === '') return res.status(400).json({ message: 'Name is required' });
-    if (body.email !== undefined) {
-      const email = String(body.email).trim().toLowerCase();
-      if (!EMAIL_RE.test(email)) return res.status(400).json({ message: 'A valid email is required' });
-      req.body.email = email;
+    const email = trimmed(body.email).toLowerCase();
+    if (body.email !== undefined && !isValidEmail(email)) return res.status(400).json({ message: 'A valid email is required' });
+    try {
+      let doc = await this.model.findById(id) as unknown as SubscriberDoc | null;
+      if (!doc) return res.status(400).json({ message: 'Id Not Found' });
+      const refusal = await this.refuseUpdate(doc, body, email);
+      if (refusal) return res.status(409).json({ message: refusal });
+
+      doc = await this.model.findByIdAndUpdate(id, { $set: editableFields(body) }) as unknown as SubscriberDoc | null;
+      if (body.status === 'unsubscribed') doc = await this.model.optOut({ _id: id }, 'admin');
+      if (doc && email && email !== doc.email) {
+        doc = await this.model.requestAddress(doc, email);
+        if (doc) await this.sendConfirmation(req, doc);
+      }
+      return res.status(200).json(doc);
+    } catch (e) { return this.resErr(res, e as Error); }
+  }
+
+  // The edits an administrator may not make, or null when the edit is allowed.
+  async refuseUpdate(doc: SubscriberDoc, body: SubscriberBody, email: string): Promise<string | null> {
+    const startsMail = (body.status && body.status !== 'unsubscribed' && body.status !== doc.status)
+      || (body.channels?.email === true && doc.channels?.email === false);
+    if (startsMail) return 'Only the subscriber can start email, by signing up and confirming.';
+    if (!email || email === doc.email) return null;
+    if (doc.status === 'unsubscribed' || body.status === 'unsubscribed') {
+      return 'The address of an unsubscribed record cannot change, because it keeps the opt-out.';
     }
-    return this.contFBIandU(req, res);
+    return await this.model.findOne({ email }) ? 'That address is already on the list.' : null;
+  }
+
+  // ADMIN — remove a record. An unsubscribed one stays, so a later import cannot add the
+  // address back.
+  async findByIdAndDelete(req: Request<{ id: string }>, res: Response): Promise<unknown> {
+    if (mongoose.Types.ObjectId.isValid(req.params.id)) {
+      try {
+        const doc = await this.model.findById(req.params.id) as unknown as SubscriberDoc | null;
+        if (doc?.status === 'unsubscribed') {
+          return res.status(409).json({ message: 'An unsubscribed record cannot be deleted, because it keeps the opt-out.' });
+        }
+      } catch (e) { return this.resErr(res, e as Error); }
+    }
+    return super.findByIdAndDelete(req, res);
   }
 }
 

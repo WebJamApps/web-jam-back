@@ -3,6 +3,7 @@ import Debug from 'debug';
 import { sendMail } from '#src/lib/mailer.js';
 import { Icontroller } from '#src/lib/routeUtils.js';
 import subscriberModel from '../subscriber/subscriber-facade.js';
+import { audienceFor } from '../subscriber/subscriber-topics.js';
 import userModel from '../user/user-facade.js';
 
 // Shared gig-promotion send core. All three clients (admin UI, Claude, gemma)
@@ -15,7 +16,7 @@ const ALLOWED_ROLES = ['JaM-admin', 'Developer'];
 const REQUIRED_CAPABILITY = 'promo:email';
 
 interface AuthedUser { userType?: string; privileges?: string[] }
-interface SubDoc { email: string; unsubscribeToken?: string }
+interface SubDoc { _id?: string; email: string; unsubscribeToken?: string }
 type AuthRequest = Request & { user?: string };
 
 // Backend's own public base URL for the per-recipient unsubscribe links.
@@ -52,8 +53,8 @@ class PromoController {
     return null;
   }
 
-  // POST /promo/gig/email — body: { subject, bodyHtml }. Sends to every active
-  // email subscriber, appending their unsubscribe link. Sequential to stay
+  // POST /promo/gig/email — body: { subject, bodyHtml }. Sends to every active email
+  // subscriber who chose live performances, appending their unsubscribe link. Sequential to stay
   // within Gmail rate limits; per-recipient failures are counted, not fatal.
   async sendGigEmail(req: AuthRequest, res: Response): Promise<unknown> {
     const guardErr = await this.authorize(req);
@@ -64,7 +65,7 @@ class PromoController {
 
     let subs: SubDoc[];
     try {
-      subs = await subscriberModel.find({ status: 'active', 'channels.email': true }) as unknown as SubDoc[];
+      subs = await subscriberModel.find(audienceFor('gigs')) as unknown as SubDoc[];
     } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
 
     const base = selfBaseUrl(req);
@@ -76,7 +77,7 @@ class PromoController {
         // eslint-disable-next-line no-await-in-loop
         await sendMail({ to: s.email, subject, html: bodyHtml + unsubscribeFooter(link) });
         sent += 1;
-      } catch (e) { debug('send failed for %s: %o', s.email, e); failed += 1; }
+      } catch (e) { debug('send failed for subscriber %s: %s', s._id, (e as { code?: string }).code); failed += 1; }
     }
     return res.status(200).json({ sent, failed, total: subs.length });
   }
