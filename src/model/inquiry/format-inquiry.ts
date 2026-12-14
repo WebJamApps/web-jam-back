@@ -33,7 +33,7 @@ function displayName(body: InquiryBody): string {
   return [str(body.firstname), str(body.lastname)].filter(Boolean).join(' ');
 }
 
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
   return text
     .split('&').join('&amp;')
     .split('<').join('&lt;')

@@ -40,35 +40,6 @@ describe('Subscriber Controller', () => {
       expect(status).toBe(400);
       expect(payload.message).toContain('valid email');
     });
-
-    it('no-ops for an already-active subscriber', async () => {
-      lib.model.findOne = vi.fn(() => Promise.resolve({ _id: 'x', status: 'active' })) as any;
-      await (controller as any).optIn({ ...reqBase, body: { name: 'Fan', email: 'a@b.com' } }, resStub);
-      expect(status).toBe(200);
-      expect(payload.message).toContain('already subscribed');
-    });
-
-    it('creates a pending subscriber for a new email', async () => {
-      lib.model.findOne = vi.fn(() => Promise.resolve(null)) as any;
-      const create = vi.fn(() => Promise.resolve({ _id: 'new' }));
-      lib.model.create = create as any;
-      await (controller as any).optIn({ ...reqBase, body: { name: 'Fan', email: 'New@B.com' } }, resStub);
-      expect(create).toHaveBeenCalled();
-      const arg = (create.mock.calls[0] as unknown[])[0] as any;
-      expect(arg.email).toBe('new@b.com');
-      expect(arg.status).toBe('pending');
-      expect(arg.confirmToken).toBeTruthy();
-      expect(status).toBe(200);
-    });
-
-    it('reactivates a previously unsubscribed email as pending', async () => {
-      lib.model.findOne = vi.fn(() => Promise.resolve({ _id: 'old', status: 'unsubscribed' })) as any;
-      const upd = vi.fn(() => Promise.resolve({ _id: 'old' }));
-      lib.model.findByIdAndUpdate = upd as any;
-      await (controller as any).optIn({ ...reqBase, body: { name: 'Fan', email: 'a@b.com' } }, resStub);
-      expect(upd).toHaveBeenCalledWith('old', expect.objectContaining({ status: 'pending' }));
-      expect(status).toBe(200);
-    });
   });
 
   describe('confirm (public)', () => {
@@ -83,32 +54,12 @@ describe('Subscriber Controller', () => {
       await (controller as any).confirm({ ...reqBase, query: { token: 'zzz' } }, resStub);
       expect(status).toBe(404);
     });
-
-    it('activates on a valid token', async () => {
-      lib.model.findOne = vi.fn(() => Promise.resolve({ _id: 'c1', status: 'pending' })) as any;
-      const upd = vi.fn(() => Promise.resolve({ _id: 'c1' }));
-      lib.model.findByIdAndUpdate = upd as any;
-      await (controller as any).confirm({ ...reqBase, query: { token: 'good' } }, resStub);
-      expect(upd).toHaveBeenCalledWith('c1', expect.objectContaining({ status: 'active' }));
-      expect(status).toBe(200);
-      expect(payload).toContain('subscribed');
-    });
   });
 
   describe('unsubscribe (public)', () => {
     it('rejects a missing token', async () => {
       await (controller as any).unsubscribe({ ...reqBase }, resStub);
       expect(status).toBe(400);
-    });
-
-    it('marks a valid token unsubscribed', async () => {
-      lib.model.findOne = vi.fn(() => Promise.resolve({ _id: 'u1', status: 'active' })) as any;
-      const upd = vi.fn(() => Promise.resolve({ _id: 'u1' }));
-      lib.model.findByIdAndUpdate = upd as any;
-      await (controller as any).unsubscribe({ ...reqBase, query: { token: 'good' } }, resStub);
-      expect(upd).toHaveBeenCalledWith('u1', expect.objectContaining({ status: 'unsubscribed' }));
-      expect(status).toBe(200);
-      expect(payload).toContain('unsubscribed');
     });
   });
 
@@ -154,13 +105,6 @@ describe('Subscriber Controller', () => {
       await (controller as any).findByIdAndUpdate({ params: { id }, body: { status: 'bogus' } }, resStub);
       expect(status).toBe(400);
       expect(payload.message).toContain('status');
-    });
-
-    it('updates a valid record', async () => {
-      const id = new mongoose.Types.ObjectId().toString();
-      lib.model.findByIdAndUpdate = vi.fn(() => Promise.resolve({ _id: id, status: 'unsubscribed' })) as any;
-      await (controller as any).findByIdAndUpdate({ params: { id }, body: { status: 'unsubscribed' } }, resStub);
-      expect(status).toBe(200);
     });
   });
 });

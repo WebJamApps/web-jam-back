@@ -2,6 +2,7 @@
 import controller from '#src/model/promo/promo-controller.js';
 import userModel from '#src/model/user/user-facade.js';
 import subscriberModel from '#src/model/subscriber/subscriber-facade.js';
+import { audienceFor } from '#src/model/subscriber/subscriber-topics.js';
 
 vi.mock('#src/lib/mailer.js', () => ({
   sendMail: vi.fn(() => Promise.resolve()),
@@ -77,6 +78,6 @@ describe('Promo Controller — sendGigEmail', () => {
     await (controller as any).sendGigEmail(makeReq(), resStub);
     expect(status).toBe(200);
     expect(payload).toEqual({ sent: 2, failed: 0, total: 2 });
-    expect((subscriberModel.find as any).mock.calls[0][0]).toEqual({ status: 'active', 'channels.email': true });
+    expect((subscriberModel.find as any).mock.calls[0][0]).toEqual(audienceFor('gigs'));
   });
 });
