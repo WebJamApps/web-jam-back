@@ -1,13 +1,10 @@
 /* eslint-disable @typescript-eslint/no-useless-constructor */
 import { Request, Response } from 'express';
-import Debug from 'debug';
 import authGoogle from '#src/auth/google.js';
 import Controller from '#src/lib/controller.js';
 import { Icontroller } from '#src/lib/routeUtils.js';
 import { artistGrantForEmail } from '#src/lib/artist.js';
 import userModel from './user-facade.js';
-
-const debug = Debug('web-jam-back:user-controller');
 
 interface UserHandler extends Record<string, unknown> {
   arg1: string;
@@ -92,7 +89,6 @@ class UserController extends Controller {
   }
 
   async google(req: Request, res: Response) {
-    debug(req.body);
     try {
       const { names, emailAddresses } = await authGoogle.authenticate(req);
       const name = names[0].displayName;

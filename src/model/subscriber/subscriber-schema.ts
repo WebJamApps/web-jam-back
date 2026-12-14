@@ -14,7 +14,7 @@ const topicState = { on: { type: Boolean, required: false }, confirmedAt: { type
 // never added, so a stranger submitting someone's address cannot grow or alter it.
 const historySchema = new Schema({
   at: { type: Date, required: true },
-  action: { type: String, required: true, enum: ['added', 'confirmed', 'address-changed', 'unsubscribed'] },
+  action: { type: String, required: true, enum: ['added', 'confirmed', 'address-changed', 'preferences', 'unsubscribed'] },
   topics: topicList,
   frequency: frequencyType,
   source: { type: String, required: false },
@@ -59,6 +59,10 @@ const subscriberSchema = new Schema({
   confirmToken: { type: String, required: false, default: '' },
   // Stable per-subscriber token embedded in every send's unsubscribe link.
   unsubscribeToken: { type: String, required: false, default: '' },
+  // Issued independently on first announcement. Mailbox and browser opt-out
+  // links are stable, including after a preference edit.
+  preferenceToken: String,
+  mailboxToken: String,
   // Inert until SMS sprint; records TCPA opt-in consent.
   consent: {
     sms: {

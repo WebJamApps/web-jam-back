@@ -6938,7 +6938,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InquiryMailError"
+                  "$ref": "#/components/schemas/Message"
                 }
               }
             }
@@ -6976,7 +6976,7 @@
         ],
         "operationId": "sendGigPromoEmail",
         "summary": "Email a gig promotion to subscribers",
-        "description": "Sends to every active subscriber with the email channel on who chose live performances, one at a time, adding each one's unsubscribe link. Subscribers from before topics existed count as having chosen live performances only. Requires promo:email, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Sends to every active subscriber with the email channel on who chose live performances, one at a time, adding separate Manage preferences and Unsubscribe from all links and the List-Unsubscribe and List-Unsubscribe-Post headers. Mailbox support depends on the provider signing both headers. Subscribers from before topics existed count as having chosen live performances only. Requires promo:email, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -7109,7 +7109,7 @@
             "name": "token",
             "in": "query",
             "required": true,
-            "description": "The token from the emailed link, given once.",
+            "description": "The opaque value for this action from the emailed link. Supply it exactly once.",
             "schema": {
               "type": "string"
             }
@@ -7127,7 +7127,7 @@
             }
           },
           "400": {
-            "description": "An HTML page: \"Invalid confirmation link\" (no token).",
+            "description": "An HTML page: \"Invalid confirmation link\" (missing or ambiguous token).",
             "content": {
               "text/html": {
                 "schema": {
@@ -7193,7 +7193,7 @@
             "name": "token",
             "in": "query",
             "required": true,
-            "description": "The token from the emailed link, given once.",
+            "description": "The opaque value for this action from the emailed link. Supply it exactly once.",
             "schema": {
               "type": "string"
             }
@@ -7211,9 +7211,228 @@
             }
           },
           "400": {
-            "description": "An HTML page: \"Invalid unsubscribe link\" (no token).",
+            "description": "An HTML page: \"Invalid unsubscribe link\" (missing or ambiguous token).",
             "content": {
               "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "An HTML page: \"This unsubscribe link is no longer valid\" (unknown token).",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/subscriber/preferences": {
+      "parameters": [
+        {
+          "name": "token",
+          "in": "query",
+          "required": true,
+          "description": "The opaque value for this action from the emailed link. Supply it exactly once.",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "tags": [
+          "subscribers"
+        ],
+        "security": [],
+        "operationId": "getSubscriberPreferences",
+        "summary": "Show current email preferences",
+        "description": "Private HTML form. Does not disclose the address or change consent. Private pages use no-store and no-referrer.",
+        "responses": {
+          "200": {
+            "description": "Current topics and frequency.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or missing or ambiguous value.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or inactive link.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "subscribers"
+        ],
+        "security": [],
+        "operationId": "saveSubscriberPreferences",
+        "summary": "Save the complete topic selection and frequency",
+        "description": "Removals take effect immediately. Additions need email confirmation. An empty selection stops all mail.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscriberPreferencesInput"
+              }
+            },
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscriberPreferencesInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Changes saved. Any additions await confirmation.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or missing or ambiguous value.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or inactive link.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Concurrent edit. Reload before saving.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/subscriber/one-click": {
+      "post": {
+        "tags": [
+          "subscribers"
+        ],
+        "security": [],
+        "parameters": [
+          {
+            "name": "token",
+            "in": "query",
+            "required": true,
+            "description": "The opaque value for this action from the emailed link. Supply it exactly once.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "operationId": "mailboxUnsubscribe",
+        "summary": "Stop all subscriber email from a mailbox",
+        "description": "RFC 8058 POST using a separate mailbox link. No cookies or redirects. GET cannot unsubscribe.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/MailboxOptOutInput"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/MailboxOptOutInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "An HTML page: \"You've been unsubscribed\"",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid link or one-click form.",
+            "content": {
+              "text/plain": {
                 "schema": {
                   "type": "string"
                 }
@@ -11539,23 +11758,6 @@
           }
         }
       },
-      "InquiryMailError": {
-        "type": "object",
-        "required": [
-          "message"
-        ],
-        "properties": {
-          "message": {
-            "type": "string"
-          },
-          "code": {
-            "type": "string"
-          },
-          "error": {
-            "type": "string"
-          }
-        }
-      },
       "Livestream": {
         "type": "object",
         "required": [
@@ -11740,7 +11942,7 @@
           },
           "history": {
             "type": "array",
-            "description": "Each confirmed change, oldest first.",
+            "description": "Each confirmed change, oldest first. For a preferences event, topics are the complete retained selection. Additions are recorded separately after confirmation.",
             "items": {
               "type": "object",
               "required": [
@@ -11758,6 +11960,7 @@
                     "added",
                     "confirmed",
                     "address-changed",
+                    "preferences",
                     "unsubscribed"
                   ]
                 },
@@ -11818,6 +12021,72 @@
           "createdAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "mailboxToken": {
+            "type": "string",
+            "readOnly": true
+          },
+          "preferenceToken": {
+            "type": "string",
+            "readOnly": true
+          }
+        }
+      },
+      "SubscriberPreferencesInput": {
+        "type": "object",
+        "required": [
+          "frequency"
+        ],
+        "properties": {
+          "topics": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "gigs",
+                "stories",
+                "releases"
+              ]
+            }
+          },
+          "frequency": {
+            "type": "string",
+            "enum": [
+              "immediate",
+              "monthly"
+            ]
+          },
+          "save": {
+            "type": "string",
+            "const": "yes",
+            "description": "Submit with no selected checkboxes to stop all mail."
+          }
+        },
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "topics"
+            ]
+          },
+          {
+            "required": [
+              "save"
+            ]
+          }
+        ]
+      },
+      "MailboxOptOutInput": {
+        "type": "object",
+        "required": [
+          "List-Unsubscribe"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "List-Unsubscribe": {
+            "type": "string",
+            "const": "One-Click"
           }
         }
       },

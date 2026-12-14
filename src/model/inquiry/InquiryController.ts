@@ -1,6 +1,6 @@
+import { reportFailure } from '#src/lib/private-errors.js';
 import nodemailer, { Transporter } from 'nodemailer';
 import { Request, Response } from 'express';
-import Debug from 'debug';
 import { DEFAULT_ARTIST, normalizeArtist } from '#src/lib/artist.js';
 import { isAllowedOrigin, readStaticOrigins } from '#src/lib/cors.js';
 import { extractCustomerEmail, formatInquiryEmail } from '#src/model/inquiry/format-inquiry.js';
@@ -20,8 +20,6 @@ import {
   verifyVenuePlace,
 } from '#src/model/inquiry/lookup-venue.js';
 import { isSalesPitchMessage } from '#src/model/inquiry/sales-pitch.js';
-
-const debug = Debug('web-jam-back:InquiryController');
 
 const RECIPIENT_EMAIL = 'joshua.v.sherman@gmail.com';
 // CC Maria on every inquiry so she sees booking requests in real time
@@ -106,17 +104,15 @@ class InquiryController {
     if (process.env.NODE_ENV !== 'test') {
       try {
         await this.getTransporter(activeSender.user, activeSender.pass).sendMail(msg);
-      } catch (err) {
-        const e = err as { code?: string; message?: string };
-        debug('Email send failed: %o', e);
-        return res.status(502).json({ message: 'email provider error', code: e.code, error: e.message });
+      } catch {
+        reportFailure('inquiry', 'delivery');
+        return res.status(502).json({ message: 'email provider error' });
       }
     }
     return res.status(200).json({ message: 'email sent' });
   }
 
   async handleInquiry(req: Request, res: Response) {
-    debug(req.body);
     const body = (req.body || {}) as Record<string, unknown>;
 
     // Check 2: Known form and site — missing/unrecognized form, or missing/disallowed Origin, drops silently.

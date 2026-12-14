@@ -1,19 +1,19 @@
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import crypto from 'node:crypto';
-import Debug from 'debug';
+import { reportFailure } from '#src/lib/private-errors.js';
 import Controller from '#src/lib/controller.js';
 import { Icontroller } from '#src/lib/routeUtils.js';
 import { isValidEmail } from '#src/lib/email.js';
-import { sendMail } from '#src/lib/mailer.js';
+import { htmlToText, sendMail } from '#src/lib/mailer.js';
 import { escapeHtml } from '../inquiry/format-inquiry.js';
+import { isOneClick, privateLink } from './subscriber-links.js';
 import subscriberModel, { isDuplicateKey, REQUEST_LIFE_DAYS, type ConfirmResult } from './subscriber-facade.js';
 import {
   activeTopics, includesNews, FREQUENCIES, TOPICS, TOPIC_NAMES,
   type Frequency, type PendingRequest, type SubscriberDoc, type Topic,
 } from './subscriber-topics.js';
 
-const debug = Debug('web-jam-back:subscriber');
 const STATUS_OPTIONS = ['pending', 'active', 'unsubscribed'];
 const SOURCE_RE = /^[a-z0-9-]{1,40}$/;
 
@@ -39,26 +39,23 @@ interface SubscriberBody {
 
 type Signup = { error: string } | { email: string; choice: PendingRequest };
 
-// Backend's own public base URL, for the confirm/unsubscribe links emailed to
-// fans. Derived from the request so no extra Heroku env is needed; forces https
-// in production (behind the Heroku proxy req.protocol can read as http).
-function selfBaseUrl(req: Request): string {
-  const proto = process.env.NODE_ENV === 'production' ? /* istanbul ignore next */ 'https' : req.protocol;
-  return `${proto}://${req.get('host') ?? ''}`;
-}
-
 // Minimal branded HTML page returned when a fan clicks an email link, so it
 // works without the SPA.
-function page(title: string, body = ''): string {
-  const bodyStyle = 'font-family:system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1rem;text-align:center;color:#222';
-  const para = body ? `<p style="color:#555">${body}</p>` : '';
-  const link = '<a href="https://www.joshandmariamusic.com" style="color:#1565c0">joshandmariamusic.com</a>';
-  return '<!doctype html><html><head><meta charset="utf-8">'
+function page(title: string, body = '', form = ''): string {
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8">'
     + '<meta name="viewport" content="width=device-width, initial-scale=1">'
-    + `<title>${title}</title></head><body style="${bodyStyle}">`
-    + `<h1 style="font-size:1.5rem">${title}</h1>${para}`
-    + `<p style="margin-top:2rem">${link}</p>`
-    + '</body></html>';
+    + `<title>${title}</title><style>
+      body{font:1rem/1.5 system-ui,sans-serif;color:#233045;background:#f6f5f1;margin:0;padding:clamp(1rem,6vw,4rem) 1rem}
+      main{max-width:28rem;margin:auto;background:white;border:1px solid #deded8;border-radius:1rem;padding:clamp(1rem,5vw,2rem)}
+      strong{font-size:.9rem;color:#17615c}h1{font-size:1.55rem;margin:.4rem 0 1.2rem}
+      fieldset{padding:0;min-width:0;border:0;margin:0}legend{padding:0;font-weight:600}
+      fieldset p{margin:0;border-bottom:1px solid #e9e9e4}label{display:block;padding:.7rem 0;cursor:pointer}
+      input{width:1.15rem;height:1.15rem;margin:0 .4rem 0 0;vertical-align:middle;accent-color:#17615c}
+      button,select{font:inherit;width:100%;padding:.65rem;border-radius:.4rem}
+      select{display:block;margin-top:.4rem;background:white;color:inherit;border:1px solid #818893}
+      button{background:#17615c;color:white;border:0;cursor:pointer;font-weight:600}button:hover{background:#104843}
+    </style></head><body><main><strong>Josh &amp; Maria Music</strong>
+    <h1>${title}</h1>${body ? `<p>${body}</p>` : ''}${form}</main></body></html>`;
 }
 
 const REFUSED_LINKS: Record<Exclude<ConfirmResult['outcome'], 'confirmed'>, [number, string, string?]> = {
@@ -67,14 +64,13 @@ const REFUSED_LINKS: Record<Exclude<ConfirmResult['outcome'], 'confirmed'>, [num
   'address-taken': [409, 'This address is already on our list'],
 };
 
-// Only the kind of error is logged, because the message can contain the address.
-function logFailure(step: string, e: unknown): void {
-  const { name, code } = e as { name?: string; code?: string | number };
-  debug('%s failed: %s %s', step, name, code ?? '');
-}
-
 function readToken(req: Request): string {
-  return typeof req.query.token === 'string' ? req.query.token : '';
+  const { token } = req.query;
+  if (typeof token !== 'string' || !token || token.trim() !== token) return '';
+  // Check even beyond Express's query key limit.
+  const params = new URLSearchParams(req.originalUrl?.split('?').slice(1).join('?'));
+  if (params.getAll('token').length > 1 || params.keys().some((key) => key.startsWith('token['))) return '';
+  return token;
 }
 
 function trimmed(value: unknown): string {
@@ -128,6 +124,34 @@ function confirmationHtml(doc: SubscriberDoc, link: string): string {
     + `<p>This link works once, within ${REQUEST_LIFE_DAYS} days. If you did not request this, just ignore this email.</p>`;
 }
 
+// Omitting the action posts back to the same URL without echoing the secret.
+function preferenceForm(doc: SubscriberDoc): string {
+  const active = activeTopics(doc);
+  const topics = Object.entries(TOPICS).map(([topic, label]) => (
+    `<p><label><input type="checkbox" name="topics" value="${topic}"${active.includes(topic as Topic) ? ' checked' : ''}> ${label}</label></p>`
+  ));
+  const options = Object.entries(FREQUENCIES).map(([value, label]) => (
+    `<option value="${value}"${value === doc.frequency?.choice ? ' selected' : ''}>${label}</option>`
+  ));
+  return '<form method="post"><fieldset><legend>Send me email about</legend>'
+    + topics.join('') + '</fieldset><p><label>Releases and stories '
+    + `<select name="frequency">${options.join('')}</select></label></p>`
+    + '<p>Clear all topics to unsubscribe. New topics require email confirmation.</p>'
+    + '<button name="save" value="yes">Save preferences</button></form>';
+}
+
+function readPreferences(body: SubscriberBody & { save?: unknown }): { topics: Topic[]; frequency: Frequency } | null {
+  const { frequency, topics } = body;
+  if (Object.keys(body).some((key) => !['topics', 'frequency', 'save'].includes(key))) return null;
+  if (body.save !== undefined && body.save !== 'yes') return null;
+  if (typeof frequency !== 'string' || !Object.hasOwn(FREQUENCIES, frequency)) return null;
+  if (topics === undefined && body.save !== 'yes') return null;
+  const chosen: unknown[] = topics === undefined ? [] : [topics].flat();
+  const allowed = TOPIC_NAMES.filter((topic) => chosen.includes(topic));
+  if (allowed.length !== chosen.length) return null;
+  return { topics: allowed, frequency: frequency as Frequency };
+}
+
 // The fields an administrator may write directly. Email can only be switched off here.
 function editableFields(body: SubscriberBody): Record<string, unknown> {
   const { name, phone, consent } = body;
@@ -144,19 +168,23 @@ function editableFields(body: SubscriberBody): Record<string, unknown> {
 class SubscriberController extends Controller {
   declare model: typeof subscriberModel;
 
-  resErr(res: Response, e: Error) { // eslint-disable-line class-methods-use-this
-    return res.status(500).json({ message: e.message });
+  protected readFailure(res: Response) { // eslint-disable-line class-methods-use-this
+    reportFailure('subscriber-admin', 'storage');
+    return res.status(500).json({ message: 'Subscriber request failed' });
   }
 
   // Emails the link for the request just stored on `doc`. A failure is recorded so the same
   // sign-up can be sent again straight away.
-  async sendConfirmation(req: Request, doc: SubscriberDoc): Promise<void> {
+  async sendConfirmation(doc: SubscriberDoc): Promise<void> {
     const token = doc.confirmToken ?? '';
+    const link = privateLink('confirm', token);
+    const html = confirmationHtml(doc, link);
     try {
       await sendMail({
         to: doc.pendingRequest?.email ?? doc.email,
         subject: 'Confirm your Josh & Maria Music subscription',
-        html: confirmationHtml(doc, `${selfBaseUrl(req)}/subscriber/confirm?token=${token}`),
+        html,
+        text: `${htmlToText(html)}\n${link}`,
       });
     } catch (e) {
       await this.model.markMailFailed(token);
@@ -172,9 +200,9 @@ class SubscriberController extends Controller {
     if ('error' in signup) return res.status(400).json({ message: signup.error });
     try {
       const doc = await this.model.requestTopics(signup.email, signup.choice);
-      if (doc) await this.sendConfirmation(req, doc);
-    } catch (e) {
-      logFailure('sign-up', e);
+      if (doc) await this.sendConfirmation(doc);
+    } catch {
+      reportFailure('sign-up', 'internal');
       return res.status(500).json({ message: SIGNUP_FAILED });
     }
     return res.status(200).json({ message: SIGNUP_RECEIVED });
@@ -185,8 +213,8 @@ class SubscriberController extends Controller {
     const token = readToken(req);
     if (!token) return res.status(400).send(page('Invalid confirmation link'));
     let result;
-    try { result = await this.model.confirm(token); } catch (e) {
-      logFailure('confirmation', e);
+    try { result = await this.model.confirm(token); } catch {
+      reportFailure('confirmation', 'internal');
       return res.status(500).json({ message: LINK_FAILED });
     }
     if (result.outcome !== 'confirmed') {
@@ -198,19 +226,54 @@ class SubscriberController extends Controller {
     return res.status(200).send(page("You're subscribed!", `Thanks for joining. We will email you about: ${labels}.`));
   }
 
-  // PUBLIC — unsubscribe link target embedded in every send. Stops every topic.
+  async preferences(req: Request, res: Response): Promise<unknown> {
+    const token = readToken(req);
+    if (!token) return res.status(400).send(page('Invalid preference link'));
+    const doc = await this.model.preferences(token);
+    if (!doc) return res.status(404).send(page('This preference link is no longer valid'));
+    return res.send(page('Manage preferences', '', preferenceForm(doc)));
+  }
+
+  async savePreferences(req: Request, res: Response): Promise<unknown> {
+    const token = readToken(req);
+    const choice = readPreferences(req.body ?? {});
+    if (!token || !choice) return res.status(400).send(page('Invalid preference request'));
+    if (!choice.topics.length) return this.stop({ preferenceToken: token }, 'preferences', res);
+    try {
+      const doc = await this.model.preferences(token);
+      if (!doc) return res.status(404).send(page('This preference link is no longer valid'));
+      const after = await this.model.savePreferences(doc, choice.topics, choice.frequency);
+      if (!after) return res.status(409).send(page('Preferences changed. Please reload the link.'));
+      if (after.confirmToken) await this.sendConfirmation(after);
+      return res.send(page('Preferences saved', after.confirmToken ? 'Check your email to confirm the new topics.' : ''));
+    } catch {
+      reportFailure('preferences', 'internal');
+      return res.status(500).json({ message: LINK_FAILED });
+    }
+  }
+
+  async mailbox(req: Request, res: Response): Promise<unknown> {
+    const token = readToken(req);
+    if (!token || !await isOneClick(req.get('content-type') ?? '', req.body)) return res.sendStatus(400);
+    return this.stop({ mailboxToken: token }, 'mailbox', res);
+  }
+
   async unsubscribe(req: Request, res: Response): Promise<unknown> {
     const token = readToken(req);
     if (!token) return res.status(400).send(page('Invalid unsubscribe link'));
+    return this.stop({ unsubscribeToken: token }, 'unsubscribe-link', res);
+  }
+
+  private async stop(filter: Record<string, string>, source: string, res: Response): Promise<unknown> {
     let doc: SubscriberDoc | null;
     try {
-      doc = await this.model.optOut({ unsubscribeToken: token }, 'unsubscribe-link');
-    } catch (e) {
-      logFailure('unsubscribe', e);
+      doc = await this.model.optOut(filter, source);
+    } catch {
+      reportFailure('unsubscribe', 'internal');
       return res.status(500).json({ message: LINK_FAILED });
     }
     if (!doc) return res.status(404).send(page('This unsubscribe link is no longer valid'));
-    return res.status(200).send(page("You've been unsubscribed", 'You will not receive any more emails from us. Sorry to see you go!'));
+    return res.status(200).send(page("You've been unsubscribed", 'You will not receive any more emails from us.'));
   }
 
   // ADMIN — manually add a subscriber to gig mail (defaults to active/trusted; mints an
@@ -243,7 +306,7 @@ class SubscriberController extends Controller {
       });
     } catch (e) {
       if (isDuplicateKey(e)) return res.status(409).json({ message: 'This address is already on the list. Nothing was changed.' });
-      return this.resErr(res, e as Error);
+      return this.readFailure(res);
     }
     return res.status(201).json(doc);
   }
@@ -272,13 +335,14 @@ class SubscriberController extends Controller {
         : await this.model.findByIdAndUpdate(id, { $set: edits }) as unknown as SubscriberDoc | null;
       if (doc && body.status === 'unsubscribed') doc = await this.model.optOut({ _id: id }, 'admin');
       if (!doc) {
-        // Opted out or deleted since it was read above.
-        const optedOut = moving && await this.model.findById(id);
-        return optedOut ? res.status(409).json({ message: ADDRESS_KEPT }) : res.status(400).json({ message: 'Id Not Found' });
+        const current = moving && await this.model.findById(id);
+        if (!current) return res.status(400).json({ message: 'Id Not Found' });
+        const message = current.status === 'unsubscribed' ? ADDRESS_KEPT : 'Subscription changed. Please reload.';
+        return res.status(409).json({ message });
       }
-      if (moving) await this.sendConfirmation(req, doc);
+      if (moving) await this.sendConfirmation(doc);
       return res.status(200).json(doc);
-    } catch (e) { return this.resErr(res, e as Error); }
+    } catch { return this.readFailure(res); }
   }
 
   // The edits an administrator may not make, or null when the edit is allowed.
@@ -301,7 +365,7 @@ class SubscriberController extends Controller {
       // Nothing was deleted: the record is either opted out or not there.
       const kept = await this.model.findById(id);
       return kept ? res.status(409).json({ message: RECORD_KEPT }) : res.status(400).json({ message: 'Delete id is invalid' });
-    } catch (e) { return this.resErr(res, e as Error); }
+    } catch { return this.readFailure(res); }
   }
 }
 

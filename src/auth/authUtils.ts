@@ -1,11 +1,9 @@
 import jwt from 'jwt-simple';
-import Debug from 'debug';
 import dotenv from 'dotenv';
 import type { Request } from 'express';
 import userModel from '../model/user/user-schema.js';
 
 dotenv.config({ quiet: true });
-const debug = Debug('web-jam-back:authUtils');
 
 export interface AuthRequest extends Request {
   user?: string;
@@ -34,16 +32,16 @@ interface JwtPayload {
 
 const authRoles = JSON.parse(process.env.AUTH_ROLES || /* istanbul ignore next */'{}') as Record<string, string[]>;
 
+export class AuthLookupError extends Error {}
+
 const findUserById = async (req: AuthRequest): Promise<void> => {
   let myUser: UserDoc | null;
   try { myUser = await userModel.findById(req.user || '').lean().exec() as UserDoc | null; } catch (err) {
     const e = err as Error;
-    throw new Error(`token does not match any existing user, ${e.message}`);
+    throw new AuthLookupError(`token does not match any existing user, ${e.message}`);
   }
   req.userType = myUser ? myUser.userType : 'none';
   req.userArtist = myUser ? myUser.artist : undefined;
-  debug(req.userType);
-  debug(req.baseUrl);
   const route = req.baseUrl.split('/')[1] || '';
   // eslint-disable-next-line security/detect-object-injection
   const rolesArr: string[] = authRoles[route] || /* istanbul ignore next */[];

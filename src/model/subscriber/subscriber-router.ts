@@ -14,4 +14,12 @@ router.route('/confirm')
 router.route('/unsubscribe')
   .get((req, res, next) => { controller.unsubscribe(req, res).catch(next); });
 
+router.route('/preferences')
+  .get((req, res) => controller.preferences(req, res))
+  .post((req, res) => controller.savePreferences(req, res));
+
+router.route('/one-click')
+  .post(express.raw({ type: 'multipart/form-data', limit: '8kb' }), (req, res) => controller.mailbox(req, res))
+  .all((_req, res) => { res.set('Allow', 'POST').sendStatus(405); });
+
 export default router;

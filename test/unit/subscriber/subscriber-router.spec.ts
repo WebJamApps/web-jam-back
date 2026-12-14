@@ -7,7 +7,10 @@ import { audienceFor, type SubscriberDoc, type Topic } from '#src/model/subscrib
 import userModel from '#src/model/user/user-facade.js';
 import request, { type ApiResponse } from '../../helpers/api.js';
 
-vi.mock('#src/lib/mailer.js', () => ({ sendMail: vi.fn(() => Promise.resolve({ messageId: 'fake' })) }));
+vi.mock('#src/lib/mailer.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('#src/lib/mailer.js')>(),
+  sendMail: vi.fn(() => Promise.resolve({ messageId: 'fake' })),
+}));
 
 interface HistoryEntry { at: Date; action: string; topics?: Topic[]; frequency?: string; source?: string; requestedAt?: Date }
 type Fan = SubscriberDoc & { history?: HistoryEntry[] };
@@ -568,6 +571,7 @@ describe('Subscribers (database-backed)', () => {
     it.each<[string, () => Promise<unknown>, number, string]>([
       ['an opt-out', () => subscribers.optOut({ email: FAN }, 'unsubscribe-link'), 409, 'keeps the opt-out'],
       ['a deletion', () => subscribers.deleteMany({}), 400, 'Id Not Found'],
+      ['a new request', () => subscribers.requestTopics(FAN, { topics: ['stories'] }), 409, 'Subscription changed'],
     ])('changes nothing and sends nothing when %s lands first', async (_label, landsFirst, status, message) => {
       await confirmed({ name: 'Pat', topics: ['gigs'] });
       const sent = mails().length;
@@ -589,6 +593,161 @@ describe('Subscribers (database-backed)', () => {
       expect(res.status).toBe(200);
       expect(await fan()).toMatchObject({ name: 'New Name', phone: 5550100, pendingRequest: { email: NEXT } });
       expect(lastMail().html).toContain('Hi New Name');
+    });
+  });
+
+  describe('links from an announcement', () => {
+    const formType = 'application/x-www-form-urlencoded';
+    const standard = 'List-Unsubscribe=One-Click';
+    const send = async () => {
+      const res = await request(app).post('/promo/gig/email').set('Authorization', `Bearer ${adminToken}`)
+        .set('Host', 'untrusted.example.test').send({ subject: 'Show', bodyHtml: '<p>Show</p>' });
+      expect(res.body).toEqual({ sent: 1, failed: 0, total: 1 });
+      const mail = lastMail();
+      const links = Array.from(mail.html.matchAll(/href="([^"]+)"/g), ([, link]) => link);
+      const header = mail.headers?.['List-Unsubscribe'] ?? '';
+      expect(/^<https:\/\/[^>]+>$/.test(header)).toBe(true);
+      expect(mail.headers?.['List-Unsubscribe-Post'] === standard).toBe(true);
+      expect(links.length).toBe(2);
+      expect(links.every((link) => mail.text?.includes(link))).toBe(true);
+      const urls = [...links, header.slice(1, -1)].map((link) => new URL(link));
+      expect(urls.every((url) => url.origin === 'https://web-jam.com' && !url.href.includes(FAN))).toBe(true);
+      expect(urls.map((url) => url.pathname)).toEqual(['/subscriber/preferences', '/subscriber/unsubscribe', '/subscriber/one-click']);
+      const tokens = urls.map((url) => url.searchParams.get('token'));
+      expect(tokens.every(Boolean) && new Set(tokens).size === 3).toBe(true);
+      const [manage, stop, mailbox] = urls.map((url) => url.pathname + url.search);
+      return { manage, stop, mailbox };
+    };
+    const postForm = async (url: string, body: string) => request(app).post(url).set('Content-Type', formType).send(body);
+
+    it('edits existing choices immediately, asks only for additions and invalidates the old confirmation', async () => {
+      const before = await confirmed({ topics: ['gigs', 'stories'] });
+      const { manage, stop } = await send();
+      const page = await request(app).get(manage);
+      expect(page.status).toBe(200);
+      expect(page.headers['cache-control']).toBe('no-store');
+      expect(page.headers['referrer-policy']).toBe('no-referrer');
+      const html = String(page.body);
+      expect(html.includes('<form method="post">') && html.includes('value="gigs" checked')).toBe(true);
+      expect(html.includes('value="monthly" selected') && !html.includes('value="releases" checked')).toBe(true);
+      expect(/https?:|src=|token=|@/.test(html)).toBe(false);
+      await signUp({ email: FAN, topics: ['gigs'] });
+      const old = linkToken();
+      const res = await postForm(manage, 'topics=stories&topics=releases&frequency=immediate&save=yes');
+      expect(res.status).toBe(200);
+      expect((await openLink(old)).status).toBe(404);
+      const saved = await fan();
+      expect(saved.topics?.stories).toEqual(before.topics?.stories);
+      expect(saved.frequency?.choice).toBe('immediate');
+      expect(saved.history?.at(-1)).toMatchObject({ action: 'preferences', topics: ['stories'], frequency: 'immediate' });
+      expect(saved.frequency?.effectiveAt).toEqual(saved.history?.at(-1)?.at);
+      expect(await audience('gigs')).toEqual([]);
+      expect(await audience('releases')).toEqual([]);
+      expect(saved.pendingRequest?.topics).toEqual(['releases']);
+      expect(lastMail().html.includes('New singles') && !lastMail().html.includes('Behind-the-scenes')).toBe(true);
+      expect((await openLink()).status).toBe(200);
+      expect(await audience('releases')).toEqual([FAN]);
+      expect((await request(app).get(stop)).status).toBe(200);
+      expect((await request(app).get(stop)).status).toBe(200);
+      expect((await request(app).get(manage)).status).toBe(404);
+      expect((await fan()).status).toBe('unsubscribed');
+    });
+
+    it('keeps old links working, including after repeated sends and 30 days', async () => {
+      const token = crypto.randomUUID();
+      await store({ email: FAN, status: 'active', unsubscribeToken: token });
+      const first = await send();
+      const again = await send();
+      expect(first.stop === again.stop && first.mailbox === again.mailbox).toBe(true);
+      const later = new Date(Date.now() + 31 * DAY);
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(later);
+        expect((await unsubscribe(token)).status).toBe(200);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('rejects ambiguous links, invalid selections, action swaps, scans and nonstandard mailbox forms', async () => {
+      await confirmed({ topics: ['gigs'] });
+      const { manage, stop, mailbox } = await send();
+      const before = await fan();
+      for (const link of [manage, stop]) {
+        expect((await request(app).get(link + '&%74oken=')).status).toBe(400);
+        expect((await request(app).get(link + '&token%5B%5D=')).status).toBe(400);
+      }
+      expect((await request(app).get(manage.replace('/preferences', '/unsubscribe'))).status).toBe(404);
+      expect((await request(app).get(stop.replace('/unsubscribe', '/preferences'))).status).toBe(404);
+      expect((await postForm(stop.replace('/unsubscribe', '/one-click'), standard)).status).toBe(404);
+      for (const body of ['frequency=monthly', 'topics=gigs&frequency=never', 'topics=gigs&topics=gigs&frequency=monthly',
+        'topics=unknown&frequency=monthly', 'topics=gigs&frequency=monthly&frequency=immediate']) {
+        expect((await postForm(manage, body)).status).toBe(400);
+      }
+      expect((await request(app).get(mailbox)).status).toBe(405);
+      expect((await request(app).post(mailbox).send({ 'List-Unsubscribe': 'One-Click' })).status).toBe(400);
+      expect((await postForm(mailbox, standard + '&' + standard)).status).toBe(400);
+      expect((await postForm(mailbox, 'List-Unsubscribe=No')).status).toBe(400);
+      expect((await fan()).status).toBe('active');
+      expect((await fan()).history).toEqual(before.history);
+    });
+
+    it.each(['urlencoded', 'multipart'])('applies an RFC 8058 %s opt-out without cookies, once', async (encoding) => {
+      await confirmed({ topics: ['gigs', 'stories'] });
+      const { mailbox } = await send();
+      await signUp({ email: FAN, topics: ['releases'] });
+      const result = encoding === 'urlencoded' ? await postForm(mailbox, standard)
+        : await request(app).post(mailbox).set('Content-Type', 'multipart/form-data; boundary=example')
+          .send('--example\r\nContent-Disposition: form-data; name="List-Unsubscribe"\r\n\r\nOne-Click\r\n--example--\r\n');
+      expect(result.status).toBe(200);
+      expect(result.headers.location).toBeUndefined();
+      expect((await postForm(mailbox, standard)).status).toBe(200);
+      expect((await openLink()).status).toBe(404);
+      expect((await fan()).history?.map(({ action }) => action)).toEqual(['confirmed', 'unsubscribed']);
+    });
+
+    it('saves a frequency edit without changing confirmed dates or sending more mail', async () => {
+      const before = await confirmed({ topics: ['gigs', 'stories'] });
+      const { manage } = await send();
+      const sent = mails().length;
+      const change = { topics: ['gigs', 'stories'], frequency: 'immediate' };
+      expect((await request(app).post(manage).send(change)).status).toBe(200);
+      const after = await fan();
+      expect(after.frequency?.choice).toBe('immediate');
+      expect(after.topics).toEqual(before.topics);
+      expect((await request(app).post(manage).send(change)).status).toBe(200);
+      expect((await fan()).history).toEqual(after.history);
+      expect(mails().length).toBe(sent);
+    });
+
+    it('retires the old preference link on an address change', async () => {
+      const before = await confirmed({ topics: ['gigs'] });
+      const { manage } = await send();
+      expect((await admin('put', '/' + before._id, { email: 'changed@example.test' })).status).toBe(200);
+      expect((await openLink()).status).toBe(200);
+      expect((await request(app).get(manage)).status).toBe(404);
+    });
+
+    it('allows clearing all choices on the form and cancels pending additions', async () => {
+      await confirmed({ topics: ['gigs'] });
+      const { manage } = await send();
+      expect((await postForm(manage, 'topics=stories&frequency=monthly')).status).toBe(200);
+      expect(await audience('gigs')).toEqual([]);
+      expect(await audience('stories')).toEqual([]);
+      expect((await postForm(manage, 'frequency=monthly&save=yes')).status).toBe(200);
+      expect((await openLink()).status).toBe(404);
+      expect((await fan()).status).toBe('unsubscribed');
+    });
+
+    it('does not restore topics if an opt-out wins the race with a save', async () => {
+      await confirmed({ topics: ['gigs', 'stories'] });
+      const { manage } = await send();
+      const save = subscribers.savePreferences.bind(subscribers);
+      vi.spyOn(subscribers, 'savePreferences').mockImplementationOnce(async (...args) => {
+        await subscribers.optOut({ email: FAN }, 'unsubscribe-link');
+        return save(...args);
+      });
+      expect((await postForm(manage, 'topics=releases&frequency=monthly')).status).toBe(409);
+      expect((await fan()).status).toBe('unsubscribed');
+      expect((await fan()).pendingRequest).toBeUndefined();
     });
   });
 

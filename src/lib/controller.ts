@@ -55,16 +55,20 @@ class Controller {
     return res.status(200).json(updatedBook);
   }
 
+  protected readFailure(res: Response, e: Error): Response { // eslint-disable-line class-methods-use-this
+    return res.status(500).json({ message: e.message });
+  }
+
   async find(req: Request, res: Response): Promise<unknown> {
     let collection;
-    try { collection = await this.model.find(req.query); } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    try { collection = await this.model.find(req.query); } catch (e) { return this.readFailure(res, e as Error); }
     return res.status(200).json(collection);
   }
 
   async findById(req: Request<{ id: string }>, res: Response): Promise<unknown> {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ message: 'Find id is invalid' });
     let doc;
-    try { doc = await this.model.findById(req.params.id); } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    try { doc = await this.model.findById(req.params.id); } catch (e) { return this.readFailure(res, e as Error); }
     if (!doc) { return res.status(400).json({ message: 'nothing found with id provided' }); }
     if (doc.password !== null && doc.password !== undefined) doc.password = '';
     return res.status(200).json(doc);
@@ -72,7 +76,6 @@ class Controller {
 
   async create(req: Request, res: Response): Promise<unknown> {
     debug('create');
-    debug(req.body);
     const { body } = req;
     delete body._id;
     let doc;
@@ -104,7 +107,6 @@ class Controller {
       return res.status(500).json({ message: (e as Error).message });
     }
     if (!doc) return res.status(400).json({ message: 'Delete id is invalid' });
-    debug(this.model);
     return res.status(200).json({ message: `${this.model.Schema.modelName} was deleted successfully` });
   }
 
