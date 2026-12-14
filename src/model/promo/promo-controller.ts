@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import Debug from 'debug';
+import { reportFailure } from '#src/lib/private-errors.js';
 import { sendMail } from '#src/lib/mailer.js';
 import { Icontroller } from '#src/lib/routeUtils.js';
 import subscriberModel from '../subscriber/subscriber-facade.js';
@@ -8,7 +8,6 @@ import userModel from '../user/user-facade.js';
 
 // Shared gig-promotion send core. All three clients (admin UI, Claude, gemma)
 // POST finished content here; the backend fans it out to the subscriber list.
-const debug = Debug('web-jam-back:promo');
 
 // Role fallback for callers with no privileges array (e.g. the human admin who
 // passes on role today). Bots/agents pass via the promo:email capability.
@@ -38,7 +37,10 @@ class PromoController {
     let user: AuthedUser | null;
     try {
       user = await userModel.findById(req.user || '') as unknown as AuthedUser | null;
-    } catch (e) { return { status: 500, message: (e as Error).message }; }
+    } catch {
+      reportFailure('promo-authorize', 'storage');
+      return { status: 500, message: 'Promotion request failed' };
+    }
     if (!user) return { status: 401, message: 'user not found' };
     const privileges = user.privileges || [];
     if (privileges.length) {
@@ -66,7 +68,10 @@ class PromoController {
     let subs: SubDoc[];
     try {
       subs = await subscriberModel.find(audienceFor('gigs')) as unknown as SubDoc[];
-    } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    } catch {
+      reportFailure('promo-audience', 'storage');
+      return res.status(500).json({ message: 'Promotion request failed' });
+    }
 
     const base = selfBaseUrl(req);
     let sent = 0;
@@ -77,7 +82,7 @@ class PromoController {
         // eslint-disable-next-line no-await-in-loop
         await sendMail({ to: s.email, subject, html: bodyHtml + unsubscribeFooter(link) });
         sent += 1;
-      } catch (e) { debug('send failed for subscriber %s: %s', s._id, (e as { code?: string }).code); failed += 1; }
+      } catch { reportFailure('promo-send', 'delivery'); failed += 1; }
     }
     return res.status(200).json({ sent, failed, total: subs.length });
   }

@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import crypto from 'node:crypto';
-import Debug from 'debug';
+import { reportFailure } from '#src/lib/private-errors.js';
 import Controller from '#src/lib/controller.js';
 import { Icontroller } from '#src/lib/routeUtils.js';
 import { isValidEmail } from '#src/lib/email.js';
@@ -13,7 +13,6 @@ import {
   type Frequency, type PendingRequest, type SubscriberDoc, type Topic,
 } from './subscriber-topics.js';
 
-const debug = Debug('web-jam-back:subscriber');
 const STATUS_OPTIONS = ['pending', 'active', 'unsubscribed'];
 const SOURCE_RE = /^[a-z0-9-]{1,40}$/;
 
@@ -66,12 +65,6 @@ const REFUSED_LINKS: Record<Exclude<ConfirmResult['outcome'], 'confirmed'>, [num
   expired: [410, 'This confirmation link has expired', 'Please sign up again and we will email you a new one.'],
   'address-taken': [409, 'This address is already on our list'],
 };
-
-// Only the kind of error is logged, because the message can contain the address.
-function logFailure(step: string, e: unknown): void {
-  const { name, code } = e as { name?: string; code?: string | number };
-  debug('%s failed: %s %s', step, name, code ?? '');
-}
 
 function readToken(req: Request): string {
   return typeof req.query.token === 'string' ? req.query.token : '';
@@ -144,8 +137,9 @@ function editableFields(body: SubscriberBody): Record<string, unknown> {
 class SubscriberController extends Controller {
   declare model: typeof subscriberModel;
 
-  resErr(res: Response, e: Error) { // eslint-disable-line class-methods-use-this
-    return res.status(500).json({ message: e.message });
+  protected readFailure(res: Response) { // eslint-disable-line class-methods-use-this
+    reportFailure('subscriber-admin', 'storage');
+    return res.status(500).json({ message: 'Subscriber request failed' });
   }
 
   // Emails the link for the request just stored on `doc`. A failure is recorded so the same
@@ -173,8 +167,8 @@ class SubscriberController extends Controller {
     try {
       const doc = await this.model.requestTopics(signup.email, signup.choice);
       if (doc) await this.sendConfirmation(req, doc);
-    } catch (e) {
-      logFailure('sign-up', e);
+    } catch {
+      reportFailure('sign-up', 'internal');
       return res.status(500).json({ message: SIGNUP_FAILED });
     }
     return res.status(200).json({ message: SIGNUP_RECEIVED });
@@ -185,8 +179,8 @@ class SubscriberController extends Controller {
     const token = readToken(req);
     if (!token) return res.status(400).send(page('Invalid confirmation link'));
     let result;
-    try { result = await this.model.confirm(token); } catch (e) {
-      logFailure('confirmation', e);
+    try { result = await this.model.confirm(token); } catch {
+      reportFailure('confirmation', 'internal');
       return res.status(500).json({ message: LINK_FAILED });
     }
     if (result.outcome !== 'confirmed') {
@@ -205,8 +199,8 @@ class SubscriberController extends Controller {
     let doc: SubscriberDoc | null;
     try {
       doc = await this.model.optOut({ unsubscribeToken: token }, 'unsubscribe-link');
-    } catch (e) {
-      logFailure('unsubscribe', e);
+    } catch {
+      reportFailure('unsubscribe', 'internal');
       return res.status(500).json({ message: LINK_FAILED });
     }
     if (!doc) return res.status(404).send(page('This unsubscribe link is no longer valid'));
@@ -243,7 +237,7 @@ class SubscriberController extends Controller {
       });
     } catch (e) {
       if (isDuplicateKey(e)) return res.status(409).json({ message: 'This address is already on the list. Nothing was changed.' });
-      return this.resErr(res, e as Error);
+      return this.readFailure(res);
     }
     return res.status(201).json(doc);
   }
@@ -278,7 +272,7 @@ class SubscriberController extends Controller {
       }
       if (moving) await this.sendConfirmation(req, doc);
       return res.status(200).json(doc);
-    } catch (e) { return this.resErr(res, e as Error); }
+    } catch { return this.readFailure(res); }
   }
 
   // The edits an administrator may not make, or null when the edit is allowed.
@@ -301,7 +295,7 @@ class SubscriberController extends Controller {
       // Nothing was deleted: the record is either opted out or not there.
       const kept = await this.model.findById(id);
       return kept ? res.status(409).json({ message: RECORD_KEPT }) : res.status(400).json({ message: 'Delete id is invalid' });
-    } catch (e) { return this.resErr(res, e as Error); }
+    } catch { return this.readFailure(res); }
   }
 }
 
