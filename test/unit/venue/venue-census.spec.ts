@@ -6,6 +6,13 @@ import userModel from '#src/model/user/user-facade.js';
 import { findCensusPosition } from '#src/model/venue/census-geocoder.js';
 import request from '../../helpers/api.js';
 
+// These tests run with no database connection; the location-number match is
+// exercised against the database in venue-router.spec.ts (#1253).
+vi.mock('#src/model/venue/facebook-page-id-match.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('#src/model/venue/facebook-page-id-match.js')>(),
+  findFacebookPageId: async () => undefined,
+}));
+
 const realFetch = globalThis.fetch.bind(globalThis);
 const id = '507f1f77bcf86cd799439011';
 const address = { address: '1 Main St', city: 'Salem', usState: 'VA', zipCode: '24153' };

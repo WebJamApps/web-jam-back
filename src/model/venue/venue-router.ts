@@ -60,6 +60,14 @@ router.route('/cities')
     void action();
   });
 
+// POST /venue/facebook-page-ids — fill every venue's location number from its
+// Overture listing (#1253). Registered BEFORE /:id with the other literal paths.
+router.route('/facebook-page-ids')
+  .post((req, res) => {
+    const action = routeUtils.makeAction(req, res, 'fillFacebookPageIds', controller, authUtils);
+    void action();
+  });
+
 // GET /venue/listings/search?q=<text> — search the Overture listings copy (#1217).
 // Registered BEFORE /:id so Express does not read "listings" as a venue id.
 router.route('/listings/search')

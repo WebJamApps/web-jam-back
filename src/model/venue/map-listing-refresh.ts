@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isFacebookPageId } from '#src/lib/instagram-fields.js';
 import MapListing, {
   MAP_LISTING_KINDS,
   type MapListingKind,
@@ -44,6 +45,7 @@ const OPTIONAL_LISTING_FIELDS = [
   'website',
   'email',
   'phone',
+  'metaPlaceId',
 ] as const;
 
 const KIND_SET: ReadonlySet<string> = new Set<string>(MAP_LISTING_KINDS);
@@ -70,6 +72,7 @@ export interface RawOvertureListingRow {
   website?: unknown;
   email?: unknown;
   phone?: unknown;
+  metaPlaceId?: unknown;
   kind?: unknown;
   longitude?: unknown;
   latitude?: unknown;
@@ -190,6 +193,7 @@ export function buildOvertureDuckDbQuery(release: string): string {
     '  NULLIF(TRIM(websites[1]), \'\') AS website,',
     '  NULLIF(LOWER(TRIM(emails[1])), \'\') AS email,',
     '  NULLIF(TRIM(phones[1]), \'\') AS phone,',
+    '  NULLIF(TRIM(list_filter(sources, lambda s: s.dataset = \'meta\')[1].record_id), \'\') AS metaPlaceId,',
     '  COALESCE(basic_category, taxonomy.primary) AS kind,',
     '  CAST(bbox.xmin AS DOUBLE) AS longitude,',
     '  CAST(bbox.ymin AS DOUBLE) AS latitude',
@@ -283,6 +287,9 @@ export function normalizeMapListing(
   if (email) record.email = email;
   const phone = cleanOptionalString(raw.phone);
   if (phone) record.phone = phone;
+  // Kept only when it is a number Instagram can take as a location.
+  const metaPlaceId = cleanOptionalString(raw.metaPlaceId);
+  if (isFacebookPageId(metaPlaceId)) record.metaPlaceId = metaPlaceId;
 
   return record;
 }
