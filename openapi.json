@@ -6976,7 +6976,7 @@
         ],
         "operationId": "sendGigPromoEmail",
         "summary": "Email a gig promotion to subscribers",
-        "description": "Sends to every active subscriber with the email channel on, one at a time, adding each one's unsubscribe link. Requires promo:email, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Sends to every active subscriber with the email channel on who chose live performances, one at a time, adding each one's unsubscribe link. Subscribers from before topics existed count as having chosen live performances only. Requires promo:email, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -7048,8 +7048,8 @@
           "subscribers"
         ],
         "operationId": "optInSubscriber",
-        "summary": "Sign up for gig updates",
-        "description": "Stores a pending subscriber and emails a confirmation link. An address that is already active is left unchanged; a pending or unsubscribed one is made pending again.",
+        "summary": "Sign up for email",
+        "description": "Stores the request and emails a single-use confirmation link naming the chosen topics. Nothing changes for an address already on the list until that link is opened: confirmed topics and their frequency stay, and an unsubscribed address stays unsubscribed. A new request replaces one still waiting. The same request repeated within a minute sends no second email. Leaving out topics is the gig-only form, which requires a name.",
         "security": [],
         "requestBody": {
           "required": true,
@@ -7063,7 +7063,7 @@
         },
         "responses": {
           "200": {
-            "description": "\"Almost there — check your email to confirm your subscription\" or \"You are already subscribed\".",
+            "description": "\"Almost there — check your email to confirm your subscription\". The answer is the same whether or not the address was already on the list.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7073,7 +7073,7 @@
             }
           },
           "400": {
-            "description": "\"Name is required\" or \"A valid email is required\".",
+            "description": "\"Name is required\" (gig-only form), \"A valid email is required\", \"Choose at least one topic\", \"topics not valid\", \"frequency not valid\" or \"source not valid\".",
             "content": {
               "application/json": {
                 "schema": {
@@ -7083,7 +7083,7 @@
             }
           },
           "500": {
-            "description": "Storage failed, or the confirmation email could not be sent after the pending record was stored. A request body that cannot be parsed also answers 500.",
+            "description": "The request could not be stored, or its confirmation email could not be sent. It can be repeated at once. A request body that cannot be parsed also answers 500.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7101,8 +7101,8 @@
           "subscribers"
         ],
         "operationId": "confirmSubscriber",
-        "summary": "Confirm a subscription",
-        "description": "Makes the subscriber active and clears the confirmation token.",
+        "summary": "Confirm a sign-up or a new address",
+        "description": "Turns on only the topics named in the emailed link, records the date, and clears the token. For an address change it switches to the new address. A link works once, for 7 days, and stops working when a newer request replaces it or the subscriber opts out.",
         "security": [],
         "parameters": [
           {
@@ -7117,7 +7117,7 @@
         ],
         "responses": {
           "200": {
-            "description": "An HTML page: \"You're subscribed!\"",
+            "description": "An HTML page: \"You're subscribed!\" or \"Your email address is updated\".",
             "content": {
               "text/html": {
                 "schema": {
@@ -7137,7 +7137,27 @@
             }
           },
           "404": {
-            "description": "An HTML page: \"This confirmation link is no longer valid\" (unknown token).",
+            "description": "An HTML page: \"This confirmation link is no longer valid\" (unknown, used or replaced token).",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "An HTML page: \"This address is already on our list\" (another record took the new address).",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "An HTML page: \"This confirmation link has expired\".",
             "content": {
               "text/html": {
                 "schema": {
@@ -7166,7 +7186,7 @@
         ],
         "operationId": "unsubscribeSubscriber",
         "summary": "Unsubscribe",
-        "description": "Marks the subscriber unsubscribed.",
+        "description": "Stops every topic and cancels any request waiting for confirmation. The record is kept as unsubscribed, so the opt-out stays in force.",
         "security": [],
         "parameters": [
           {
@@ -7300,7 +7320,7 @@
         ],
         "operationId": "createSubscriber",
         "summary": "Add a subscriber",
-        "description": "Requires a role listed in AUTH_ROLES.admin. The status defaults to active. An unsubscribe token is generated.",
+        "description": "Requires a role listed in AUTH_ROLES.admin. The status defaults to active, which turns on live performances only; other topics need the subscriber's own confirmation. An address already on the list is not changed, whatever its status. An unsubscribe token is generated.",
         "security": [
           {
             "bearerAuth": []
@@ -7340,8 +7360,18 @@
           "401": {
             "$ref": "#/components/responses/ActionUnauthorized"
           },
+          "409": {
+            "description": "\"This address is already on the list. Nothing was changed.\"",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Storage failed, for example because the email address is already stored. A request body that cannot be parsed also answers 500.",
+            "description": "Storage failed. A request body that cannot be parsed also answers 500.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7419,7 +7449,7 @@
         ],
         "operationId": "updateSubscriber",
         "summary": "Update a subscriber",
-        "description": "Requires a role listed in AUTH_ROLES.admin. Fields left out are unchanged. Fields beyond those listed are passed to storage as sent.",
+        "description": "Requires a role listed in AUTH_ROLES.admin. Fields left out are unchanged. Email can be stopped here but not started: status accepts unsubscribed or its current value, and channels.email accepts false or its current value. Setting unsubscribed has the same effect as the subscriber's own link. A new email is stored as a pending request and used only after the link sent to it is opened. Fields beyond those listed, such as topics, frequency, history and tokens, are ignored.",
         "security": [
           {
             "bearerAuth": []
@@ -7459,8 +7489,18 @@
           "401": {
             "$ref": "#/components/responses/ActionUnauthorized"
           },
+          "409": {
+            "description": "The edit would start email, change the address of an unsubscribed record, or use an address already on the list. Nothing was changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Storage failed. A request body that cannot be parsed also answers 500.",
+            "description": "Storage failed, or the confirmation email for a new address could not be sent. A request body that cannot be parsed also answers 500.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7477,7 +7517,7 @@
         ],
         "operationId": "deleteSubscriber",
         "summary": "Delete a subscriber",
-        "description": "Requires a role listed in AUTH_ROLES.admin.",
+        "description": "Requires a role listed in AUTH_ROLES.admin. An unsubscribed record cannot be deleted, because it keeps the opt-out.",
         "security": [
           {
             "bearerAuth": []
@@ -7506,6 +7546,16 @@
           },
           "401": {
             "$ref": "#/components/responses/ActionUnauthorized"
+          },
+          "409": {
+            "description": "\"An unsubscribed record cannot be deleted, because it keeps the opt-out.\"",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
           },
           "500": {
             "description": "Storage failed.",
@@ -11571,7 +11621,6 @@
         "type": "object",
         "required": [
           "_id",
-          "name",
           "email"
         ],
         "properties": {
@@ -11579,7 +11628,8 @@
             "type": "string"
           },
           "name": {
-            "type": "string"
+            "type": "string",
+            "description": "Missing for someone who signed up with only an address."
           },
           "email": {
             "type": "string",
@@ -11606,6 +11656,138 @@
               "active",
               "unsubscribed"
             ]
+          },
+          "topics": {
+            "type": "object",
+            "description": "The topics in force. Missing on an active record from before topics existed, which counts as live performances only.",
+            "properties": {
+              "releases": {
+                "$ref": "#/components/schemas/SubscriberTopic"
+              },
+              "gigs": {
+                "$ref": "#/components/schemas/SubscriberTopic"
+              },
+              "stories": {
+                "$ref": "#/components/schemas/SubscriberTopic"
+              }
+            }
+          },
+          "frequency": {
+            "type": "object",
+            "description": "The choice in force for releases and stories.",
+            "properties": {
+              "choice": {
+                "type": "string",
+                "enum": [
+                  "monthly",
+                  "immediate"
+                ]
+              },
+              "effectiveAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          },
+          "pendingRequest": {
+            "type": "object",
+            "description": "The one request waiting for confirmation.",
+            "properties": {
+              "topics": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "releases",
+                    "gigs",
+                    "stories"
+                  ]
+                }
+              },
+              "frequency": {
+                "type": "string",
+                "enum": [
+                  "monthly",
+                  "immediate"
+                ]
+              },
+              "source": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "email": {
+                "type": "string",
+                "description": "A new address that has not confirmed yet."
+              },
+              "emailChannel": {
+                "type": "boolean"
+              },
+              "requestedAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "expiresAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "mailFailed": {
+                "type": "boolean",
+                "description": "The confirmation email could not be sent."
+              }
+            }
+          },
+          "history": {
+            "type": "array",
+            "description": "Each confirmed change, oldest first.",
+            "items": {
+              "type": "object",
+              "required": [
+                "at",
+                "action"
+              ],
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "added",
+                    "confirmed",
+                    "address-changed",
+                    "unsubscribed"
+                  ]
+                },
+                "topics": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "releases",
+                      "gigs",
+                      "stories"
+                    ]
+                  }
+                },
+                "frequency": {
+                  "type": "string",
+                  "enum": [
+                    "monthly",
+                    "immediate"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "requestedAt": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            }
           },
           "confirmToken": {
             "type": "string"
@@ -11639,21 +11821,62 @@
           }
         }
       },
+      "SubscriberTopic": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "confirmedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Missing when no confirmation was recorded."
+          }
+        }
+      },
       "SubscriberOptInInput": {
         "type": "object",
         "required": [
-          "name",
           "email"
         ],
         "properties": {
           "name": {
-            "type": "string"
+            "type": "string",
+            "description": "Required when topics is left out."
           },
           "email": {
             "type": "string"
           },
+          "topics": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "enum": [
+                "releases",
+                "gigs",
+                "stories"
+              ]
+            },
+            "description": "The topics the fan ticked. Leave out only for the gig-only form."
+          },
+          "frequency": {
+            "type": "string",
+            "enum": [
+              "monthly",
+              "immediate"
+            ],
+            "default": "monthly",
+            "description": "For releases and stories. Ignored when only gigs is chosen, or when a frequency is already in use."
+          },
+          "source": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,40}$",
+            "description": "Where the sign-up came from, for example download."
+          },
           "channels": {
             "type": "object",
+            "description": "Read from the gig-only form.",
             "properties": {
               "email": {
                 "type": "boolean",

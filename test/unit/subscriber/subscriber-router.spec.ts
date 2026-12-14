@@ -172,6 +172,16 @@ describe('Subscribers (database-backed)', () => {
       expect(Object.keys((await fan()).topics ?? {})).toEqual(wanted);
     });
 
+    it('still stores a request when another one creates the record first', async () => {
+      await store({ email: FAN, name: 'Pat', status: 'pending', confirmToken: 'first' });
+      vi.spyOn(subscribers.Schema, 'findOneAndUpdate').mockImplementationOnce(() => {
+        throw Object.assign(new Error('E11000 duplicate key'), { code: 11000 });
+      });
+      expect((await signUp({ email: FAN, topics: ['stories'] })).status).toBe(200);
+      expect((await fan()).pendingRequest?.topics).toEqual(['stories']);
+      expect(mails()).toHaveLength(1);
+    });
+
     it('replaces a waiting request later on and turns the first link off', async () => {
       await signUp({ email: FAN, topics: ['releases'] });
       const first = linkToken();
@@ -338,17 +348,17 @@ describe('Subscribers (database-backed)', () => {
       expect(await audience('gigs')).toEqual([]);
     });
 
-    it('wins over a confirmation opened at the same moment', async () => {
-      for (let i = 0; i < 10; i += 1) {
-        /* eslint-disable no-await-in-loop */
-        await subscribers.deleteMany({});
-        vi.mocked(sendMail).mockClear();
-        await signUp({ email: FAN, topics: ['releases'] });
-        const { unsubscribeToken } = await fan();
-        await Promise.all([openLink(), unsubscribe(unsubscribeToken)]);
-        expect((await fan()).status).toBe('unsubscribed');
-        /* eslint-enable no-await-in-loop */
-      }
+    it('wins when it lands while a confirmation is already being processed', async () => {
+      await signUp({ email: FAN, topics: ['releases'] });
+      const read = subscribers.findOne.bind(subscribers);
+      vi.spyOn(subscribers, 'findOne').mockImplementationOnce(async (query) => {
+        const doc = await read(query);
+        await subscribers.optOut({ email: FAN }, 'unsubscribe-link');
+        return doc;
+      });
+      expect((await openLink()).status).toBe(404);
+      expect(await fan()).toMatchObject({ status: 'unsubscribed', confirmToken: '' });
+      expect(await audience('releases')).toEqual([]);
     });
 
     it('stays in force until a new sign-up is confirmed, which starts from the new choices', async () => {

@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import crypto from 'node:crypto';
+import Debug from 'debug';
 import Controller from '#src/lib/controller.js';
 import { Icontroller } from '#src/lib/routeUtils.js';
 import { isValidEmail } from '#src/lib/email.js';
@@ -12,6 +13,7 @@ import {
   type Frequency, type PendingRequest, type SubscriberDoc, type Topic,
 } from './subscriber-topics.js';
 
+const debug = Debug('web-jam-back:subscriber');
 const STATUS_OPTIONS = ['pending', 'active', 'unsubscribed'];
 const SOURCE_RE = /^[a-z0-9-]{1,40}$/;
 
@@ -62,6 +64,12 @@ const REFUSED_LINKS: Record<Exclude<ConfirmResult['outcome'], 'confirmed'>, [num
   expired: [410, 'This confirmation link has expired', 'Please sign up again and we will email you a new one.'],
   'address-taken': [409, 'This address is already on our list'],
 };
+
+// Only the kind of error is logged, because the message can contain the address.
+function logFailure(step: string, e: unknown): void {
+  const { name, code } = e as { name?: string; code?: string | number };
+  debug('%s failed: %s %s', step, name, code ?? '');
+}
 
 function readToken(req: Request): string {
   return typeof req.query.token === 'string' ? req.query.token : '';
@@ -163,7 +171,10 @@ class SubscriberController extends Controller {
     try {
       const doc = await this.model.requestTopics(signup.email, signup.choice);
       if (doc) await this.sendConfirmation(req, doc);
-    } catch { return res.status(500).json({ message: SIGNUP_FAILED }); }
+    } catch (e) {
+      logFailure('sign-up', e);
+      return res.status(500).json({ message: SIGNUP_FAILED });
+    }
     return res.status(200).json({ message: SIGNUP_RECEIVED });
   }
 
@@ -172,7 +183,10 @@ class SubscriberController extends Controller {
     const token = readToken(req);
     if (!token) return res.status(400).send(page('Invalid confirmation link'));
     let result;
-    try { result = await this.model.confirm(token); } catch { return res.status(500).json({ message: LINK_FAILED }); }
+    try { result = await this.model.confirm(token); } catch (e) {
+      logFailure('confirmation', e);
+      return res.status(500).json({ message: LINK_FAILED });
+    }
     if (result.outcome !== 'confirmed') {
       const [status, title, body] = REFUSED_LINKS[result.outcome];
       return res.status(status).send(page(title, body));
@@ -189,7 +203,10 @@ class SubscriberController extends Controller {
     let doc: SubscriberDoc | null;
     try {
       doc = await this.model.optOut({ unsubscribeToken: token }, 'unsubscribe-link');
-    } catch { return res.status(500).json({ message: LINK_FAILED }); }
+    } catch (e) {
+      logFailure('unsubscribe', e);
+      return res.status(500).json({ message: LINK_FAILED });
+    }
     if (!doc) return res.status(404).send(page('This unsubscribe link is no longer valid'));
     return res.status(200).send(page("You've been unsubscribed", 'You will not receive any more emails from us. Sorry to see you go!'));
   }
