@@ -36,8 +36,8 @@ const gigSchema = new Schema({
     type: Schema.Types.ObjectId, ref: 'Venue', required: false,
   },
   announceImageUrl: { type: String, required: false },
-  // Stamped by POST /gig/:id/announce on Instagram
-  // success. Re-announcing later overwrites the stamp — this is a "last
+  // Stamped by POST /gig/:id/announce when Instagram or the Facebook Page
+  // confirms a post. Re-announcing later overwrites the stamp — this is a "last
   // announced" marker; the history log is recorded in announcements below.
   announcedAt: { type: Date, required: false },
   announcements: {

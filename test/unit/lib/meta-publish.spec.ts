@@ -1,4 +1,6 @@
-import { CONTAINER_MAX_POLLS, CONTAINER_POLL_MS, getInstagramKey, publishToInstagram } from '#src/lib/meta-publish.js';
+import {
+  CONTAINER_MAX_POLLS, CONTAINER_POLL_MS, getFacebookPage, getInstagramKey, publishToFacebookPage, publishToInstagram,
+} from '#src/lib/meta-publish.js';
 
 const key = { userId: 'account', accessToken: 'fixture-key' };
 const finished = () => Response.json({ status_code: 'FINISHED' });
@@ -190,5 +192,153 @@ describe('Instagram publishing', () => {
       delete process.env[absentKey];
       expect(getInstagramKey()).toBeNull();
     });
+  });
+});
+
+describe('Facebook Page publishing', () => {
+  const page = { pageId: 'duo-page', accessToken: 'fixture-key' };
+  const accounts = () => Response.json({ data: [{ id: 'other-page', access_token: 'other-token' }, { id: 'duo-page', access_token: 'page-token' }] });
+  const refusal = (code: number, message: string, status = 400) => Response.json({ error: { code, message } }, { status });
+  const image = 'https://example.com/image.jpg';
+  const unknown = { state: 'unknown', error: 'Facebook did not confirm the post. Check the Page before posting again.' };
+  // The first answer is always the Page token; the rest answer each photo send.
+  const mockPhotoAnswers = (...answers: (Response | Error)[]) => {
+    const http = vi.spyOn(global, 'fetch').mockResolvedValueOnce(accounts());
+    for (const answer of answers) {
+      if (answer instanceof Error) http.mockRejectedValueOnce(answer);
+      else http.mockResolvedValueOnce(answer);
+    }
+    return http;
+  };
+  const sentForm = (http: ReturnType<typeof mockPhotoAnswers>, call: number) => (
+    Object.fromEntries(new URLSearchParams(http.mock.calls[call][1]?.body as string))
+  );
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('posts the picture, caption and place with the token of the configured Page only', async () => {
+    const http = mockPhotoAnswers(Response.json({ id: 'photo', post_id: 'duo-page_post' }));
+    expect(await publishToFacebookPage('Caption', image, page, '378590115336095')).toEqual({ state: 'posted', id: 'duo-page_post' });
+    expect(http).toHaveBeenCalledTimes(2);
+    const lookup = new URL(String(http.mock.calls[0][0]));
+    expect(`${lookup.origin}${lookup.pathname}`).toBe('https://graph.facebook.com/v25.0/me/accounts');
+    expect(lookup.searchParams.get('access_token')).toBe('fixture-key');
+    expect(http.mock.calls[1][0]).toBe('https://graph.facebook.com/v25.0/duo-page/photos');
+    expect(http.mock.calls[1][1]?.method).toBe('POST');
+    // No person tag, and the Page's own token rather than the publishing key.
+    expect(sentForm(http, 1)).toEqual({ url: image, caption: 'Caption', access_token: 'page-token', place: '378590115336095' });
+  });
+
+  it.each([undefined, ''])('sends no place for %j, and falls back to the photo id', async (place) => {
+    const http = mockPhotoAnswers(Response.json({ id: 'photo' }));
+    expect(await publishToFacebookPage('Caption', image, page, place)).toEqual({ state: 'posted', id: 'photo' });
+    expect(sentForm(http, 1)).not.toHaveProperty('place');
+  });
+
+  it('reads the Page token again for every announcement', async () => {
+    const http = mockPhotoAnswers(Response.json({ id: 'one' })).mockResolvedValueOnce(accounts()).mockResolvedValueOnce(Response.json({ id: 'two' }));
+    await publishToFacebookPage('Caption', image, page);
+    await publishToFacebookPage('Caption', image, page);
+    expect(http.mock.calls.filter(([url]) => String(url).includes('/me/accounts'))).toHaveLength(2);
+  });
+
+  it('makes no request when the Page is not configured', async () => {
+    const http = vi.spyOn(global, 'fetch');
+    expect(await publishToFacebookPage('Caption', image, null)).toEqual({ state: 'unconfigured', error: 'Facebook Page not configured' });
+    expect(http).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the key is refused', () => refusal(190, 'Session has expired'), 'Session has expired'],
+    ['the refusal has no message', () => Response.json({ error: {} }, { status: 400 }), 'Facebook refused the publishing key'],
+    ['the Page is missing', () => Response.json({ data: [{ id: 'other-page', access_token: 'other-token' }] }), 'The publishing key has no access to the Facebook Page'],
+    ['the Page has no token', () => Response.json({ data: [{ id: 'duo-page' }] }), 'The publishing key has no access to the Facebook Page'],
+    ['the list is missing', () => Response.json({}), 'The publishing key has no access to the Facebook Page'],
+  ])('sends no photo when %s', async (_label, answer, error) => {
+    const http = vi.spyOn(global, 'fetch').mockResolvedValueOnce(answer());
+    expect(await publishToFacebookPage('Caption', image, page)).toEqual({ state: 'failed', error });
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a failed token read as nothing posted, without exception details', async () => {
+    const http = vi.spyOn(global, 'fetch').mockRejectedValueOnce(new Error('private request details'));
+    expect(await publishToFacebookPage('Caption', image, page)).toEqual({ state: 'failed', error: 'Facebook could not be reached, so nothing was posted' });
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [100, 'Invalid parameter'],
+    [210, 'The place is not visible'],
+  ])('sends the photo once more without a refused place (code %i)', async (code, message) => {
+    const http = mockPhotoAnswers(refusal(code, message), Response.json({ id: 'photo', post_id: 'post' }));
+    expect(await publishToFacebookPage('Caption', image, page, '123')).toEqual({ state: 'posted', id: 'post', placeDropped: message });
+    expect(http).toHaveBeenCalledTimes(3);
+    const { place, ...rest } = sentForm(http, 1);
+    expect(place).toBe('123');
+    expect(sentForm(http, 2)).toEqual(rest);
+  });
+
+  it('reports only the second refusal when the place was not the problem', async () => {
+    const http = mockPhotoAnswers(refusal(100, 'Invalid parameter'), refusal(324, 'Missing or invalid image file'));
+    expect(await publishToFacebookPage('Caption', image, page, '123')).toEqual({ state: 'failed', error: 'Missing or invalid image file' });
+    expect(http).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the dropped place on record when the second send is not confirmed', async () => {
+    mockPhotoAnswers(refusal(100, 'Invalid place'), new Error('socket closed'));
+    expect(await publishToFacebookPage('Caption', image, page, '123')).toEqual({ ...unknown, placeDropped: 'Invalid place' });
+  });
+
+  it.each([
+    ['a refusal that is not about the place', '123', 200, 'Permissions error'],
+    ['an invalid parameter when no place was sent', undefined, 100, 'Invalid parameter'],
+  ])('does not send again after %s', async (_label, place, code, message) => {
+    const http = mockPhotoAnswers(refusal(code, message));
+    expect(await publishToFacebookPage('Caption', image, page, place)).toEqual({ state: 'failed', error: message });
+    expect(http).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['a lost connection', () => new Error('private request details')],
+    ['a timeout', () => new DOMException('The operation was aborted due to timeout', 'TimeoutError')],
+    ['a server error naming the place', () => refusal(100, 'Invalid place', 500)],
+    ['an unknown error', () => refusal(1, 'An unknown error occurred')],
+    ['a temporary outage', () => refusal(2, 'Service temporarily unavailable')],
+    ['a page that is not JSON', () => new Response('<html>Bad gateway</html>', { status: 502 })],
+    ['a success without an id', () => Response.json({})],
+    ['an error status without a reason', () => Response.json({ id: 'photo' }, { status: 503 })],
+  ])('never sends again after %s, because the photo may be live', async (_label, answer) => {
+    const http = mockPhotoAnswers(answer());
+    expect(await publishToFacebookPage('Caption', image, page, '123')).toEqual(unknown);
+    expect(http).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps both tokens out of the reported error', async () => {
+    vi.spyOn(global, 'fetch').mockResolvedValueOnce(refusal(190, 'Malformed access token fixture-key'));
+    expect((await publishToFacebookPage('Caption', image, page)).error).toBe('Malformed access token [hidden]');
+    vi.restoreAllMocks();
+    mockPhotoAnswers(refusal(190, 'Malformed access token page-token'));
+    expect((await publishToFacebookPage('Caption', image, page)).error).toBe('Malformed access token [hidden]');
+  });
+
+  it('gives every request of one delivery the same deadline', async () => {
+    const http = mockPhotoAnswers(refusal(100, 'Invalid place'), Response.json({ id: 'photo' }));
+    await publishToFacebookPage('Caption', image, page, '123');
+    const signals = http.mock.calls.map(([, init]) => init?.signal);
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(new Set(signals).size).toBe(1);
+  });
+
+  it.each([
+    ['duo-page', 'token-abc', { pageId: 'duo-page', accessToken: 'token-abc' }],
+    ['', 'token-abc', null],
+    ['duo-page', '', null],
+  ])('reads the Page settings: page "%s", key "%s"', (pageId, token, expected) => {
+    vi.stubEnv('META_FB_PAGE_ID', pageId);
+    vi.stubEnv('META_IG_ACCESS_TOKEN', token);
+    expect(getFacebookPage()).toEqual(expected);
   });
 });
