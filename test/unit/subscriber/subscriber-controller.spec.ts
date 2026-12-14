@@ -3,7 +3,8 @@ import mongoose from 'mongoose';
 import controller from '#src/model/subscriber/subscriber-controller.js';
 import LibController from '#src/lib/controller.js';
 
-vi.mock('#src/lib/mailer.js', () => ({
+vi.mock('#src/lib/mailer.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('#src/lib/mailer.js')>(),
   sendMail: vi.fn(() => Promise.resolve()),
   default: { sendMail: vi.fn(() => Promise.resolve()) },
 }));

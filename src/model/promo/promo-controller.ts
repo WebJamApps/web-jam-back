@@ -3,7 +3,8 @@ import { reportFailure } from '#src/lib/private-errors.js';
 import { sendMail } from '#src/lib/mailer.js';
 import { Icontroller } from '#src/lib/routeUtils.js';
 import subscriberModel from '../subscriber/subscriber-facade.js';
-import { audienceFor } from '../subscriber/subscriber-topics.js';
+import { announcementMail } from '../subscriber/subscriber-links.js';
+import { audienceFor, type SubscriberDoc } from '../subscriber/subscriber-topics.js';
 import userModel from '../user/user-facade.js';
 
 // Shared gig-promotion send core. All three clients (admin UI, Claude, gemma)
@@ -15,20 +16,7 @@ const ALLOWED_ROLES = ['JaM-admin', 'Developer'];
 const REQUIRED_CAPABILITY = 'promo:email';
 
 interface AuthedUser { userType?: string; privileges?: string[] }
-interface SubDoc { _id?: string; email: string; unsubscribeToken?: string }
 type AuthRequest = Request & { user?: string };
-
-// Backend's own public base URL for the per-recipient unsubscribe links.
-function selfBaseUrl(req: Request): string {
-  const proto = process.env.NODE_ENV === 'production' ? /* istanbul ignore next */ 'https' : req.protocol;
-  return `${proto}://${req.get('host') ?? ''}`;
-}
-
-function unsubscribeFooter(link: string): string {
-  return '<hr><p style="font-size:12px;color:#888">'
-    + 'You are receiving this because you subscribed to Josh &amp; Maria Music gig updates. '
-    + `<a href="${link}">Unsubscribe</a>.</p>`;
-}
 
 class PromoController {
   // Privilege-first, role-fallback authorization. Returns an error to send, or
@@ -65,22 +53,22 @@ class PromoController {
     const { subject, bodyHtml } = (req.body || {}) as { subject?: string; bodyHtml?: string };
     if (!subject || !bodyHtml) return res.status(400).json({ message: 'subject and bodyHtml are required' });
 
-    let subs: SubDoc[];
+    let subs: SubscriberDoc[];
     try {
-      subs = await subscriberModel.find(audienceFor('gigs')) as unknown as SubDoc[];
+      subs = await subscriberModel.find(audienceFor('gigs')) as unknown as SubscriberDoc[];
     } catch {
       reportFailure('promo-audience', 'storage');
       return res.status(500).json({ message: 'Promotion request failed' });
     }
 
-    const base = selfBaseUrl(req);
     let sent = 0;
     let failed = 0;
-    for (const s of subs) {
-      const link = `${base}/subscriber/unsubscribe?token=${s.unsubscribeToken ?? ''}`;
+    for (const subscriber of subs) {
       try {
         // eslint-disable-next-line no-await-in-loop
-        await sendMail({ to: s.email, subject, html: bodyHtml + unsubscribeFooter(link) });
+        const recipient = await subscriberModel.withLinks(subscriber);
+        // eslint-disable-next-line no-await-in-loop
+        await sendMail(announcementMail(recipient, subject, bodyHtml));
         sent += 1;
       } catch { reportFailure('promo-send', 'delivery'); failed += 1; }
     }

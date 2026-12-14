@@ -21,6 +21,13 @@ import { startBackupScheduler } from './model/backup/backup-scheduler.js';
 
 dotenv.config({ quiet: true });
 
+// These libraries trace raw request URLs, file names and content headers
+// independently of Morgan when a broad DEBUG pattern is enabled.
+export function configureDebug(pattern: string): void {
+  Debug.enable(`${pattern},-router,-send,-body-parser:*`);
+}
+configureDebug(process.env.DEBUG ?? '');
+
 const debug = Debug('web-jam-back:index');
 
 // Rejections can carry an entire rendered message or request.

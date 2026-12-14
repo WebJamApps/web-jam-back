@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import Model from '../../lib/facade.js';
 import subscriberSchema from './subscriber-schema.js';
 import {
-  activeTopics, includesNews, isGigOnlyFromBeforeTopics,
+  activeTopics, includesNews, isGigOnlyFromBeforeTopics, TOPIC_NAMES, type Frequency,
   type PendingRequest, type SubscriberDoc, type Topic,
 } from './subscriber-topics.js';
 
@@ -58,12 +58,34 @@ function changesFrom(doc: SubscriberDoc, request: PendingRequest, now: Date): { 
   }
   if (request.email) {
     set.email = request.email;
+    set.preferenceToken = crypto.randomUUID();
     history.push({ at: now, action: 'address-changed', requestedAt });
   }
   return { set, history };
 }
 
 class SubscriberModel extends Model {
+  // Backfill older records without rotating a link that was already emailed.
+  // Match the old values so concurrent sends cannot invalidate one another.
+  async withLinks(doc: SubscriberDoc): Promise<SubscriberDoc> {
+    if (doc.unsubscribeToken && doc.preferenceToken && doc.mailboxToken) return doc;
+    const recipient = { _id: doc._id, email: doc.email, status: 'active' };
+    const saved = await this.findOneAndUpdate({
+      ...recipient,
+      unsubscribeToken: doc.unsubscribeToken ?? null,
+      preferenceToken: doc.preferenceToken ?? null,
+      mailboxToken: doc.mailboxToken ?? null,
+    }, {
+      $set: {
+        unsubscribeToken: doc.unsubscribeToken || crypto.randomUUID(),
+        preferenceToken: doc.preferenceToken || crypto.randomUUID(),
+        mailboxToken: doc.mailboxToken || crypto.randomUUID(),
+      },
+    }) ?? await this.findOne(recipient);
+    if (!saved) throw new Error('Subscriber changed');
+    return saved as unknown as SubscriberDoc;
+  }
+
   // Stores a sign-up as the one request awaiting confirmation, creating the record if the
   // address is new. Nothing already confirmed changes, and an opted-out record stays opted
   // out. Returns null when the same request was stored moments ago, so no second email goes out.
@@ -112,7 +134,9 @@ class SubscriberModel extends Model {
   ): Promise<SubscriberDoc | null> {
     const waiting = requestBehind(doc);
     const carried = waiting && !hasExpired(waiting, now) ? waiting : { source: 'admin' };
-    return await this.findOneAndUpdate({ _id: doc._id, status: { $ne: 'unsubscribed' } }, {
+    return await this.findOneAndUpdate({
+      _id: doc._id, status: { $ne: 'unsubscribed' }, confirmToken: doc.confirmToken ?? null,
+    }, {
       $set: {
         ...edits,
         confirmToken: crypto.randomUUID(),
@@ -149,6 +173,49 @@ class SubscriberModel extends Model {
     return after ? { outcome: 'confirmed', doc: after, topicsConfirmed: !!request.topics?.length } : { outcome: 'invalid' };
   }
 
+  async preferences(preferenceToken: string): Promise<SubscriberDoc | null> {
+    return await this.findOne({ preferenceToken, status: 'active' }) as unknown as SubscriberDoc | null;
+  }
+
+  // The form is a complete selection. Apply removals immediately and bind only
+  // the additions to a fresh confirmation. A concurrent edit or opt-out wins
+  // over this snapshot, so a stale write can never restore a removed topic.
+  async savePreferences(
+    doc: SubscriberDoc, topics: Topic[], frequency: Frequency, now = new Date(),
+  ): Promise<SubscriberDoc | null> {
+    const current = activeTopics(doc);
+    const retained = current.filter((topic) => topics.includes(topic));
+    const added = topics.filter((topic) => !current.includes(topic));
+    const source = 'preferences';
+    const set: AnyDoc = { confirmToken: '' };
+    const unset: AnyDoc = {};
+    const filter: AnyDoc = {
+      _id: doc._id, status: 'active', preferenceToken: doc.preferenceToken,
+      confirmToken: doc.confirmToken ?? null, 'frequency.choice': doc.frequency?.choice ?? null,
+    };
+    if (isGigOnlyFromBeforeTopics(doc)) set['topics.gigs'] = { on: true };
+    for (const topic of TOPIC_NAMES) {
+      // eslint-disable-next-line security/detect-object-injection
+      filter[`topics.${topic}.on`] = doc.topics?.[topic]?.on ?? null;
+      if (current.includes(topic) && !retained.includes(topic)) set[`topics.${topic}`] = { on: false };
+    }
+    const choice = includesNews(retained) ? frequency : undefined;
+    if (!choice) unset.frequency = 1;
+    else if (choice !== doc.frequency?.choice) set.frequency = { choice, effectiveAt: now };
+    if (added.length) {
+      set.confirmToken = crypto.randomUUID();
+      set.pendingRequest = {
+        topics: added, source, frequency: includesNews(added) ? frequency : undefined,
+        requestedAt: now, expiresAt: new Date(now.getTime() + REQUEST_LIFE_MS),
+      };
+    } else unset.pendingRequest = 1;
+    const changed = current.length !== retained.length || choice !== doc.frequency?.choice;
+    const history = { at: now, action: source, topics: retained, frequency: choice, source };
+    return await this.findOneAndUpdate(filter, {
+      $set: set, $unset: unset, ...(changed ? { $push: { history } } : {}),
+    }) as unknown as SubscriberDoc | null;
+  }
+
   // Stops all mail and cancels anything waiting for confirmation. The record stays, so the
   // opt-out outlives later imports. Topics and frequency go: rejoining starts from a new choice.
   // Only the request that makes the change adds to the history, so a double click is one entry.
@@ -160,13 +227,13 @@ class SubscriberModel extends Model {
     };
     const stop = {
       $set: { status: 'unsubscribed', confirmToken: '' },
-      $unset: { pendingRequest: 1, topics: 1, frequency: 1 },
+      $unset: { pendingRequest: 1, topics: 1, frequency: 1, preferenceToken: 1 },
     };
     const changed = await this.findOneAndUpdate(
-      { _id: doc._id, status: { $ne: 'unsubscribed' } },
+      { ...filter, _id: doc._id, status: { $ne: 'unsubscribed' } },
       { ...stop, $push: { history: entry } },
     );
-    return (changed ?? await this.findByIdAndUpdate(doc._id, stop)) as unknown as SubscriberDoc | null;
+    return (changed ?? await this.findOneAndUpdate({ ...filter, _id: doc._id, status: 'unsubscribed' }, stop)) as unknown as SubscriberDoc | null;
   }
 
   // Never deletes an opted-out record, even when the opt-out lands at the same moment.

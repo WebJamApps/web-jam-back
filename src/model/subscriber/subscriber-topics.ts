@@ -41,6 +41,8 @@ export interface SubscriberDoc {
   pendingRequest?: PendingRequest;
   confirmToken?: string;
   unsubscribeToken?: string;
+  preferenceToken?: string;
+  mailboxToken?: string;
 }
 
 export function includesNews(topics: Topic[]): boolean {
