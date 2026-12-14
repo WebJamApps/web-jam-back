@@ -105,12 +105,16 @@ class SubscriberModel extends Model {
 
   // Asks a new address to confirm before anything uses it. Topics still waiting move to the
   // new link, because this replaces the old one. Returns null for an opted-out record:
-  // moving it would drop the opt-out for the old address.
-  async requestAddress(doc: SubscriberDoc, email: string, now = new Date()): Promise<SubscriberDoc | null> {
+  // moving it would drop the opt-out for the old address. `edits` are saved in the same
+  // write, so a refusal saves none of them.
+  async requestAddress(
+    doc: SubscriberDoc, email: string, edits: AnyDoc = {}, now = new Date(),
+  ): Promise<SubscriberDoc | null> {
     const waiting = requestBehind(doc);
     const carried = waiting && !hasExpired(waiting, now) ? waiting : { source: 'admin' };
     return await this.findOneAndUpdate({ _id: doc._id, status: { $ne: 'unsubscribed' } }, {
       $set: {
+        ...edits,
         confirmToken: crypto.randomUUID(),
         pendingRequest: {
           ...carried, email, requestedAt: now, expiresAt: new Date(now.getTime() + REQUEST_LIFE_MS), mailFailed: false,
@@ -147,17 +151,29 @@ class SubscriberModel extends Model {
 
   // Stops all mail and cancels anything waiting for confirmation. The record stays, so the
   // opt-out outlives later imports. Topics and frequency go: rejoining starts from a new choice.
+  // Only the request that makes the change adds to the history, so a double click is one entry.
   async optOut(filter: AnyDoc, source: string, now = new Date()): Promise<SubscriberDoc | null> {
     const doc = await this.findOne(filter) as unknown as SubscriberDoc | null;
     if (!doc) return null;
     const entry = {
       at: now, action: 'unsubscribed', topics: activeTopics(doc), source,
     };
-    return await this.findByIdAndUpdate(doc._id, {
+    const stop = {
       $set: { status: 'unsubscribed', confirmToken: '' },
       $unset: { pendingRequest: 1, topics: 1, frequency: 1 },
-      $push: { history: { $each: doc.status === 'unsubscribed' ? [] : [entry] } },
-    }) as unknown as SubscriberDoc | null;
+    };
+    const changed = await this.findOneAndUpdate(
+      { _id: doc._id, status: { $ne: 'unsubscribed' } },
+      { ...stop, $push: { history: entry } },
+    );
+    return (changed ?? await this.findByIdAndUpdate(doc._id, stop)) as unknown as SubscriberDoc | null;
+  }
+
+  // Never deletes an opted-out record, even when the opt-out lands at the same moment.
+  // Returns null when nothing was deleted.
+  findByIdAndDelete(id: string): Promise<AnyDoc | null> {
+    return this.Schema.findOneAndDelete({ _id: id, status: { $ne: 'unsubscribed' } })
+      .lean().exec() as unknown as Promise<AnyDoc | null>;
   }
 }
 

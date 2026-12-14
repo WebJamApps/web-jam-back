@@ -348,6 +348,22 @@ describe('Subscribers (database-backed)', () => {
       expect(await audience('gigs')).toEqual([]);
     });
 
+    it('is recorded once when two arrive together', async () => {
+      const { unsubscribeToken } = await confirmed({ topics: ['gigs', 'releases'] });
+      const read = subscribers.findOne.bind(subscribers);
+      vi.spyOn(subscribers, 'findOne').mockImplementationOnce(async (query) => {
+        const doc = await read(query);
+        await subscribers.optOut({ email: FAN }, 'unsubscribe-link');
+        return doc;
+      });
+      expect((await unsubscribe(unsubscribeToken)).status).toBe(200);
+      const doc = await fan();
+      expect(doc).toMatchObject({ status: 'unsubscribed', confirmToken: '' });
+      expect(doc.history?.map(({ action, topics }) => [action, topics])).toEqual([
+        ['confirmed', ['releases', 'gigs']], ['unsubscribed', ['releases', 'gigs']],
+      ]);
+    });
+
     it('wins when it lands while a confirmation is already being processed', async () => {
       await signUp({ email: FAN, topics: ['releases'] });
       const read = subscribers.findOne.bind(subscribers);
@@ -457,8 +473,33 @@ describe('Subscribers (database-backed)', () => {
       await store({ email: 'other@example.test', name: 'O', status: 'active' });
       expect((await admin('delete', await idOf('other@example.test'))).status).toBe(200);
       expect((await admin('delete', '/nope')).status).toBe(400);
+      expect((await admin('delete', '/507f1f77bcf86cd799439011')).body.message).toBe('Delete id is invalid');
       vi.spyOn(subscribers, 'findById').mockRejectedValue(new Error('down'));
       expect((await admin('delete', id)).status).toBe(500);
+    });
+
+    it('keeps the opt-out when it lands just before the delete', async () => {
+      await confirmed({ topics: ['gigs'] });
+      const remove = subscribers.findByIdAndDelete.bind(subscribers);
+      vi.spyOn(subscribers, 'findByIdAndDelete').mockImplementationOnce(async (id) => {
+        await subscribers.optOut({ email: FAN }, 'unsubscribe-link');
+        return remove(id);
+      });
+      const res = await admin('delete', await idOf());
+      expect(res.status).toBe(409);
+      expect(res.body.message).toContain('keeps the opt-out');
+      expect(await fan()).toMatchObject({ status: 'unsubscribed' });
+    });
+
+    it('answers a plain edit of a record deleted meanwhile as not found', async () => {
+      await confirmed({ topics: ['gigs'] });
+      const write = subscribers.findByIdAndUpdate.bind(subscribers);
+      vi.spyOn(subscribers, 'findByIdAndUpdate').mockImplementationOnce(async (id, update) => {
+        await subscribers.deleteMany({});
+        return write(id, update);
+      });
+      const res = await admin('put', await idOf(), { name: 'New Name' });
+      expect([res.status, res.body.message]).toEqual([400, 'Id Not Found']);
     });
   });
 
@@ -522,6 +563,32 @@ describe('Subscribers (database-backed)', () => {
       expect((await change()).status).toBe(409);
       expect(await subscribers.requestAddress(await fan(), NEXT)).toBeNull();
       expect((await fan()).pendingRequest).toBeUndefined();
+    });
+
+    it.each<[string, () => Promise<unknown>, number, string]>([
+      ['an opt-out', () => subscribers.optOut({ email: FAN }, 'unsubscribe-link'), 409, 'keeps the opt-out'],
+      ['a deletion', () => subscribers.deleteMany({}), 400, 'Id Not Found'],
+    ])('changes nothing and sends nothing when %s lands first', async (_label, landsFirst, status, message) => {
+      await confirmed({ name: 'Pat', topics: ['gigs'] });
+      const sent = mails().length;
+      const ask = subscribers.requestAddress.bind(subscribers);
+      vi.spyOn(subscribers, 'requestAddress').mockImplementationOnce(async (...args) => {
+        await landsFirst();
+        return ask(...args);
+      });
+      const res = await admin('put', `/${String((await fan())._id)}`, { email: NEXT, name: 'New Name' });
+      expect(res.status).toBe(status);
+      expect(res.body.message).toContain(message);
+      expect((await fan())?.name).not.toBe('New Name');
+      expect(mails()).toHaveLength(sent);
+    });
+
+    it('saves the other edits together with the address request', async () => {
+      await confirmed({ name: 'Pat', topics: ['gigs'] });
+      const res = await admin('put', `/${String((await fan())._id)}`, { email: NEXT, name: 'New Name', phone: 5550100 });
+      expect(res.status).toBe(200);
+      expect(await fan()).toMatchObject({ name: 'New Name', phone: 5550100, pendingRequest: { email: NEXT } });
+      expect(lastMail().html).toContain('Hi New Name');
     });
   });
 

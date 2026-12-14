@@ -22,6 +22,8 @@ const SOURCE_RE = /^[a-z0-9-]{1,40}$/;
 const SIGNUP_RECEIVED = 'Almost there — check your email to confirm your subscription';
 const SIGNUP_FAILED = 'We could not complete your sign-up. Please try again.';
 const LINK_FAILED = 'Something went wrong. Please try the link again.';
+const ADDRESS_KEPT = 'The address of an unsubscribed record cannot change, because it keeps the opt-out.';
+const RECORD_KEPT = 'An unsubscribed record cannot be deleted, because it keeps the opt-out.';
 
 interface SubscriberBody {
   name?: string;
@@ -258,17 +260,23 @@ class SubscriberController extends Controller {
     const email = trimmed(body.email).toLowerCase();
     if (body.email !== undefined && !isValidEmail(email)) return res.status(400).json({ message: 'A valid email is required' });
     try {
-      let doc = await this.model.findById(id) as unknown as SubscriberDoc | null;
-      if (!doc) return res.status(400).json({ message: 'Id Not Found' });
-      const refusal = await this.refuseUpdate(doc, body, email);
+      const found = await this.model.findById(id) as unknown as SubscriberDoc | null;
+      if (!found) return res.status(400).json({ message: 'Id Not Found' });
+      const refusal = await this.refuseUpdate(found, body, email);
       if (refusal) return res.status(409).json({ message: refusal });
 
-      doc = await this.model.findByIdAndUpdate(id, { $set: editableFields(body) }) as unknown as SubscriberDoc | null;
-      if (body.status === 'unsubscribed') doc = await this.model.optOut({ _id: id }, 'admin');
-      if (doc && email && email !== doc.email) {
-        doc = await this.model.requestAddress(doc, email);
-        if (doc) await this.sendConfirmation(req, doc);
+      const edits = editableFields(body);
+      const moving = !!email && email !== found.email;
+      let doc = moving
+        ? await this.model.requestAddress(found, email, edits)
+        : await this.model.findByIdAndUpdate(id, { $set: edits }) as unknown as SubscriberDoc | null;
+      if (doc && body.status === 'unsubscribed') doc = await this.model.optOut({ _id: id }, 'admin');
+      if (!doc) {
+        // Opted out or deleted since it was read above.
+        const optedOut = moving && await this.model.findById(id);
+        return optedOut ? res.status(409).json({ message: ADDRESS_KEPT }) : res.status(400).json({ message: 'Id Not Found' });
       }
+      if (moving) await this.sendConfirmation(req, doc);
       return res.status(200).json(doc);
     } catch (e) { return this.resErr(res, e as Error); }
   }
@@ -279,24 +287,21 @@ class SubscriberController extends Controller {
       || (body.channels?.email === true && doc.channels?.email === false);
     if (startsMail) return 'Only the subscriber can start email, by signing up and confirming.';
     if (!email || email === doc.email) return null;
-    if (doc.status === 'unsubscribed' || body.status === 'unsubscribed') {
-      return 'The address of an unsubscribed record cannot change, because it keeps the opt-out.';
-    }
+    if (doc.status === 'unsubscribed' || body.status === 'unsubscribed') return ADDRESS_KEPT;
     return await this.model.findOne({ email }) ? 'That address is already on the list.' : null;
   }
 
   // ADMIN — remove a record. An unsubscribed one stays, so a later import cannot add the
   // address back.
   async findByIdAndDelete(req: Request<{ id: string }>, res: Response): Promise<unknown> {
-    if (mongoose.Types.ObjectId.isValid(req.params.id)) {
-      try {
-        const doc = await this.model.findById(req.params.id) as unknown as SubscriberDoc | null;
-        if (doc?.status === 'unsubscribed') {
-          return res.status(409).json({ message: 'An unsubscribed record cannot be deleted, because it keeps the opt-out.' });
-        }
-      } catch (e) { return this.resErr(res, e as Error); }
-    }
-    return super.findByIdAndDelete(req, res);
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ message: 'id is invalid' });
+    try {
+      if (await this.model.findByIdAndDelete(id)) return res.status(200).json({ message: 'Subscriber was deleted successfully' });
+      // Nothing was deleted: the record is either opted out or not there.
+      const kept = await this.model.findById(id);
+      return kept ? res.status(409).json({ message: RECORD_KEPT }) : res.status(400).json({ message: 'Delete id is invalid' });
+    } catch (e) { return this.resErr(res, e as Error); }
   }
 }
 
