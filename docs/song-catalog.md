@@ -6,9 +6,9 @@ The public `GET /song` response keeps the existing music-page fields: `_id`,
 private. Queries cannot filter by private rights fields or Mongo operators.
 `GET /song/:id` and all writes retain their existing login requirement.
 
-Private catalog fields are `writers` (name and percentage share), `bmiWorkNumber`,
-`iswc`, `copyrightRegistration`, and `recordings` (ISRC, release, artist, URL,
-year). They remain optional for every category until verified from the relevant
+Private catalog fields are `writers`, `bmiWorkNumber`, `iswc`,
+`copyrightRegistration`, `recordings` (ISRC, release, artist, URL, year) and the
+credit, ownership and release evidence below. They remain optional for every category until verified from the relevant
 rights source. An original can be catalogued before its splits/registrations are
 known; a cover or mission song does not acquire an invented registration or
 ownership claim. Neither the display `composer` nor a recording's performer is
@@ -19,6 +19,41 @@ now omit a URL and have an empty recordings list. Existing playback URLs are
 copied into recording entries, alongside their existing performer/release/year;
 the original fields stay intact. Already populated recordings are untouched.
 The existing seed payloads still validate and need no data changes.
+
+## Credit, ownership and release evidence
+
+These are separate records, and nothing is copied from one to another. A person
+with several roles gets an entry in each list.
+
+| Question | Song | Recording |
+|---|---|---|
+| Who created it? | `writers[].contribution`: `music`, `lyrics` or `both` | `performers` (name, roles), `midiProgrammers` (name, part), `sourceSession` |
+| Who owns or is owed what? | `writers[].share`, `splitSheets` | `performerAgreements` |
+| What supports a release? | `licenseEvidence`, `generativeAi` | `licenseEvidence`, `technicalProcessing`, `generativeAi` |
+
+- **Missing is not "none".** An empty list or absent field means nobody has
+  recorded it. Leave an unresolved share out.
+- **Agreements are links.** `splitSheets` and `performerAgreements` hold a version,
+  the private location of the signed document and its effective date. The terms stay
+  in the document. List only agreed versions, and keep the earlier ones.
+- **Technical processing** is mixing, pitch correction or mastering, including by an
+  AI tool. Generated material goes in `generativeAi`.
+- **`generativeAi.status`** is `none` or `used`, and is left out until someone has
+  checked. `used` needs at least one entry in `uses`: the tool, the passage, whether it
+  contributed to the `composition`, `sound` or `both`, whether it reached the submitted
+  version, and a `pending`, `eligible` or `ineligible` decision for each service.
+- **Each live take** kept for review is its own recording, labeled with `take`.
+
+Every recording has an `_id` that agreements can refer to before it has an ISRC.
+`PUT /song/:id` replaces any list it is sent, so read the song first and send back
+every entry, with its `_id`. Edits are checked by the same rules as new songs.
+
+## Repeat imports
+
+The loader adds facts that are missing and keeps recording ids, credits, agreements,
+evidence and existing writers. It matches a recording by ISRC, then URL, then release
+and artist. If the release and artist fit more than one recording, it stops before
+writing. Add the ISRC or URL to the right recording and run it again.
 
 ## Migration proof on a local copy
 

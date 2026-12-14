@@ -4,6 +4,7 @@
 import mongoose from 'mongoose';
 import { config } from 'dotenv';
 import { isMainModule } from '../lib/migration-cli.js';
+import { withRecordingIds } from '../model/song/recording-ids.js';
 
 type Doc = Record<string, unknown>;
 export interface CatalogStore {
@@ -50,7 +51,10 @@ export async function migrateSongCatalog(store: CatalogStore, apply = false, log
     if (apply) {
       // The absence predicate also protects an agent's concurrent catalog edits.
       // eslint-disable-next-line no-await-in-loop
-      await store.updateOne({ _id: song._id, recordings: { $exists: false } }, { $set: { recordings: recordingBackfill(song) } });
+      await store.updateOne(
+        { _id: song._id, recordings: { $exists: false } },
+        { $set: { recordings: withRecordingIds(recordingBackfill(song)) } },
+      );
     }
   }
   const indexChanges = (needsSparse ? 1 : 0) + oldIndexes.length;

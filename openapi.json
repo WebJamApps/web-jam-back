@@ -8470,6 +8470,14 @@
           "name": {
             "type": "string"
           },
+          "contribution": {
+            "type": "string",
+            "enum": [
+              "music",
+              "lyrics",
+              "both"
+            ]
+          },
           "share": {
             "type": "number",
             "minimum": 0,
@@ -8477,9 +8485,216 @@
           }
         }
       },
+      "SongSplitSheet": {
+        "type": "object",
+        "description": "Link to one agreed version of the songwriting split.",
+        "required": [
+          "version",
+          "document"
+        ],
+        "properties": {
+          "version": {
+            "type": "string"
+          },
+          "document": {
+            "type": "string",
+            "description": "Private location of the signed document."
+          },
+          "effectiveDate": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "collectionInstructions": {
+            "type": "string",
+            "description": "Private location of the collection instructions."
+          }
+        }
+      },
+      "SongPerformerAgreement": {
+        "type": "object",
+        "description": "Link to one version of a performer agreement covering this recording.",
+        "required": [
+          "performer",
+          "version",
+          "document"
+        ],
+        "properties": {
+          "performer": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "document": {
+            "type": "string",
+            "description": "Private location of the signed document."
+          },
+          "effectiveDate": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SongPerformer": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "roles": {
+            "type": "array",
+            "description": "Instruments or roles on this recording.",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SongMidiProgrammer": {
+        "type": "object",
+        "required": [
+          "name",
+          "part"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "part": {
+            "type": "string"
+          }
+        }
+      },
+      "SongLicenseEvidence": {
+        "type": "object",
+        "required": [
+          "covers",
+          "document"
+        ],
+        "properties": {
+          "covers": {
+            "type": "string",
+            "description": "What the license or source evidence applies to."
+          },
+          "document": {
+            "type": "string",
+            "description": "Private location of the evidence."
+          },
+          "checkedOn": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SongTechnicalProcessing": {
+        "type": "object",
+        "description": "Mixing, pitch correction or mastering. Generated material belongs in generativeAi.",
+        "required": [
+          "process"
+        ],
+        "properties": {
+          "process": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "SongServiceDecision": {
+        "type": "object",
+        "required": [
+          "service",
+          "decision"
+        ],
+        "properties": {
+          "service": {
+            "type": "string",
+            "description": "Distribution or monetization service."
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "eligible",
+              "ineligible"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "decidedOn": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SongGenerativeUse": {
+        "type": "object",
+        "required": [
+          "tool",
+          "passage",
+          "contributedTo"
+        ],
+        "properties": {
+          "tool": {
+            "type": "string"
+          },
+          "passage": {
+            "type": "string"
+          },
+          "contributedTo": {
+            "type": "string",
+            "enum": [
+              "composition",
+              "sound",
+              "both"
+            ]
+          },
+          "inSubmittedVersion": {
+            "type": "boolean",
+            "description": "Omitted until the submitted version has been compared."
+          },
+          "serviceDecisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongServiceDecision"
+            }
+          }
+        }
+      },
+      "SongGenerativeAi": {
+        "type": "object",
+        "description": "Omitted when nobody has checked. \"used\" requires at least one use and \"none\" allows no uses.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "none",
+              "used"
+            ]
+          },
+          "uses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongGenerativeUse"
+            }
+          }
+        }
+      },
       "SongRecording": {
         "type": "object",
         "properties": {
+          "_id": {
+            "type": "string",
+            "description": "Stable recording identifier. Send it back unchanged when updating recordings."
+          },
           "isrc": {
             "type": "string"
           },
@@ -8494,8 +8709,49 @@
           },
           "year": {
             "type": "integer"
+          },
+          "take": {
+            "type": "string",
+            "description": "Label separating takes of the same song."
+          },
+          "sourceSession": {
+            "type": "string"
+          },
+          "performers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongPerformer"
+            }
+          },
+          "midiProgrammers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongMidiProgrammer"
+            }
+          },
+          "performerAgreements": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongPerformerAgreement"
+            }
+          },
+          "licenseEvidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongLicenseEvidence"
+            }
+          },
+          "technicalProcessing": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongTechnicalProcessing"
+            }
+          },
+          "generativeAi": {
+            "$ref": "#/components/schemas/SongGenerativeAi"
           }
-        }
+        },
+        "description": "One version of the song, including each live take kept for review."
       },
       "Song": {
         "type": "object",
@@ -8550,6 +8806,21 @@
           },
           "copyrightRegistration": {
             "type": "string"
+          },
+          "splitSheets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongSplitSheet"
+            }
+          },
+          "licenseEvidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongLicenseEvidence"
+            }
+          },
+          "generativeAi": {
+            "$ref": "#/components/schemas/SongGenerativeAi"
           },
           "recordings": {
             "type": "array",
@@ -8614,6 +8885,21 @@
           "copyrightRegistration": {
             "type": "string"
           },
+          "splitSheets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongSplitSheet"
+            }
+          },
+          "licenseEvidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongLicenseEvidence"
+            }
+          },
+          "generativeAi": {
+            "$ref": "#/components/schemas/SongGenerativeAi"
+          },
           "recordings": {
             "type": "array",
             "items": {
@@ -8624,7 +8910,7 @@
       },
       "SongUpdateInput": {
         "type": "object",
-        "description": "Optional partial catalog fields.",
+        "description": "Optional partial catalog fields. A list that is sent replaces the stored list, so send every entry to keep.",
         "properties": {
           "title": {
             "type": "string"
@@ -8672,6 +8958,21 @@
           },
           "copyrightRegistration": {
             "type": "string"
+          },
+          "splitSheets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongSplitSheet"
+            }
+          },
+          "licenseEvidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongLicenseEvidence"
+            }
+          },
+          "generativeAi": {
+            "$ref": "#/components/schemas/SongGenerativeAi"
           },
           "recordings": {
             "type": "array",

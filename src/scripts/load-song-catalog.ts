@@ -15,6 +15,8 @@
 //   with zero writes; baseline seeds must not masquerade as captured sources.
 // - Multi-source enrichment: matching recordings merge missing identifiers/URLs and
 //   detect conflicting identifiers rather than silently discarding later sources.
+// - Repeat imports: recordings keep their id, credits, agreements and evidence. A source
+//   record that could belong to more than one take is refused, never guessed.
 // - Post-apply verification: post-apply counts and mutation results must strictly match
 //   the planned report before declaring completion.
 //
@@ -25,6 +27,7 @@ import fs from 'node:fs';
 import { config } from 'dotenv';
 import mongoose from 'mongoose';
 import { isMainModule } from '../lib/migration-cli.js';
+import { withRecordingIds } from '../model/song/recording-ids.js';
 
 type Doc = Record<string, unknown>;
 
@@ -41,7 +44,10 @@ export interface SongWriter {
   share?: number;
 }
 
+// Only the fields the sources supply. Records from the database also carry the
+// private credits and evidence in song-schema.ts, which the merge passes through.
 export interface SongRecording {
+  _id?: unknown;
   isrc?: string;
   release?: string;
   artist?: string;
@@ -349,13 +355,16 @@ export function parseArchiveSongs(input: string | ArchiveSongRecord[]): ArchiveS
   return validateArchiveSongs(parsed, 'input');
 }
 
+function isSameIsrc(r1: SongRecording, r2: SongRecording): boolean {
+  return Boolean(r1.isrc && r2.isrc) && r1.isrc!.trim().toUpperCase() === r2.isrc!.trim().toUpperCase();
+}
+
+function isSameUrl(r1: SongRecording, r2: SongRecording): boolean {
+  return Boolean(r1.url && r2.url) && r1.url!.trim() === r2.url!.trim();
+}
+
 export function isRecordingMatch(r1: SongRecording, r2: SongRecording): boolean {
-  if (r1.isrc && r2.isrc && r1.isrc.trim().toUpperCase() === r2.isrc.trim().toUpperCase()) {
-    return true;
-  }
-  if (r1.url && r2.url && r1.url.trim() === r2.url.trim()) {
-    return true;
-  }
+  if (isSameIsrc(r1, r2) || isSameUrl(r1, r2)) return true;
   const r1Rel = (r1.release || '').trim().toLowerCase();
   const r2Rel = (r2.release || '').trim().toLowerCase();
   const r1Art = (r1.artist || '').trim().toLowerCase();
@@ -364,6 +373,25 @@ export function isRecordingMatch(r1: SongRecording, r2: SongRecording): boolean 
     return true;
   }
   return false;
+}
+
+// An ISRC or URL names one recording. A shared release and artist can describe
+// several takes of a song, so that match counts only when a single entry fits.
+export function findRecordingMatch(
+  recordings: SongRecording[],
+  incoming: SongRecording,
+  songTitle: string,
+): SongRecording | undefined {
+  const exact = recordings.find((r) => isSameIsrc(r, incoming)) ?? recordings.find((r) => isSameUrl(r, incoming));
+  if (exact) return exact;
+  const candidates = recordings.filter((r) => isRecordingMatch(r, incoming));
+  if (candidates.length > 1) {
+    throw new Error(
+      `Cannot merge recordings for song "${songTitle}": ${candidates.length} recordings share release `
+      + `"${incoming.release}" and artist "${incoming.artist}". Add the ISRC or URL to the right one.`,
+    );
+  }
+  return candidates[0];
 }
 
 function enrichStringProp(
@@ -432,7 +460,7 @@ export function mergeRecordingsList(
   let changed = false;
 
   for (const incoming of incomingRecs) {
-    const match = merged.find((r) => isRecordingMatch(r, incoming));
+    const match = findRecordingMatch(merged, incoming, songTitle);
     if (match) {
       const { modified, conflict } = enrichRecording(match, incoming);
       if (conflict) {
@@ -466,7 +494,7 @@ function mergeCdBabyTrack(catalogMap: Map<string, SongCatalogDoc>, track: CdBaby
 
   const existing = catalogMap.get(key);
   if (existing) {
-    const match = existing.recordings.find((r) => isRecordingMatch(r, recording));
+    const match = findRecordingMatch(existing.recordings, recording, existing.title);
     if (match) {
       const { conflict } = enrichRecording(match, recording);
       if (conflict) {
@@ -494,7 +522,7 @@ function backfillExistingSong(existing: SongCatalogDoc, song: ArchiveSongRecord,
   if (song.image) existing.image ||= song.image;
   if (song.composer) existing.composer ||= song.composer;
   if (recording) {
-    const match = existing.recordings.find((r) => isRecordingMatch(r, recording));
+    const match = findRecordingMatch(existing.recordings, recording, existing.title);
     if (match) {
       const { conflict } = enrichRecording(match, recording);
       if (conflict) {
@@ -625,7 +653,9 @@ function checkWriterChanges(existing: Doc, item: SongCatalogDoc): SongWriter[] |
 function checkRecordingChanges(existing: Doc, item: SongCatalogDoc): SongRecording[] | null {
   if (item.recordings.length > 0) {
     const existingRecs = Array.isArray(existing.recordings) ? (existing.recordings as SongRecording[]) : [];
-    return mergeRecordingsList(existingRecs, item.recordings, item.title);
+    const merged = mergeRecordingsList(existingRecs, item.recordings, item.title);
+    // Also covers entries saved before recordings had ids.
+    if (merged || existingRecs.some((r) => !r._id)) return withRecordingIds(merged ?? existingRecs);
   }
   return null;
 }
@@ -696,7 +726,7 @@ async function applyMutations(
   let actualUpdates = 0;
 
   for (const op of plannedInserts) {
-    const payload: Doc = { ...op.item };
+    const payload: Doc = { ...op.item, recordings: withRecordingIds(op.item.recordings) };
     if (!payload.url) delete payload.url; // Sparse uniqueness for unrecorded songs
     // eslint-disable-next-line no-await-in-loop
     const insertRes = await store.insertOne(payload) as { acknowledged?: boolean; insertedId?: unknown } | undefined;
