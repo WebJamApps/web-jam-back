@@ -81,7 +81,7 @@ describe('setlist-resolve', () => {
         _id: 'song1', title: 'Fictional Song', artist: 'Fictional Duo',
         writers: [{ name: 'PRIVATE' }], splitSheets: [{ version: '1', document: 'PRIVATE' }],
         licenseEvidence: [{ covers: 'PRIVATE', document: 'PRIVATE' }], generativeAi: { status: 'none' },
-        recordings: [{ performers: [{ name: 'PRIVATE' }], sourceSession: 'PRIVATE' }],
+        recordings: [{ performers: [{ name: 'PRIVATE' }], sourceSession: 'PRIVATE', livePerformance: { venue: 'PRIVATE' } }],
       };
       const item = resolveSetlistItem({ _id: 'item1', order: 1, songId: catalogSong });
       expect(item.songId).toBe('song1');

@@ -42,7 +42,11 @@ with several roles gets an entry in each list.
   checked. `used` needs at least one entry in `uses`: the tool, the passage, whether it
   contributed to the `composition`, `sound` or `both`, whether it reached the submitted
   version, and a `pending`, `eligible` or `ineligible` decision for each service.
-- **Each live take** kept for review is its own recording, labeled with `take`.
+- **Each live take** kept for review is its own recording, labeled with `take`. Its
+  `livePerformance` links the gig (`gigId`) and holds the date, the venue and the
+  original `sourceFiles`. Each file has the `start` and `end` of the song as `HH:MM:SS`
+  from the beginning of that file. If the recorder split the song across two files, add
+  both. Keep the date and venue here even when there is a gig, because a gig can be deleted.
 
 Every recording has an `_id` that agreements can refer to before it has an ISRC.
 `PUT /song/:id` replaces any list it is sent, so read the song first and send back

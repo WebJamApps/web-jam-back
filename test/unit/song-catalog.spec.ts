@@ -29,6 +29,10 @@ const rights = {
   recordings: [{
     isrc: 'TEST-ISRC-NOT-REAL', artist: 'Fictional Performer', release: 'Fictional Release',
     take: 'Second set', sourceSession: 'TEST-SESSION',
+    livePerformance: {
+      gigId: '507f1f77bcf86cd799439011', date: '2020-01-02', venue: 'Fictional Venue',
+      sourceFiles: [{ file: 'TEST-FILE-1.wav', start: '00:58:10', end: '01:00:00' }, { file: 'TEST-FILE-2.wav', start: '00:00:00', end: '00:01:45.5' }],
+    },
     performers: [{ name: 'Fictional Guitarist', roles: ['guitar', 'backing vocal'] }],
     midiProgrammers: [{ name: 'Fictional Drummer', part: 'drums' }],
     performerAgreements: [{ performer: 'Fictional Guitarist', version: '1', document: 'TEST-AGREEMENT' }],
@@ -166,6 +170,30 @@ describe('Song catalog credit, ownership and release evidence', () => {
     const resent = new Song({ ...base, recordings: saved }).toObject().recordings;
     const ids = (recordings: { _id: unknown }[]) => recordings.map((r) => String(r._id));
     expect(ids(resent)).toEqual(ids(saved));
+  });
+
+  it('links a live take to its gig, date, venue and place in each source file', async () => {
+    const song = new Song({ ...base, recordings: rights.recordings });
+    await expect(song.validate()).resolves.toBeUndefined();
+    const { livePerformance } = song.toObject().recordings[0];
+    expect(String(livePerformance?.gigId)).toBe('507f1f77bcf86cd799439011');
+    expect(livePerformance).toMatchObject({ ...rights.recordings[0].livePerformance, gigId: expect.anything(), date: new Date('2020-01-02') });
+  });
+
+  it('accepts a performance with no gig record, and leaves studio recordings without one', async () => {
+    const recordings = [{ livePerformance: { venue: 'Fictional Venue' } }, { release: 'Fictional Studio Release' }];
+    expect(await errorsFor({ recordings })).toEqual([]);
+    expect(new Song({ ...base, recordings }).recordings[1].livePerformance).toBeUndefined();
+  });
+
+  it.each([
+    ['a gig link that is not an id', { gigId: 'the Friday gig' }, 'gigId'],
+    ['an unreadable date', { date: 'last Friday' }, 'date'],
+    ['a source file without its location', { sourceFiles: [{ start: '00:00:00' }] }, 'sourceFiles.0.file'],
+    ['a start that is not a file position', { sourceFiles: [{ file: 'TEST-FILE.wav', start: '8:15 PM' }] }, 'sourceFiles.0.start'],
+    ['an end with impossible minutes', { sourceFiles: [{ file: 'TEST-FILE.wav', end: '00:75:00' }] }, 'sourceFiles.0.end'],
+  ])('refuses %s on a live performance', async (_label, livePerformance, path) => {
+    expect(await errorsFor({ recordings: [{ livePerformance }] })).toContain(`recordings.0.livePerformance.${path}`);
   });
 
   it('keeps technical processing apart from generative use', async () => {

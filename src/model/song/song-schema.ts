@@ -89,6 +89,24 @@ const generativeAi = {
   },
 };
 
+// Where the song sits in an original file, as HH:MM:SS from the start of that file.
+// A song that runs across an automatic split has one entry per file.
+const filePosition = { type: String, match: /^\d{2}:[0-5]\d:[0-5]\d(\.\d{1,3})?$/ };
+const sourceFileSchema = new Schema({
+  file: { type: String, required: true },
+  start: filePosition,
+  end: filePosition,
+}, { _id: false });
+
+// Date and venue are kept here as well as on the gig, because an older performance
+// may have no gig record and a gig can be deleted.
+const livePerformanceSchema = new Schema({
+  gigId: { type: Schema.Types.ObjectId, ref: 'Gig' },
+  date: Date,
+  venue: String,
+  sourceFiles: [sourceFileSchema],
+}, { _id: false });
+
 // One entry per version, including each live take kept for review. The _id stays
 // with the recording so agreements and statements can refer to it before it has an ISRC.
 const recordingSchema = new Schema({
@@ -99,6 +117,7 @@ const recordingSchema = new Schema({
   year: Number,
   take: String,
   sourceSession: String,
+  livePerformance: livePerformanceSchema,
   performers: [performerSchema],
   midiProgrammers: [midiProgrammerSchema],
   performerAgreements: [performerAgreementSchema],

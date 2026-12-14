@@ -8688,6 +8688,52 @@
           }
         }
       },
+      "SongSourceFile": {
+        "type": "object",
+        "description": "One original file holding this take. A song that runs across a split has one entry per file.",
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "Private location of the original file."
+          },
+          "start": {
+            "type": "string",
+            "pattern": "^\\d{2}:[0-5]\\d:[0-5]\\d(\\.\\d{1,3})?$",
+            "description": "Where the song starts in this file, as HH:MM:SS."
+          },
+          "end": {
+            "type": "string",
+            "pattern": "^\\d{2}:[0-5]\\d:[0-5]\\d(\\.\\d{1,3})?$",
+            "description": "Where the song ends in this file, as HH:MM:SS."
+          }
+        }
+      },
+      "SongLivePerformance": {
+        "type": "object",
+        "description": "The performance this recording came from. Omitted for studio recordings.",
+        "properties": {
+          "gigId": {
+            "type": "string",
+            "description": "The gig record, when there is one."
+          },
+          "date": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "venue": {
+            "type": "string"
+          },
+          "sourceFiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongSourceFile"
+            }
+          }
+        }
+      },
       "SongRecording": {
         "type": "object",
         "properties": {
@@ -8716,6 +8762,9 @@
           },
           "sourceSession": {
             "type": "string"
+          },
+          "livePerformance": {
+            "$ref": "#/components/schemas/SongLivePerformance"
           },
           "performers": {
             "type": "array",

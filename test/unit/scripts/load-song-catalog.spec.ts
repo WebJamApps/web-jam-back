@@ -418,6 +418,7 @@ IPI: FAKE-IPI-000000000
       _id: 'recording-1', release: 'Fictional Live', artist: 'Fictional Duo', isrc: 'TEST-ISRC-01', take: 'First set',
       performers: [{ name: 'Person A', roles: ['guitar'] }], performerAgreements: [{ performer: 'Person A', version: '1', document: 'TEST-AGREEMENT' }],
       generativeAi: { status: 'none' },
+      livePerformance: { gigId: 'gig-1', venue: 'Fictional Venue', sourceFiles: [{ file: 'TEST-FILE.wav', start: '00:01:00', end: '00:04:00' }] },
     };
     const secondTake = { _id: 'recording-2', release: 'Fictional Live', artist: 'Fictional Duo', take: 'Second set' };
     const source: SongCatalogDoc = {
