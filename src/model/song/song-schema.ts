@@ -128,7 +128,12 @@ const recordingSchema = new Schema({
 
 const songSchema = new Schema({
   title: { type: String, required: true },
+  // Display / performance credit (may name guest performers or ensembles).
+  // Kept strictly separate from catalog/site ownership (`ownerArtist`).
   artist: { type: String, required: true },
+  // Owning site/artist tenant slug (e.g. 'jammusic', 'tim'). Absent/null reads
+  // as the legacy default artist ('jammusic'), preserving backward compatibility.
+  ownerArtist: { type: String, required: false, index: true },
   composer: { type: String, required: false },
   category: { type: String, required: true, enum: ['original', 'pub', 'mission'] },
   album: { type: String, required: false },

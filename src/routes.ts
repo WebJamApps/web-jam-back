@@ -22,6 +22,7 @@ import backupStatus from './model/backup/backup-status-router.js';
 import venueMiningSweep from './model/venue-mining-sweep/venue-mining-sweep-router.js';
 import openapi from './model/openapi/openapi-router.js';
 import ohaf from './model/ohaf/request-router.js';
+import sc2rs from './model/sc2rs/band-router.js';
 
 const router = express.Router();
 
@@ -29,6 +30,7 @@ export default function route(app: Express): void {
   app.use(router);
   router.use('/openapi.json', openapi);
   router.use('/ohaf', ohaf);
+  router.use('/sc2rs', sc2rs);
   router.use('/user', user);
   router.use('/admin/user', adminUser);
   router.use('/book', book);

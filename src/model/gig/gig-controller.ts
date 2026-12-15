@@ -4,6 +4,7 @@ import { fileURLToPath } from 'url';
 import mongoose from 'mongoose';
 import { Request, Response } from 'express';
 import ArtistController from '../../lib/artist-controller.js';
+import { normalizeArtist } from '../../lib/artist.js';
 import gigModel from './gig-facade.js';
 import { Icontroller } from '../../lib/routeUtils.js';
 import userModel from '../user/user-facade.js';
@@ -40,6 +41,7 @@ interface AnnounceBody {
 
 interface GigDoc {
   _id?: unknown;
+  artist?: string;
   announceImageUrl?: string;
   promoImageUrl?: string;
 }
@@ -216,6 +218,10 @@ class GigController extends ArtistController {
       return res.status(500).json({ message: (e as Error).message });
     }
     if (!gig) return res.status(400).json({ message: 'nothing found with id provided' });
+    const scope = this.scopedArtist(req);
+    if (scope && normalizeArtist(gig.artist) !== scope) {
+      return res.status(403).json({ message: 'not authorized for this artist' });
+    }
 
     const imageUrl = body.imageUrl || gig.promoImageUrl || `${selfBaseUrl(req)}/gig/promo-default.jpg`;
     try {
