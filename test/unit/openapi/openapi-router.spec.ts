@@ -198,6 +198,14 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
       expect(paths['/ohaf/opportunities/{id}'].get.security).toEqual([]);
       expect(components.schemas.OhafOpportunity.$ref).toBe('#/components/schemas/OhafListing');
       expect(components.schemas.OhafListing.properties).not.toHaveProperty('privateDetails');
+      const nonBlank = { minLength: 1, pattern: '\\S' };
+      for (const field of ['task', 'generalArea', 'timing', 'supervision']) {
+        expect(components.schemas.OhafListing.properties[field]).toMatchObject(nonBlank);
+      }
+      const submissionProps = components.schemas.OhafSubmissionFields.properties;
+      expect(submissionProps.charityName).toMatchObject(nonBlank);
+      expect(submissionProps.privateDetails.properties.address).toMatchObject(nonBlank);
+      expect(submissionProps.privateDetails.properties.contact).toMatchObject(nonBlank);
     });
 
     it('describes booking routes and distinguishes creation from partial updates', () => {

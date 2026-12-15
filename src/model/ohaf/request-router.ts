@@ -32,7 +32,7 @@ router.use('/requests', privateAuth, (req: AuthRequest, res, next) => {
 const ownerFields = 'kind charityName listing privateDetails version reviewStatus acceptedCount completedAt';
 
 router.get('/requests', async (req: AuthRequest, res) => {
-  res.json(await Requests.find({ ownerId: req.user }).select(ownerFields).lean());
+  res.json(await Requests.find({ ownerId: req.user }).sort({ createdAt: -1, _id: -1 }).select(ownerFields).lean());
 });
 
 router.get('/requests/:id', async (req: AuthRequest, res) => {
@@ -76,7 +76,9 @@ async function opportunities(id?: string) {
     'published.approvedAt': { $type: 'date' },
     'published.version': { $gte: 1 },
     completedAt: null,
-  }).select(['acceptedCount', ...listingFields.map(field => `published.listing.${field}`)]).lean();
+  }).sort({ 'published.approvedAt': -1, _id: -1 })
+    .select(['acceptedCount', ...listingFields.map(field => `published.listing.${field}`)])
+    .lean();
   return records.flatMap(({ _id, published, acceptedCount }) => {
     const listing = published?.listing;
     if (!validListing(listing) || !Number.isSafeInteger(acceptedCount) || acceptedCount < 0) return [];

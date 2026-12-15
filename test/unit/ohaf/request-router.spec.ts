@@ -181,4 +181,29 @@ describe('Public OHAF opportunities', () => {
     await Requests.updateOne({ _id: id }, { $unset: { 'published.listing.task': 1 } });
     expect((await api.get(`${publicPath}/${id}`)).status).toBe(404);
   });
+
+  it('orders private requests and public opportunities deterministically with supporting indexes', async () => {
+    const indexes = Requests.schema.indexes().map(([keys]) => keys);
+    expect(indexes).toContainEqual({ ownerId: 1, createdAt: -1, _id: -1 });
+    expect(indexes).toContainEqual({ completedAt: 1, 'published.approvedAt': -1, _id: -1 });
+
+    const firstId = await post(household, { ...leaves, listing: { ...leaves.listing, task: 'First task' } });
+    const secondId = await post(household, { ...leaves, listing: { ...leaves.listing, task: 'Second task' } });
+    const owned = await api.get(privatePath).set(login(household));
+    expect(owned.body.map((item: { _id: string }) => item._id)).toEqual([secondId, firstId]);
+
+    const t1 = new Date('2026-12-15T10:00:00Z');
+    const t2 = new Date('2026-12-15T11:00:00Z');
+    await Requests.updateOne({ _id: secondId }, {
+      reviewStatus: 'approved',
+      published: { listing: { ...leaves.listing, task: 'Second task' }, version: 1, reviewerId: new Types.ObjectId(), approvedAt: t1 },
+    });
+    await Requests.updateOne({ _id: firstId }, {
+      reviewStatus: 'approved',
+      published: { listing: { ...leaves.listing, task: 'First task' }, version: 1, reviewerId: new Types.ObjectId(), approvedAt: t2 },
+    });
+    const publicList = await api.get(publicPath);
+    const ids = (publicList.body as Array<{ _id: string }>).map(item => item._id);
+    expect(ids.indexOf(firstId)).toBeLessThan(ids.indexOf(secondId));
+  });
 });

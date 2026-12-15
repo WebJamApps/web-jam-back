@@ -28,7 +28,7 @@ const publication = new Schema({
 }, nested);
 
 const request = new Schema({
-  ownerId: { type: Schema.Types.ObjectId, required: true, immutable: true, index: true },
+  ownerId: { type: Schema.Types.ObjectId, required: true, immutable: true },
   kind: { type: String, enum: ['household', 'charity'], required: true, immutable: true },
   charityName: text(150, false),
   listing: { type: listing, required: true },
@@ -39,6 +39,9 @@ const request = new Schema({
   acceptedCount: { ...count(0), default: 0 },
   completedAt: Date,
 }, { collection: 'ohaf.requests', strict: 'throw', timestamps: true, optimisticConcurrency: true });
+
+request.index({ ownerId: 1, createdAt: -1, _id: -1 });
+request.index({ completedAt: 1, 'published.approvedAt': -1, _id: -1 });
 
 export type Listing = InferSchemaType<typeof listing>;
 export type NeighborhoodRequest = InferSchemaType<typeof request>;

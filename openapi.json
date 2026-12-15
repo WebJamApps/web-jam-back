@@ -8024,12 +8024,12 @@
         "type": "object",
         "required": ["task", "generalArea", "timing", "volunteersNeeded"],
         "properties": {
-          "task": { "type": "string", "maxLength": 1000 },
-          "generalArea": { "type": "string", "maxLength": 120 },
-          "timing": { "type": "string", "maxLength": 200 },
+          "task": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 1000 },
+          "generalArea": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 120 },
+          "timing": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 200 },
           "volunteersNeeded": { "type": "integer", "minimum": 1 },
           "minimumAge": { "type": "integer", "minimum": 0 },
-          "supervision": { "type": "string", "maxLength": 200 }
+          "supervision": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 200 }
         }
       },
       "OhafSubmissionFields": {
@@ -8037,13 +8037,13 @@
         "required": ["kind", "listing"],
         "properties": {
           "kind": { "enum": ["household", "charity"] },
-          "charityName": { "type": "string", "maxLength": 150 },
+          "charityName": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 150 },
           "listing": { "$ref": "#/components/schemas/OhafListing", "unevaluatedProperties": false },
           "privateDetails": {
             "type": "object", "additionalProperties": false,
             "properties": {
-              "address": { "type": "string", "maxLength": 250 },
-              "contact": { "type": "string", "maxLength": 250 }
+              "address": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 250 },
+              "contact": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 250 }
             }
           }
         },
