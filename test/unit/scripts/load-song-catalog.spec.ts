@@ -97,6 +97,8 @@ describe('load-song-catalog script (#1228)', () => {
         'fixtures/test-cdbaby.json',
         '--archive-file',
         'fixtures/test-archive.json',
+        '--owner-artist',
+        'river-road',
       ]);
       expect(opts).toEqual({
         apply: true,
@@ -104,6 +106,7 @@ describe('load-song-catalog script (#1228)', () => {
         bmiFile: 'fixtures/test-bmi.md',
         cdBabyFile: 'fixtures/test-cdbaby.json',
         archiveFile: 'fixtures/test-archive.json',
+        ownerArtist: 'river-road',
       });
     });
   });
@@ -738,6 +741,137 @@ IPI: FAKE-IPI-000000000
 
       await expect(executeCatalogSync(store, catalog, true, vi.fn()))
         .rejects.toThrow('insert not acknowledged');
+    });
+
+    it('scopes catalog matching and writes to target ownerArtist with identical titles across owners', async () => {
+      const findFilters: Record<string, unknown>[] = [];
+      const updateFilters: Record<string, unknown>[] = [];
+      const storeData: Record<string, unknown>[] = [
+        // Legacy ownerless jammusic song
+        {
+          _id: 'jam-legacy-1',
+          title: 'Shared Title',
+          artist: 'Josh & Maria Sherman',
+          category: 'original',
+          writers: [],
+          recordings: [],
+        },
+        // Another artist's song carrying the EXACT same title and a URL
+        {
+          _id: 'river-song-1',
+          title: 'Shared Title',
+          artist: 'River Road',
+          ownerArtist: 'river-road',
+          category: 'original',
+          url: 'https://example.invalid/river-shared.mp3',
+          writers: [{ name: 'River Writer', share: 100 }],
+          recordings: [{ _id: 'rec-river', release: 'River EP', artist: 'River Road' }],
+        },
+      ];
+
+      const matchesOwnerFilter = (doc: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        if (filter._id !== undefined && doc._id !== filter._id) return false;
+        if (typeof filter.ownerArtist === 'string') return doc.ownerArtist === filter.ownerArtist;
+        if (Array.isArray(filter.$or)) {
+          return filter.$or.some((clause) => {
+            const c = clause as Record<string, unknown>;
+            if (typeof c.ownerArtist === 'string') return doc.ownerArtist === c.ownerArtist;
+            if (c.ownerArtist === null) return doc.ownerArtist === null;
+            if (c.ownerArtist && typeof c.ownerArtist === 'object' && '$exists' in c.ownerArtist) {
+              return !('ownerArtist' in doc);
+            }
+            return false;
+          });
+        }
+        return true;
+      };
+
+      const store: CatalogStore = {
+        find: (filter) => {
+          findFilters.push(filter);
+          return {
+            toArray: () => Promise.resolve(structuredClone(storeData.filter((d) => matchesOwnerFilter(d, filter)))),
+          };
+        },
+        findOne: (filter) => {
+          const match = storeData.find((d) => matchesOwnerFilter(d, filter));
+          return Promise.resolve(match ? structuredClone(match) : null);
+        },
+        updateOne: (filter, update) => {
+          updateFilters.push(filter);
+          const match = storeData.find((d) => matchesOwnerFilter(d, filter));
+          if (match && update.$set) {
+            Object.assign(match, update.$set);
+            return Promise.resolve({ acknowledged: true, matchedCount: 1, modifiedCount: 1 });
+          }
+          return Promise.resolve({ acknowledged: true, matchedCount: 0, modifiedCount: 0 });
+        },
+        insertOne: (doc) => {
+          const newDoc = { _id: `id-${storeData.length + 1}`, ...doc };
+          storeData.push(newDoc);
+          return Promise.resolve({ acknowledged: true, insertedId: newDoc._id });
+        },
+        countDocuments: (filter) => Promise.resolve(storeData.filter((d) => matchesOwnerFilter(d, filter)).length),
+      };
+
+      // 1. Default jammusic sync updates legacy ownerless song + inserts new jammusic song; river-road is untouched!
+      const jamCatalog: SongCatalogDoc[] = [
+        {
+          title: 'Shared Title',
+          artist: 'Josh & Maria Sherman',
+          category: 'original',
+          bmiWorkNumber: 'TEST-BMI-JAM',
+          writers: [{ name: 'Duo Writer', share: 100 }],
+          recordings: [{ release: 'Duo Live', artist: 'Josh & Maria Sherman' }],
+        },
+        {
+          title: 'Only In Duo Catalog',
+          artist: 'Josh & Maria Sherman',
+          category: 'original',
+          writers: [],
+          recordings: [],
+        },
+      ];
+      const jamRes = await executeCatalogSync(store, jamCatalog, true, vi.fn());
+      expect(jamRes).toMatchObject({ inserted: 1, updated: 1, unchanged: 0 });
+      expect(findFilters[0]).toEqual({
+        $or: [{ ownerArtist: { $exists: false } }, { ownerArtist: null }, { ownerArtist: 'jammusic' }],
+      });
+      expect(updateFilters[0]).toEqual({
+        _id: 'jam-legacy-1',
+        $or: [{ ownerArtist: { $exists: false } }, { ownerArtist: null }, { ownerArtist: 'jammusic' }],
+      });
+      expect(storeData.find((d) => d._id === 'jam-legacy-1')).toMatchObject({
+        bmiWorkNumber: 'TEST-BMI-JAM',
+        writers: [{ name: 'Duo Writer', share: 100 }],
+      });
+      expect(storeData.find((d) => d.title === 'Only In Duo Catalog')).toMatchObject({ ownerArtist: 'jammusic' });
+      // river-road's song with the identical title keeps its own writers and recordings untouched!
+      expect(storeData.find((d) => d._id === 'river-song-1')).toMatchObject({
+        ownerArtist: 'river-road',
+        writers: [{ name: 'River Writer', share: 100 }],
+      });
+      expect(storeData.find((d) => d._id === 'river-song-1')?.bmiWorkNumber).toBeUndefined();
+
+      // 2. Scoped river-road sync updates ONLY river-road and refuses invalid slugs
+      const riverCatalog: SongCatalogDoc[] = [
+        {
+          title: 'Shared Title',
+          artist: 'River Road',
+          category: 'original',
+          bmiWorkNumber: 'TEST-BMI-RIVER',
+          writers: [{ name: 'River Writer', share: 100 }],
+          recordings: [],
+        },
+      ];
+      const riverRes = await executeCatalogSync(store, riverCatalog, true, vi.fn(), 'River-Road');
+      expect(riverRes).toMatchObject({ inserted: 0, updated: 1, unchanged: 0 });
+      expect(updateFilters[1]).toEqual({ _id: 'river-song-1', ownerArtist: 'river-road' });
+      expect(storeData.find((d) => d._id === 'river-song-1')?.bmiWorkNumber).toBe('TEST-BMI-RIVER');
+      expect(storeData.find((d) => d._id === 'jam-legacy-1')?.bmiWorkNumber).toBe('TEST-BMI-JAM');
+
+      await expect(executeCatalogSync(store, riverCatalog, false, vi.fn(), 'Bad Slug!'))
+        .rejects.toThrow('Invalid target ownerArtist slug');
     });
   });
 

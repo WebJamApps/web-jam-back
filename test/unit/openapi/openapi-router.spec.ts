@@ -203,15 +203,25 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
           expect(paths[route][method].security).toEqual([{ bearerAuth: [] }]);
         }
       }
-      expect(components.schemas.Sc2rsBandPublic.properties).not.toHaveProperty('bookingRouting');
-      expect(components.schemas.Sc2rsBandPublic.properties).not.toHaveProperty('ownerUserIds');
-      expect(components.schemas.Sc2rsBandPublic.properties).not.toHaveProperty('privateNotes');
+      expect(components.schemas.Sc2rsBandPublicFields.properties).not.toHaveProperty('bookingRouting');
+      expect(components.schemas.Sc2rsBandPublicFields.properties).not.toHaveProperty('ownerUserIds');
+      expect(components.schemas.Sc2rsBandPublicFields.properties).not.toHaveProperty('privateNotes');
+      expect(components.schemas.Sc2rsBandPublicFields.additionalProperties).toBeUndefined();
+      expect(components.schemas.Sc2rsBookingRoutingFields.additionalProperties).toBeUndefined();
+      expect(components.schemas.Sc2rsBandPublic.$ref).toBe('#/components/schemas/Sc2rsBandPublicFields');
+      expect(components.schemas.Sc2rsBandPublic.unevaluatedProperties).toBe(false);
+      expect(components.schemas.Sc2rsBandPrivate.$ref).toBe('#/components/schemas/Sc2rsBandPublicFields');
+      expect(components.schemas.Sc2rsBandPrivate.unevaluatedProperties).toBe(false);
+      expect(components.schemas.Sc2rsBookingDestinationStatus.$ref).toBe('#/components/schemas/Sc2rsBookingRoutingFields');
+      expect(components.schemas.Sc2rsBookingDestinationStatus.unevaluatedProperties).toBe(false);
       expect(components.schemas.Sc2rsBandCreate.required).toEqual(['slug']);
       expect(components.schemas.Sc2rsBandUpdate.required).toEqual(['version']);
       expect(components.schemas.SongPublic.properties).toHaveProperty('ownerArtist');
       expect(components.schemas.SongPublic.properties).toHaveProperty('artist');
       expect(components.schemas.Song.properties).toHaveProperty('ownerArtist');
       expect(paths['/song'].get.parameters.map((p: { name: string }) => p.name)).toContain('ownerArtist');
+      expect(paths['/gig/{id}'].get.responses['403']).toBeDefined();
+      expect(paths['/book/{id}'].get.responses['403']).toBeDefined();
     });
 
     it('separates owner-only OHAF submissions and revisions from the approved listing contract', () => {

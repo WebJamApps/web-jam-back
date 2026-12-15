@@ -27,6 +27,12 @@ import fs from 'node:fs';
 import { config } from 'dotenv';
 import mongoose from 'mongoose';
 import { isMainModule } from '../lib/migration-cli.js';
+import {
+  DEFAULT_ARTIST,
+  artistOwnershipFilter,
+  normalizeArtist,
+  parseOwnerArtist,
+} from '../lib/artist.js';
 import { withRecordingIds } from '../model/song/recording-ids.js';
 
 type Doc = Record<string, unknown>;
@@ -59,6 +65,7 @@ export interface SongCatalogDoc {
   _id?: unknown;
   title: string;
   artist: string;
+  ownerArtist?: string;
   composer?: string;
   category: 'original' | 'pub' | 'mission';
   album?: string;
@@ -562,7 +569,16 @@ function mergeArchiveSong(catalogMap: Map<string, SongCatalogDoc>, song: Archive
   }
 }
 
-export function assembleCatalog(sources: LoadSourcesOptions): SongCatalogDoc[] {
+function resolveTargetOwner(ownerArtist?: string): string {
+  const canonical = parseOwnerArtist(ownerArtist);
+  if (!canonical) {
+    throw new Error(`Invalid target ownerArtist slug "${String(ownerArtist)}"`);
+  }
+  return canonical;
+}
+
+export function assembleCatalog(sources: LoadSourcesOptions, ownerArtist = DEFAULT_ARTIST): SongCatalogDoc[] {
+  const targetOwner = resolveTargetOwner(ownerArtist);
   const catalogMap = new Map<string, SongCatalogDoc>();
 
   if (sources.bmiWorks) {
@@ -592,7 +608,7 @@ export function assembleCatalog(sources: LoadSourcesOptions): SongCatalogDoc[] {
     }
   }
 
-  return Array.from(catalogMap.values());
+  return Array.from(catalogMap.values(), (song) => ({ ...song, ownerArtist: targetOwner }));
 }
 
 export function parseMongoUri(uri: string): { hosts: string[]; dbName: string } | null {
@@ -637,10 +653,11 @@ export interface PlanOperation {
   description: string;
 }
 
-function findMatchingDoc(existingDocs: Doc[], item: SongCatalogDoc): Doc | undefined {
+function findMatchingDoc(existingDocs: Doc[], item: SongCatalogDoc, targetOwner: string): Doc | undefined {
   const norm = normalizeTitle(item.title);
-  return existingDocs.find((d) => normalizeTitle(String(d.title || '')) === norm
-    || (typeof item.url === 'string' && Boolean(item.url) && d.url === item.url));
+  return existingDocs.find((d) => normalizeArtist(d.ownerArtist) === targetOwner
+    && (normalizeTitle(String(d.title || '')) === norm
+      || (typeof item.url === 'string' && Boolean(item.url) && d.url === item.url)));
 }
 
 function checkWriterChanges(existing: Doc, item: SongCatalogDoc): SongWriter[] | null {
@@ -676,40 +693,47 @@ function computeSongChanges(existing: Doc, item: SongCatalogDoc): Record<string,
   return changes;
 }
 
-export async function planCatalogSync(store: CatalogStore, catalog: SongCatalogDoc[]): Promise<PlanOperation[]> {
-  const existingDocs = await store.find({}).toArray();
+export async function planCatalogSync(
+  store: CatalogStore,
+  catalog: SongCatalogDoc[],
+  ownerArtist = DEFAULT_ARTIST,
+): Promise<PlanOperation[]> {
+  const targetOwner = resolveTargetOwner(ownerArtist);
+  const ownerFilter = artistOwnershipFilter(targetOwner, 'ownerArtist');
+  const existingDocs = await store.find(ownerFilter).toArray();
   const operations: PlanOperation[] = [];
 
   for (const item of catalog) {
-    const existing = findMatchingDoc(existingDocs, item);
+    const scopedItem: SongCatalogDoc = { ...item, ownerArtist: targetOwner };
+    const existing = findMatchingDoc(existingDocs, scopedItem, targetOwner);
     if (!existing) {
       operations.push({
         type: 'INSERT',
-        title: item.title,
-        item,
-        description: `Insert new song "${item.title}" (${item.category}) | BMI: ${item.bmiWorkNumber || 'none'}`
-          + ` | Writers: ${item.writers.length} | Recordings: ${item.recordings.length}`,
+        title: scopedItem.title,
+        item: scopedItem,
+        description: `Insert new song "${scopedItem.title}" (${scopedItem.category}) | BMI: ${scopedItem.bmiWorkNumber || 'none'}`
+          + ` | Writers: ${scopedItem.writers.length} | Recordings: ${scopedItem.recordings.length}`,
       });
       continue;
     }
 
-    const changes = computeSongChanges(existing, item);
+    const changes = computeSongChanges(existing, scopedItem);
     if (Object.keys(changes).length > 0) {
       operations.push({
         type: 'UPDATE',
-        title: item.title,
-        item,
+        title: scopedItem.title,
+        item: scopedItem,
         existingId: existing._id,
         changes,
-        description: `Update song "${item.title}" (${item.category}) | changes: ${Object.keys(changes).join(', ')}`,
+        description: `Update song "${scopedItem.title}" (${scopedItem.category}) | changes: ${Object.keys(changes).join(', ')}`,
       });
     } else {
       operations.push({
         type: 'UNCHANGED',
-        title: item.title,
-        item,
+        title: scopedItem.title,
+        item: scopedItem,
         existingId: existing._id,
-        description: `Unchanged song "${item.title}" (${item.category}) | in sync`,
+        description: `Unchanged song "${scopedItem.title}" (${scopedItem.category}) | in sync`,
       });
     }
   }
@@ -721,12 +745,14 @@ async function applyMutations(
   store: CatalogStore,
   plannedInserts: PlanOperation[],
   plannedUpdates: PlanOperation[],
+  targetOwner: string,
+  ownerFilter: Doc,
 ): Promise<{ actualInserts: number; actualUpdates: number }> {
   let actualInserts = 0;
   let actualUpdates = 0;
 
   for (const op of plannedInserts) {
-    const payload: Doc = { ...op.item, recordings: withRecordingIds(op.item.recordings) };
+    const payload: Doc = { ...op.item, ownerArtist: targetOwner, recordings: withRecordingIds(op.item.recordings) };
     if (!payload.url) delete payload.url; // Sparse uniqueness for unrecorded songs
     // eslint-disable-next-line no-await-in-loop
     const insertRes = await store.insertOne(payload) as { acknowledged?: boolean; insertedId?: unknown } | undefined;
@@ -738,7 +764,7 @@ async function applyMutations(
 
   for (const op of plannedUpdates) {
     // eslint-disable-next-line no-await-in-loop
-    const updateRes = await store.updateOne({ _id: op.existingId }, { $set: op.changes! }) as {
+    const updateRes = await store.updateOne({ _id: op.existingId, ...ownerFilter }, { $set: op.changes! }) as {
       acknowledged?: boolean;
       matchedCount?: number;
       modifiedCount?: number;
@@ -786,8 +812,11 @@ export async function executeCatalogSync(
   catalog: SongCatalogDoc[],
   apply = false,
   log: (msg: string) => void = console.log,
+  ownerArtist = DEFAULT_ARTIST,
 ) {
-  const operations = await planCatalogSync(store, catalog);
+  const targetOwner = resolveTargetOwner(ownerArtist);
+  const ownerFilter = artistOwnershipFilter(targetOwner, 'ownerArtist');
+  const operations = await planCatalogSync(store, catalog, targetOwner);
   const plannedInserts = operations.filter((op) => op.type === 'INSERT');
   const plannedUpdates = operations.filter((op) => op.type === 'UPDATE');
   const unchanged = operations.filter((op) => op.type === 'UNCHANGED');
@@ -812,9 +841,9 @@ export async function executeCatalogSync(
     };
   }
 
-  const startCount = await store.countDocuments({});
-  const { actualInserts, actualUpdates } = await applyMutations(store, plannedInserts, plannedUpdates);
-  const finalTotal = await store.countDocuments({});
+  const startCount = await store.countDocuments(ownerFilter);
+  const { actualInserts, actualUpdates } = await applyMutations(store, plannedInserts, plannedUpdates, targetOwner, ownerFilter);
+  const finalTotal = await store.countDocuments(ownerFilter);
 
   verifyApplyCounts(startCount, finalTotal, plannedInserts.length, actualInserts, plannedUpdates.length, actualUpdates);
 
@@ -838,6 +867,7 @@ export interface CliOptions {
   bmiFile?: string;
   cdBabyFile?: string;
   archiveFile?: string;
+  ownerArtist?: string;
 }
 
 export function parseCliArgs(argv: string[]): CliOptions {
@@ -855,6 +885,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
   if (cdBabyFile) opts.cdBabyFile = cdBabyFile;
   const archiveFile = getArg('--archive-file');
   if (archiveFile) opts.archiveFile = archiveFile;
+  const ownerArtist = getArg('--owner-artist');
+  if (ownerArtist) opts.ownerArtist = ownerArtist;
   return opts;
 }
 
@@ -899,13 +931,14 @@ export async function run(argv = process.argv.slice(2), uri = process.env.MONGO_
     );
   }
 
+  const targetOwner = resolveTargetOwner(opts.ownerArtist);
   const sources = resolveSources(opts);
-  const catalog = assembleCatalog(sources);
+  const catalog = assembleCatalog(sources, targetOwner);
 
   try {
     await mongoose.connect(uri, { autoIndex: false });
     const collection = mongoose.connection.collection('songs');
-    return await executeCatalogSync(collection as unknown as CatalogStore, catalog, opts.apply);
+    return await executeCatalogSync(collection as unknown as CatalogStore, catalog, opts.apply, console.log, targetOwner);
   } finally {
     await mongoose.disconnect();
   }

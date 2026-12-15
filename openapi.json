@@ -630,6 +630,9 @@
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "500": {
             "$ref": "#/components/responses/ServerError"
           }
@@ -2986,6 +2989,9 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -8713,9 +8719,8 @@
           "supporters": { "type": "boolean" }
         }
       },
-      "Sc2rsBookingRouting": {
+      "Sc2rsBookingRoutingFields": {
         "type": "object",
-        "additionalProperties": false,
         "required": ["status", "needsWebJamResolution"],
         "properties": {
           "status": { "enum": ["verified", "unverified", "unconfigured"] },
@@ -8724,8 +8729,12 @@
           "needsWebJamResolution": { "type": "boolean" }
         }
       },
+      "Sc2rsBookingRouting": {
+        "$ref": "#/components/schemas/Sc2rsBookingRoutingFields",
+        "unevaluatedProperties": false
+      },
       "Sc2rsBookingDestinationStatus": {
-        "$ref": "#/components/schemas/Sc2rsBookingRouting",
+        "$ref": "#/components/schemas/Sc2rsBookingRoutingFields",
         "required": ["bandId", "slug"],
         "properties": {
           "bandId": { "type": "string" },
@@ -8733,9 +8742,8 @@
         },
         "unevaluatedProperties": false
       },
-      "Sc2rsBandPublic": {
+      "Sc2rsBandPublicFields": {
         "type": "object",
-        "additionalProperties": false,
         "required": ["_id", "slug", "displayName", "domains", "genres", "services"],
         "properties": {
           "_id": { "type": "string" },
@@ -8748,8 +8756,12 @@
           "services": { "$ref": "#/components/schemas/Sc2rsBandServices" }
         }
       },
+      "Sc2rsBandPublic": {
+        "$ref": "#/components/schemas/Sc2rsBandPublicFields",
+        "unevaluatedProperties": false
+      },
       "Sc2rsBandPrivate": {
-        "$ref": "#/components/schemas/Sc2rsBandPublic",
+        "$ref": "#/components/schemas/Sc2rsBandPublicFields",
         "required": ["ownerUserIds", "bookingRouting", "version"],
         "properties": {
           "ownerUserIds": { "type": "array", "items": { "type": "string", "pattern": "^[0-9a-fA-F]{24}$" } },

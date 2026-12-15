@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { isArtistSlug } from '../../lib/artist.js';
 
 const { Schema } = mongoose;
 
@@ -133,7 +134,17 @@ const songSchema = new Schema({
   artist: { type: String, required: true },
   // Owning site/artist tenant slug (e.g. 'jammusic', 'tim'). Absent/null reads
   // as the legacy default artist ('jammusic'), preserving backward compatibility.
-  ownerArtist: { type: String, required: false, index: true },
+  ownerArtist: {
+    type: String,
+    required: false,
+    trim: true,
+    lowercase: true,
+    validate: {
+      validator: (value?: string | null) => value === undefined || value === null || isArtistSlug(value),
+      message: 'ownerArtist must be a canonical artist slug (2-64 lowercase letters, digits, or hyphens)',
+    },
+    index: true,
+  },
   composer: { type: String, required: false },
   category: { type: String, required: true, enum: ['original', 'pub', 'mission'] },
   album: { type: String, required: false },

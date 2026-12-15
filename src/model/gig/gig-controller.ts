@@ -3,8 +3,9 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import mongoose from 'mongoose';
 import { Request, Response } from 'express';
-import ArtistController from '../../lib/artist-controller.js';
+import ArtistController, { DEFAULT_ARTIST, type ArtistAccess } from '../../lib/artist-controller.js';
 import { normalizeArtist } from '../../lib/artist.js';
+import type { AuthRequest as BaseAuthRequest } from '../../auth/authUtils.js';
 import gigModel from './gig-facade.js';
 import { Icontroller } from '../../lib/routeUtils.js';
 import userModel from '../user/user-facade.js';
@@ -24,9 +25,9 @@ const GIG_EDIT_CAPS = ['gig:edit', 'tour:edit'];
 const GIG_DELETE_CAPS = ['gig:delete', 'tour:delete'];
 const NOT_CONFIGURED = 'Instagram announce is not configured';
 
-interface AuthedUser { userType?: string; privileges?: string[] }
-type AuthRequest = Request & { user?: string };
-type AuthIdRequest = Request<{ id: string }> & { user?: string };
+interface AuthedUser { userType?: string; artist?: string; privileges?: string[] }
+type AuthRequest = BaseAuthRequest;
+type AuthIdRequest = Request<{ id: string }> & Pick<BaseAuthRequest, 'user' | 'userType' | 'userArtist' | 'userPrivileges'>;
 type AuthzError = { status: number; message: string };
 type AuthzResult = AuthzError | null;
 
@@ -112,6 +113,8 @@ function resolveDefaultPromoAsset(): string | null {
 // Gigs are shared across artists (#885): reads scope by ?artist=, writes stamp
 // the artist and respect artist-scoped admins.
 class GigController extends ArtistController {
+  protected override allowLegacyCapabilityDefault = true;
+
   // Load the token's user, then apply the access gate. The routes run
   // ensureAuthenticated first (valid token -> req.user); this adds
   // authorization on top, same pattern as TemplateController/VenueController.
@@ -121,6 +124,9 @@ class GigController extends ArtistController {
       return { status: 500, message: (e as Error).message };
     }
     if (!user) return { status: 401, message: 'user not found' };
+    if (req.userType === undefined && user.userType !== undefined) req.userType = user.userType;
+    if (req.userArtist === undefined && user.artist !== undefined) req.userArtist = user.artist;
+    if (req.userPrivileges === undefined && Array.isArray(user.privileges)) req.userPrivileges = user.privileges;
     return checkAccess(user, required);
   }
 
@@ -209,18 +215,32 @@ class GigController extends ArtistController {
     const tags: InstagramTag[] = usernames.flatMap((username: string, index: number) => (
       username ? [{ username, x: index === 0 ? 0.25 : 0.75, y: 0.85 }] : []
     ));
+    let access: ArtistAccess;
+    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
+      return res.status(500).json({ message: (e as Error).message });
+    }
     let gig: GigDoc | null;
     try { gig = await this.model.findById(req.params.id) as unknown as GigDoc | null; } catch (e) {
       return res.status(500).json({ message: (e as Error).message });
     }
-    const scope = this.scopedArtist(req);
-    if (scope && (!gig || normalizeArtist(gig.artist) !== scope)) {
+    if (!gig) {
+      if (!access.unrestricted && access.artists.size === 0) {
+        return res.status(403).json({ message: 'not authorized for this artist' });
+      }
+      return res.status(400).json({ message: 'nothing found with id provided' });
+    }
+    const gigOwner = normalizeArtist(gig.artist);
+    if (!access.unrestricted && !access.artists.has(gigOwner)) {
       return res.status(403).json({ message: 'not authorized for this artist' });
+    }
+    // Global Meta credentials belong exclusively to the default duo account.
+    // Refuse non-default artists before touching announceImageUrl or either publisher.
+    if (gigOwner !== DEFAULT_ARTIST) {
+      return res.status(500).json({ message: 'Social announce is not configured for this artist' });
     }
     const key = getInstagramKey();
     const page = announcementId ? getFacebookPage() : null;
     if (!key && !page) return res.status(500).json({ message: NOT_CONFIGURED });
-    if (!gig) return res.status(400).json({ message: 'nothing found with id provided' });
 
     const imageUrl = body.imageUrl || gig.promoImageUrl || `${selfBaseUrl(req)}/gig/promo-default.jpg`;
     try {

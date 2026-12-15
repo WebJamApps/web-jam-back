@@ -94,11 +94,13 @@ describe('Song catalog public boundary', () => {
   });
 
   it('allows an authenticated editor to create/read/update/delete private catalog details', async () => {
-    vi.spyOn(authUtils, 'ensureAuthenticated').mockResolvedValue(undefined);
+    vi.spyOn(authUtils, 'ensureAuthenticated').mockImplementation(async (req) => {
+      req.userType = 'Developer';
+    });
     const id = new mongoose.Types.ObjectId().toString();
     vi.spyOn(facade, 'create').mockResolvedValue({ _id: id, ...rights } as never);
     vi.spyOn(facade, 'findById').mockResolvedValue({ _id: id, ...rights });
-    vi.spyOn(facade, 'findByIdAndUpdate').mockResolvedValue({ _id: id, ...rights });
+    vi.spyOn(facade, 'findOneAndUpdate').mockResolvedValue({ _id: id, ...rights });
     vi.spyOn(facade, 'findByIdAndDelete').mockResolvedValue({ _id: id });
     const body = { title: 'Fictional Song', artist: 'Fictional Performer', category: 'original', ...rights };
     expect((await request(app).post('/song').send(body)).status).toBe(201);
@@ -236,11 +238,27 @@ describe('Song catalog credit, ownership and release evidence', () => {
     ]));
   });
 
-  it('applies the same checks when a song is edited', async () => {
+  it('applies the same checks when a song is edited via findByIdAndUpdate or atomic findOneAndUpdate', async () => {
     const exec = vi.fn().mockResolvedValue({ _id: 'fixture-id' });
-    const update = vi.spyOn(Song, 'findByIdAndUpdate').mockReturnValue({ lean: () => ({ exec }) } as never);
+    const updateById = vi.spyOn(Song, 'findByIdAndUpdate').mockReturnValue({ lean: () => ({ exec }) } as never);
+    const updateOne = vi.spyOn(Song, 'findOneAndUpdate').mockReturnValue({ lean: () => ({ exec }) } as never);
     await facade.findByIdAndUpdate('fixture-id', { writers: rights.writers });
-    expect(update).toHaveBeenCalledWith('fixture-id', { writers: rights.writers }, { returnDocument: 'after', runValidators: true });
+    expect(updateById).toHaveBeenCalledWith('fixture-id', { writers: rights.writers }, { returnDocument: 'after', runValidators: true });
+    await facade.findOneAndUpdate({ _id: 'fixture-id', ownerArtist: 'tim' }, { $set: { writers: rights.writers } });
+    expect(updateOne).toHaveBeenCalledWith(
+      { _id: 'fixture-id', ownerArtist: 'tim' },
+      { $set: { writers: rights.writers } },
+      { returnDocument: 'after', runValidators: true },
+    );
+  });
+
+  it('normalizes and validates canonical ownerArtist slugs on Song schema', async () => {
+    const mixed = new Song({ ...base, ownerArtist: 'River-Road' });
+    await expect(mixed.validate()).resolves.toBeUndefined();
+    expect(mixed.ownerArtist).toBe('river-road');
+
+    expect(await errorsFor({ ownerArtist: 'River Road' })).toContain('ownerArtist');
+    expect(await errorsFor({ ownerArtist: 'a' })).toContain('ownerArtist');
   });
 
   it('documents exactly the stored fields, and keeps the public schema to the approved list', () => {

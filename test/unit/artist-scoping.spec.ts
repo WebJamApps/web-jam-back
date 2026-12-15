@@ -23,7 +23,7 @@ describe('Artist scoping', () => {
     await BookModel.deleteMany({});
     await userModel.deleteMany({ email: { $in: ['super@example.com', 'tim@example.com'] } });
     const su = await userModel.create({
-      name: 'josh', email: 'super@example.com', userType: allowedRole, privileges: ['gig:create'],
+      name: 'josh', email: 'super@example.com', userType: 'Developer', privileges: ['gig:create'],
     }) as unknown as { _id: { toString(): string } };
     const tim = await userModel.create({
       name: 'tim', email: 'tim@example.com', userType: allowedRole, artist: 'tim',
@@ -128,6 +128,27 @@ describe('Artist scoping', () => {
     r = await request(app).post(`/gig/${otherGig._id}/announce`).set({ origin: allowedUrl })
       .set('Authorization', auth(timAdmin._id)).send({ caption: 'Cross-tenant attempt' });
     expect(r.status).toBe(403);
+
+    // Announcing a non-default artist's OWN gig is refused when no per-artist Meta destination exists
+    const origIgId = process.env.META_IG_USER_ID;
+    const origIgToken = process.env.META_IG_ACCESS_TOKEN;
+    const origFbId = process.env.META_FB_PAGE_ID;
+    process.env.META_IG_USER_ID = 'duo-ig-id';
+    process.env.META_IG_ACCESS_TOKEN = 'duo-ig-token';
+    process.env.META_FB_PAGE_ID = 'duo-fb-page';
+    try {
+      r = await request(app).post(`/gig/${ownGig._id}/announce`).set({ origin: allowedUrl })
+        .set('Authorization', auth(timAdmin._id)).send({ caption: 'Tim own gig', announcementId: 'tim-test-1' });
+      expect(r.status).toBe(500);
+      expect(r.body.message).toMatch(/not configured for this artist/i);
+      const untouchedOwnGig = await GigModel.findById(String(ownGig._id));
+      expect(untouchedOwnGig?.announcedAt).toBeUndefined();
+      expect(untouchedOwnGig?.announceImageUrl).toBeUndefined();
+    } finally {
+      if (origIgId === undefined) delete process.env.META_IG_USER_ID; else process.env.META_IG_USER_ID = origIgId;
+      if (origIgToken === undefined) delete process.env.META_IG_ACCESS_TOKEN; else process.env.META_IG_ACCESS_TOKEN = origIgToken;
+      if (origFbId === undefined) delete process.env.META_FB_PAGE_ID; else process.env.META_FB_PAGE_ID = origFbId;
+    }
   });
 
   it('scoped admin can delete their own record', async () => {

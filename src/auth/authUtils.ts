@@ -11,6 +11,8 @@ export interface AuthRequest extends Request {
   // Artist slug an artist-scoped admin owns (web-jam-back#885). Undefined for
   // super-admins and ordinary users.
   userArtist?: string;
+  // Capability list attached to the user document, when present.
+  userPrivileges?: string[];
 }
 
 export interface EmailCheckRequest {
@@ -22,6 +24,7 @@ export interface EmailCheckRequest {
 interface UserDoc {
   userType?: string;
   artist?: string;
+  privileges?: string[];
 }
 
 interface JwtPayload {
@@ -42,6 +45,7 @@ const findUserById = async (req: AuthRequest): Promise<void> => {
   }
   req.userType = myUser ? myUser.userType : 'none';
   req.userArtist = myUser ? myUser.artist : undefined;
+  req.userPrivileges = Array.isArray(myUser?.privileges) ? myUser.privileges : undefined;
   const route = req.baseUrl.split('/')[1] || '';
   // eslint-disable-next-line security/detect-object-injection
   const rolesArr: string[] = authRoles[route] || /* istanbul ignore next */[];

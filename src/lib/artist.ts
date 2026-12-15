@@ -19,9 +19,19 @@ export function isArtistSlug(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 2 && value.length <= 64 && ARTIST_SLUG_RE.test(value);
 }
 
-// Coerce a possibly-missing/blank artist value to a concrete slug.
+// Coerce a possibly-missing/blank artist value to a lowercase canonical-form string.
 export function normalizeArtist(value: unknown): string {
-  return typeof value === 'string' && value.trim() ? value.trim() : DEFAULT_ARTIST;
+  return typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : DEFAULT_ARTIST;
+}
+
+// Validate and canonicalize a caller-supplied owner artist value on writes.
+// Absent, null, or blank string defaults to DEFAULT_ARTIST; non-string or invalid slug returns null.
+export function parseOwnerArtist(value: unknown): string | null {
+  if (value === undefined || value === null) return DEFAULT_ARTIST;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return DEFAULT_ARTIST;
+  return isArtistSlug(trimmed) ? trimmed : null;
 }
 
 // Build an exact Mongo ownership filter for the given field (`artist` on gigs/books,
@@ -32,6 +42,24 @@ export function artistOwnershipFilter(owner: unknown, field = 'artist'): Record<
   return {
     $or: [{ [field]: { $exists: false } }, { [field]: null }, { [field]: DEFAULT_ARTIST }],
   };
+}
+
+// Build an atomic Mongo ownership predicate matching any slug in `artists`.
+// Includes legacy absent/null documents only when DEFAULT_ARTIST is authorized.
+export function authorizedOwnersFilter(artists: Iterable<string>, field = 'artist'): Record<string, unknown> {
+  const canonical = Array.from(new Set(
+    Array.from(artists, (slug) => slug.trim().toLowerCase()).filter((slug) => isArtistSlug(slug)),
+  ));
+  if (canonical.length === 0) return { _id: { $in: [] } };
+  const branches: Record<string, unknown>[] = [];
+  for (const slug of canonical) {
+    if (slug === DEFAULT_ARTIST) {
+      branches.push({ [field]: { $exists: false } }, { [field]: null }, { [field]: DEFAULT_ARTIST });
+    } else {
+      branches.push({ [field]: slug });
+    }
+  }
+  return branches.length === 1 ? branches[0] : { $or: branches };
 }
 
 // Build the Mongo filter for a PUBLIC list/find, given the request query.
@@ -57,10 +85,18 @@ export function artistGrantForEmail(email: string): { userType: string; artist: 
   try { map = JSON.parse(process.env.ArtistAdmins || '{}') as Record<string, string>; } catch { return null; }
   const key = (email || '').toLowerCase();
   // eslint-disable-next-line security/detect-object-injection
-  const slug = map[key];
-  return typeof slug === 'string' && slug ? { userType: `${slug}-admin`, artist: slug } : null;
+  const rawSlug = map[key];
+  const slug = typeof rawSlug === 'string' ? rawSlug.trim().toLowerCase() : '';
+  return isArtistSlug(slug) ? { userType: `${slug}-admin`, artist: slug } : null;
 }
 
 export default {
-  DEFAULT_ARTIST, isArtistSlug, normalizeArtist, artistOwnershipFilter, artistListFilter, artistGrantForEmail,
+  DEFAULT_ARTIST,
+  isArtistSlug,
+  normalizeArtist,
+  parseOwnerArtist,
+  artistOwnershipFilter,
+  authorizedOwnersFilter,
+  artistListFilter,
+  artistGrantForEmail,
 };

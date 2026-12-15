@@ -1,10 +1,14 @@
+import fs from 'node:fs';
 import { Types } from 'mongoose';
 import app from '#src/index.js';
 import auth from '#src/auth/authUtils.js';
 import User from '#src/model/user/user-schema.js';
 import Song from '#src/model/song/song-schema.js';
+import Gig from '#src/model/gig/gig-schema.js';
+import Book from '#src/model/book/book-schema.js';
 import Bands from '#src/model/sc2rs/band-schema.js';
 import { resolveBookingRouting } from '#src/model/sc2rs/band-input.js';
+import { resolveOpenApiPath } from '#src/model/openapi/openapi-controller.js';
 import request from '../../helpers/api.js';
 
 const devUser = new Types.ObjectId();
@@ -12,9 +16,120 @@ const jamAdmin = new Types.ObjectId();
 const timAdmin = new Types.ObjectId();
 const riverOwner = new Types.ObjectId();
 const trioOwner = new Types.ObjectId();
+const removedOwner = new Types.ObjectId();
 const outsider = new Types.ObjectId();
-const testUserIds = [devUser, jamAdmin, timAdmin, riverOwner, trioOwner, outsider];
+const testUserIds = [devUser, jamAdmin, timAdmin, riverOwner, trioOwner, removedOwner, outsider];
 const testSlugs = ['jammusic-sc2rs-test', 'tim-sc2rs-test', 'river-road', 'river-road-trio'];
+
+interface JsonSchemaNode {
+  $ref?: string;
+  type?: string | string[];
+  required?: string[];
+  properties?: Record<string, JsonSchemaNode>;
+  items?: JsonSchemaNode;
+  enum?: unknown[];
+  pattern?: string;
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  maxItems?: number;
+  additionalProperties?: boolean;
+  unevaluatedProperties?: boolean;
+  allOf?: JsonSchemaNode[];
+}
+
+// Strict Draft 2020-12 validator helper supporting $ref, allOf, additionalProperties
+// (checked per subschema, NOT seeing sibling properties), and unevaluatedProperties
+// (seeing evaluated properties from $ref and allOf).
+function validateAgainstOpenApiSchema(
+  value: unknown,
+  schemaName: string,
+  schemas: Record<string, JsonSchemaNode>,
+): string[] {
+  const resolveRef = (ref: string): JsonSchemaNode => {
+    const key = ref.split('/').pop()!;
+    // eslint-disable-next-line security/detect-object-injection
+    const target = schemas[key];
+    if (!target) throw new Error(`Missing schema ${ref}`);
+    return target;
+  };
+
+  const evaluate = (val: unknown, node: JsonSchemaNode, loc: string): { errors: string[]; evaluated: Set<string> } => {
+    const errors: string[] = [];
+    const evaluated = new Set<string>();
+    const subSchemas: JsonSchemaNode[] = [];
+    if (node.$ref) subSchemas.push(resolveRef(node.$ref));
+    if (node.allOf) subSchemas.push(...node.allOf);
+
+    for (const sub of subSchemas) {
+      const subRes = evaluate(val, sub, loc);
+      errors.push(...subRes.errors);
+      for (const k of subRes.evaluated) evaluated.add(k);
+    }
+
+    if (node.type) {
+      const allowed = Array.isArray(node.type) ? node.type : [node.type];
+      const okType = allowed.some((t) => {
+        if (t === 'null') return val === null;
+        if (t === 'array') return Array.isArray(val);
+        if (t === 'object') return val !== null && typeof val === 'object' && !Array.isArray(val);
+        if (t === 'integer') return typeof val === 'number' && Number.isInteger(val);
+        return typeof val === t;
+      });
+      if (!okType) errors.push(`${loc}: expected type ${allowed.join('|')}`);
+    }
+    if (node.enum && !node.enum.includes(val)) errors.push(`${loc}: value not in enum`);
+    if (typeof val === 'string') {
+      if (node.minLength !== undefined && val.length < node.minLength) errors.push(`${loc}: shorter than ${node.minLength}`);
+      if (node.maxLength !== undefined && val.length > node.maxLength) errors.push(`${loc}: longer than ${node.maxLength}`);
+      // eslint-disable-next-line security/detect-non-literal-regexp
+      if (node.pattern && !new RegExp(node.pattern).test(val)) errors.push(`${loc}: failed pattern ${node.pattern}`);
+    }
+    if (typeof val === 'number' && node.minimum !== undefined && val < node.minimum) {
+      errors.push(`${loc}: less than ${node.minimum}`);
+    }
+    if (Array.isArray(val)) {
+      if (node.maxItems !== undefined && val.length > node.maxItems) errors.push(`${loc}: exceeds maxItems ${node.maxItems}`);
+      if (node.items) {
+        val.forEach((item, idx) => {
+          errors.push(...evaluate(item, node.items!, `${loc}[${idx}]`).errors);
+        });
+      }
+    }
+    if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
+      const obj = val as Record<string, unknown>;
+      for (const reqKey of node.required ?? []) {
+        if (!Object.prototype.hasOwnProperty.call(obj, reqKey)) errors.push(`${loc}: missing required "${reqKey}"`);
+      }
+      const ownProps = node.properties ?? {};
+      for (const [propKey, propSchema] of Object.entries(ownProps)) {
+        if (Object.prototype.hasOwnProperty.call(obj, propKey)) {
+          evaluated.add(propKey);
+          // eslint-disable-next-line security/detect-object-injection
+          errors.push(...evaluate(obj[propKey], propSchema, `${loc}.${propKey}`).errors);
+        }
+      }
+      if (node.additionalProperties === false) {
+        for (const key of Object.keys(obj)) {
+          if (!Object.prototype.hasOwnProperty.call(ownProps, key)) {
+            errors.push(`${loc}: disallowed additionalProperty "${key}"`);
+          }
+        }
+      }
+      if (node.unevaluatedProperties === false) {
+        for (const key of Object.keys(obj)) {
+          if (!evaluated.has(key)) {
+            errors.push(`${loc}: disallowed unevaluatedProperty "${key}"`);
+          }
+        }
+      }
+    }
+    return { errors, evaluated };
+  };
+
+  // eslint-disable-next-line security/detect-object-injection
+  return evaluate(value, schemas[schemaName], schemaName).errors;
+}
 
 const api = request(app);
 const privatePath = '/sc2rs/bands';
@@ -60,6 +175,7 @@ beforeAll(async () => {
     },
     { _id: riverOwner, name: 'River Owner', email: `sc2rs-river-${riverOwner}@example.invalid`, userType: 'User' },
     { _id: trioOwner, name: 'Trio Owner', email: `sc2rs-trio-${trioOwner}@example.invalid`, userType: 'User' },
+    { _id: removedOwner, name: 'Removed Owner', email: `sc2rs-removed-${removedOwner}@example.invalid`, userType: 'User' },
     { _id: outsider, name: 'Outsider', email: `sc2rs-out-${outsider}@example.invalid`, userType: 'User' },
   ]);
 });
@@ -68,6 +184,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
   await Bands.deleteMany({ slug: { $in: testSlugs } });
   await Song.deleteMany({ title: { $regex: /^SC2RS-TEST / } });
+  await Gig.deleteMany({ venue: { $regex: /^SC2RS-TEST / } });
+  await Book.deleteMany({ title: { $regex: /^SC2RS-TEST / } });
 });
 
 afterAll(async () => {
@@ -433,5 +551,187 @@ describe('Song catalog ownership separated from performance and guest credits', 
     // Tim CAN delete his own song; jammusic's guest-credited song remains intact.
     expect((await api.delete(`/song/${timSongId}`).set(login(timAdmin))).status).toBe(200);
     expect(await Song.findById(jamSongId)).not.toBeNull();
+  });
+
+  it('enforces ownership for slugless band owners and removed owners across songs, gigs, and books', async () => {
+    const river = await provision({ ...riverBand, ownerUserIds: [riverOwner.toString(), removedOwner.toString()] });
+    await provision(trioBand);
+
+    // Neither riverOwner, trioOwner, nor removedOwner has User.artist set, yet all pass /song route auth.
+    const riverSongRes = await api.post('/song').set(login(riverOwner)).send({
+      title: 'SC2RS-TEST River Owner Song',
+      artist: 'River Road',
+      category: 'original',
+      writers: [{ name: 'River Writer', contribution: 'both', share: 100 }],
+    });
+    expect(riverSongRes.status).toBe(201);
+    expect(riverSongRes.body.ownerArtist).toBe('river-road');
+    const riverSongId = String(riverSongRes.body._id);
+
+    const trioSongRes = await api.post('/song').set(login(trioOwner)).send({
+      title: 'SC2RS-TEST Trio Owner Song',
+      artist: 'River Road Trio',
+      category: 'original',
+      writers: [{ name: 'Trio Writer', contribution: 'both', share: 100 }],
+    });
+    expect(trioSongRes.status).toBe(201);
+    expect(trioSongRes.body.ownerArtist).toBe('river-road-trio');
+    const trioSongId = String(trioSongRes.body._id);
+
+    const jamSong = await Song.create({
+      title: 'SC2RS-TEST Duo Private Song',
+      artist: 'Josh & Maria Sherman',
+      ownerArtist: 'jammusic',
+      category: 'original',
+      writers: [{ name: 'Duo Writer', share: 100 }],
+    });
+
+    // riverOwner can read/edit river-road song, but is refused (403) on trio and jammusic songs!
+    expect((await api.get(`/song/${riverSongId}`).set(login(riverOwner))).status).toBe(200);
+    expect((await api.get(`/song/${trioSongId}`).set(login(riverOwner))).status).toBe(403);
+    expect((await api.get(`/song/${jamSong._id}`).set(login(riverOwner))).status).toBe(403);
+    expect((await api.put(`/song/${trioSongId}`).set(login(riverOwner)).send({ title: 'Hijack' })).status).toBe(403);
+    expect((await api.delete(`/song/${trioSongId}`).set(login(riverOwner))).status).toBe(403);
+
+    // trioOwner is refused (403) on river-road and jammusic songs!
+    expect((await api.get(`/song/${riverSongId}`).set(login(trioOwner))).status).toBe(403);
+    expect((await api.put(`/song/${riverSongId}`).set(login(trioOwner)).send({ title: 'Hijack' })).status).toBe(403);
+
+    // removedOwner initially has access via ownerUserIds, then loses ALL access immediately upon removal!
+    expect((await api.get(`/song/${riverSongId}`).set(login(removedOwner))).status).toBe(200);
+    const revokeRes = await api.put(`${privatePath}/${String(river._id)}`).set(login(devUser)).send({
+      version: 1,
+      displayName: 'River Road',
+      ownerUserIds: [riverOwner.toString()],
+    });
+    expect(revokeRes.status).toBe(200);
+
+    expect((await api.get(`/song/${riverSongId}`).set(login(removedOwner))).status).toBe(403);
+    expect((await api.get(`/song/${jamSong._id}`).set(login(removedOwner))).status).toBe(403);
+    expect((await api.post('/song').set(login(removedOwner)).send({
+      title: 'SC2RS-TEST After Removal', artist: 'Nobody', category: 'original',
+    })).status).toBe(403);
+    expect((await api.put(`/song/${riverSongId}`).set(login(removedOwner)).send({ title: 'Stale' })).status).toBe(403);
+    expect((await api.delete(`/song/${riverSongId}`).set(login(removedOwner))).status).toBe(403);
+  });
+
+  it('rejects bulk arrays and MongoDB operator updates, enforces atomic transfer checks and song validators, and normalizes canonical owner slugs', async () => {
+    await provision(riverBand);
+    await provision(trioBand);
+
+    // 1. Canonical owner normalization on create/edit + lookup via BOTH public endpoints
+    const mixedCreate = await api.post('/song').set(login(devUser)).send({
+      title: 'SC2RS-TEST Mixed Case Owner',
+      artist: 'River Road',
+      ownerArtist: 'River-Road',
+      category: 'original',
+    });
+    expect(mixedCreate.status).toBe(201);
+    expect(mixedCreate.body.ownerArtist).toBe('river-road');
+    const songId = String(mixedCreate.body._id);
+
+    const bySongEndpoint = await api.get('/song').query({ ownerArtist: 'River-Road' });
+    expect((bySongEndpoint.body as { title: string }[]).map((s) => s.title)).toContain('SC2RS-TEST Mixed Case Owner');
+    const byBandCatalog = await api.get(`${publicPath}/river-road/catalog`);
+    expect((byBandCatalog.body as { title: string }[]).map((s) => s.title)).toContain('SC2RS-TEST Mixed Case Owner');
+
+    // Invalid ownerArtist slug rejected with 400 on create and edit
+    expect((await api.post('/song').set(login(devUser)).send({
+      title: 'SC2RS-TEST Bad Slug', artist: 'River Road', ownerArtist: 'River Road!', category: 'original',
+    })).status).toBe(400);
+    expect((await api.put(`/song/${songId}`).set(login(devUser)).send({ ownerArtist: 'Bad Slug!' })).status).toBe(400);
+
+    // 2. Bulk array creates and operator-based updates rejected with 400 leaving both catalogs unchanged
+    const bulkSongRes = await api.post('/song').set(login(riverOwner)).send([
+      { title: 'SC2RS-TEST Bulk 1', artist: 'River Road', ownerArtist: 'river-road-trio', category: 'original' },
+      { title: 'SC2RS-TEST Bulk 2', artist: 'River Road', ownerArtist: 'jammusic', category: 'original' },
+    ]);
+    expect(bulkSongRes.status).toBe(400);
+    expect(await Song.countDocuments({ title: { $regex: /^SC2RS-TEST Bulk/ } })).toBe(0);
+
+    const badUpdates: unknown[] = [
+      { $set: { ownerArtist: 'river-road-trio' } },
+      { $unset: { ownerArtist: '' } },
+      { $rename: { ownerArtist: 'other' } },
+      [{ $set: { ownerArtist: 'river-road-trio' } }],
+      { 'ownerArtist.nested': 'river-road-trio' },
+    ];
+    for (const badPayload of badUpdates) {
+      const res = await api.put(`/song/${songId}`).set(login(riverOwner)).send(badPayload as Record<string, unknown>);
+      expect(res.status).toBe(400);
+    }
+    expect((await Song.findById(songId).lean())?.ownerArtist).toBe('river-road');
+
+    // Also verify operator rejection on PUT /book/one
+    await Book.create({ title: 'SC2RS-TEST River Bio', type: 'bio', artist: 'river-road', comments: 'original' });
+    const badBookOne = await api.put('/book/one').query({ type: 'bio' }).set(login(devUser))
+      .send({ $set: { artist: 'river-road-trio', comments: 'hijacked' } });
+    expect(badBookOne.status).toBe(400);
+
+    // 3. Song validators still run on atomic PUT /song/:id
+    const invalidWriterRes = await api.put(`/song/${songId}`).set(login(riverOwner)).send({
+      writers: [{ name: 'Bad Share', share: 150 }],
+    });
+    expect(invalidWriterRes.status).toBe(500);
+    expect((await Song.findById(songId).lean())?.writers).toEqual([]);
+
+    // 4. Concurrent ownership transfer between auth lookup and atomic mutation fails with 403 and does not modify transferred record
+    const origFindOneAndUpdate = Song.findOneAndUpdate.bind(Song);
+    let transferred = false;
+    const spyUpdate = vi.spyOn(Song, 'findOneAndUpdate').mockImplementation((filter, update, options) => {
+      const filterDoc = filter as unknown as Record<string, unknown> | undefined;
+      if (!transferred && String(filterDoc?._id) === songId) {
+        transferred = true;
+        return {
+          lean: () => ({
+            exec: async () => {
+              spyUpdate.mockRestore();
+              await Song.collection.updateOne(
+                { _id: new Types.ObjectId(songId) },
+                { $set: { ownerArtist: 'river-road-trio' } },
+              );
+              return origFindOneAndUpdate(filter, update, options).lean().exec();
+            },
+          }),
+        } as unknown as ReturnType<typeof Song.findOneAndUpdate>;
+      }
+      return origFindOneAndUpdate(filter, update, options);
+    });
+    const racedEdit = await api.put(`/song/${songId}`).set(login(riverOwner)).send({ title: 'SC2RS-TEST Raced Edit' });
+    expect(racedEdit.status).toBe(403);
+    const afterRace = await Song.findById(songId).lean();
+    expect(afterRace?.ownerArtist).toBe('river-road-trio');
+    expect(afterRace?.title).toBe('SC2RS-TEST Mixed Case Owner');
+
+    // 5. Failed ownership lookup fails closed with 500 (never falls back to jammusic!)
+    vi.spyOn(Bands, 'find').mockImplementationOnce(() => { throw new Error('bands lookup unavailable'); });
+    const failedLookup = await api.put(`/song/${songId}`).set(login(riverOwner)).send({ title: 'SC2RS-TEST Should Fail' });
+    expect(failedLookup.status).toBe(500);
+  });
+
+  it('validates actual HTTP responses against OpenAPI Draft 2020-12 response schemas', async () => {
+    const spec = JSON.parse(fs.readFileSync(resolveOpenApiPath(), 'utf8')) as {
+      components: { schemas: Record<string, JsonSchemaNode> };
+    };
+    const { schemas } = spec.components;
+
+    const created = await provision(trioBand);
+    const bandId = String(created._id);
+
+    const publicRes = await api.get(`${publicPath}/river-road-trio`);
+    expect(publicRes.status).toBe(200);
+    expect(validateAgainstOpenApiSchema(publicRes.body, 'Sc2rsBandPublic', schemas)).toEqual([]);
+    // Strict public projection rejects private or unknown properties
+    expect(validateAgainstOpenApiSchema({ ...publicRes.body, privateNotes: 'leak' }, 'Sc2rsBandPublic', schemas).length).toBeGreaterThan(0);
+
+    const privateRes = await api.get(`${privatePath}/${bandId}`).set(login(trioOwner));
+    expect(privateRes.status).toBe(200);
+    expect(validateAgainstOpenApiSchema(privateRes.body, 'Sc2rsBandPrivate', schemas)).toEqual([]);
+    expect(validateAgainstOpenApiSchema({ ...privateRes.body, unexpected: true }, 'Sc2rsBandPrivate', schemas).length).toBeGreaterThan(0);
+
+    const routingRes = await api.get(`${privatePath}/${bandId}/booking-destination`).set(login(trioOwner));
+    expect(routingRes.status).toBe(200);
+    expect(validateAgainstOpenApiSchema(routingRes.body, 'Sc2rsBookingDestinationStatus', schemas)).toEqual([]);
+    expect(validateAgainstOpenApiSchema({ ...routingRes.body, unexpected: true }, 'Sc2rsBookingDestinationStatus', schemas).length).toBeGreaterThan(0);
   });
 });

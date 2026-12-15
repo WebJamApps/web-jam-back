@@ -117,6 +117,17 @@ describe('Gig announce', () => {
     await announce({ caption: 'Hi' });
     expect(res.status).toHaveBeenCalledWith(500);
   });
+  it('refuses non-default artist gigs before calling either publisher even when duo Meta config is present', async () => {
+    vi.mocked(userModel.findById).mockResolvedValue({ userType: 'tim-admin', artist: 'tim', privileges: ['gig:announce'] });
+    vi.mocked(c.model.findById).mockResolvedValue({ artist: 'tim', promoImageUrl: 'https://example.com/promo.png' });
+    await announce({ announcementId, caption: 'Tim show tonight' });
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(res.json).toHaveBeenCalledWith({ message: 'Social announce is not configured for this artist' });
+    expect(publishToInstagram).not.toHaveBeenCalled();
+    expect(publishToFacebookPage).not.toHaveBeenCalled();
+    expect(c.model.findByIdAndUpdate).not.toHaveBeenCalled();
+  });
+
   it('reports absent configuration without publishing', async () => {
     vi.mocked(getInstagramKey).mockReturnValue(null);
     await announce({ caption: 'Hi' });
