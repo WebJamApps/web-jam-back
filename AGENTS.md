@@ -50,3 +50,4 @@ Before changing anything under `src/model/venue/`, read `docs/rules/venue.md`.
 Before changing anything under `src/model/openapi/`, read `docs/rules/openapi.md`.
 Before changing anything under `src/model/gig/`, read `docs/rules/gig.md`.
 Before changing anything under `src/model/supporter/`, read `docs/rules/supporter.md`.
+Before changing anything under `src/model/sc2rs/`, read `docs/rules/sc2rs.md`.

@@ -1,0 +1,5 @@
+# sc2rs rules
+
+- **Tenant-Scoped Accounts Are Never Platform Admins**: Any account carrying a non-empty `req.userArtist` slug is tenant-scoped and must never satisfy an unscoped platform-admin check (`req.userType === 'Developer' && !req.userArtist`), even if its `userType` is misconfigured.
+- **Separate Song Catalog Ownership from Performance Credits**: `Song.ownerArtist` holds the site/catalog tenant slug (absent/`null` maps to `DEFAULT_ARTIST` `'jammusic'`), strictly independent of `Song.artist` (display/performance credit) and `recordings[].performers`. Public site catalogs and private song authorization checks must always evaluate `ownerArtist`, never performer credits.
+- **Never Fall Back Unconfigured SC2RS Booking Destinations to the Duo**: Unconfigured or unverified `bookingDestination` records on `sc2rs.bands` must remain flagged (`needsWebJamResolution: true`) via `resolveBookingRouting()` and must never fall back to Josh & Maria's default booking address. Changing or clearing `bookingEmail` must revoke `verifiedAt`.
