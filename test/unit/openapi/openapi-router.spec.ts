@@ -184,6 +184,22 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
   });
 
   describe('OpenAPI Specification Content Verification', () => {
+    it('separates owner-only OHAF submissions and revisions from the approved listing contract', () => {
+      const { paths, components } = JSON.parse(fs.readFileSync(resolveOpenApiPath(), 'utf8'));
+      const requests = paths['/ohaf/requests'];
+      const detail = paths['/ohaf/requests/{id}'];
+      for (const operation of [requests.get, requests.post, detail.get, detail.put]) {
+        expect(operation.security).toEqual([{ bearerAuth: [] }]);
+      }
+      expect(requests.post.requestBody.content['application/json'].schema.$ref).toBe('#/components/schemas/OhafSubmission');
+      expect(detail.put.requestBody.content['application/json'].schema.$ref).toBe('#/components/schemas/OhafRevision');
+      expect(components.schemas.OhafRevision.required).toEqual(['version']);
+      expect(paths['/ohaf/opportunities'].get.security).toEqual([]);
+      expect(paths['/ohaf/opportunities/{id}'].get.security).toEqual([]);
+      expect(components.schemas.OhafOpportunity.$ref).toBe('#/components/schemas/OhafListing');
+      expect(components.schemas.OhafListing.properties).not.toHaveProperty('privateDetails');
+    });
+
     it('describes booking routes and distinguishes creation from partial updates', () => {
       const spec = JSON.parse(fs.readFileSync(resolveOpenApiPath(), 'utf8'));
       const operations: [string, string[]][] = [

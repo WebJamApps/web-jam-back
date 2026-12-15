@@ -17,6 +17,10 @@
   ],
   "tags": [
     {
+      "name": "ohaf",
+      "description": "Our Hands and Feet. Signed-in accounts own their submissions. Music privileges do not grant access to other people's requests."
+    },
+    {
       "name": "gigs",
       "description": "Gig records, shared across artists."
     },
@@ -91,6 +95,107 @@
   ],
   "security": [],
   "paths": {
+    "/ohaf/requests": {
+      "get": {
+        "tags": ["ohaf"],
+        "operationId": "listOwnRequests",
+        "summary": "List the caller's private submissions",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Only requests owned by this account.",
+            "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/OhafRequest" } } } }
+          },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      },
+      "post": {
+        "tags": ["ohaf"],
+        "operationId": "submitOhafRequest",
+        "summary": "Submit a household or charity request for human review",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OhafSubmission" } } }
+        },
+        "responses": {
+          "201": { "$ref": "#/components/responses/OhafPending" },
+          "400": { "description": "Invalid submission or unexpected field." },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/ohaf/requests/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/OhafId" }],
+      "get": {
+        "tags": ["ohaf"],
+        "operationId": "getOwnRequest",
+        "summary": "Read a private submission as its owner",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "The latest submission, including any private contact and address.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OhafRequest" } } }
+          },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      },
+      "put": {
+        "tags": ["ohaf"],
+        "operationId": "reviseOhafRequest",
+        "summary": "Replace the private submission and return it to review",
+        "description": "Send the current version and the entire submission. Omitting privateDetails clears it. The approved listing stays unchanged.",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OhafRevision" } } }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/OhafPending" },
+          "400": { "description": "Invalid submission or changed requester kind." },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "409": { "description": "The version changed or the activity is complete." },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/ohaf/opportunities": {
+      "get": {
+        "tags": ["ohaf"],
+        "operationId": "listOhafOpportunities",
+        "summary": "Browse approved open and filled opportunities until completion",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public listings with remaining capacity.",
+            "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/OhafOpportunity" } } } }
+          },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/ohaf/opportunities/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/OhafId" }],
+      "get": {
+        "tags": ["ohaf"],
+        "operationId": "getOhafOpportunity",
+        "summary": "Get the approved public version of one opportunity",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Approved listing and remaining capacity.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OhafOpportunity" } } }
+          },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
     "/gig": {
       "get": {
         "tags": [
@@ -7800,6 +7905,10 @@
       }
     },
     "parameters": {
+      "OhafId": {
+        "name": "id", "in": "path", "required": true,
+        "schema": { "type": "string", "pattern": "^[0-9a-fA-F]{24}$" }
+      },
       "GigId": {
         "name": "id",
         "in": "path",
@@ -7820,6 +7929,15 @@
       }
     },
     "responses": {
+      "OhafPending": {
+        "description": "The submission is private and awaiting review.",
+        "content": { "application/json": { "schema": {
+          "type": "object", "required": ["_id", "version", "reviewStatus"],
+          "properties": {
+            "_id": { "type": "string" }, "version": { "type": "integer", "minimum": 1 }, "reviewStatus": { "const": "pending" }
+          }
+        } } }
+      },
       "OutreachUnauthorized": {
         "description": "No valid token, no user for it, or the user's role is not allowed on this route. These routes also answer 401, with the error's message, when handling the request fails unexpectedly, for example on a body field of the wrong type.",
         "content": {
@@ -7902,6 +8020,75 @@
       }
     },
     "schemas": {
+      "OhafListing": {
+        "type": "object",
+        "required": ["task", "generalArea", "timing", "volunteersNeeded"],
+        "properties": {
+          "task": { "type": "string", "maxLength": 1000 },
+          "generalArea": { "type": "string", "maxLength": 120 },
+          "timing": { "type": "string", "maxLength": 200 },
+          "volunteersNeeded": { "type": "integer", "minimum": 1 },
+          "minimumAge": { "type": "integer", "minimum": 0 },
+          "supervision": { "type": "string", "maxLength": 200 }
+        }
+      },
+      "OhafSubmissionFields": {
+        "type": "object",
+        "required": ["kind", "listing"],
+        "properties": {
+          "kind": { "enum": ["household", "charity"] },
+          "charityName": { "type": "string", "maxLength": 150 },
+          "listing": { "$ref": "#/components/schemas/OhafListing", "unevaluatedProperties": false },
+          "privateDetails": {
+            "type": "object", "additionalProperties": false,
+            "properties": {
+              "address": { "type": "string", "maxLength": 250 },
+              "contact": { "type": "string", "maxLength": 250 }
+            }
+          }
+        },
+        "if": { "properties": { "kind": { "const": "charity" } } },
+        "then": {
+          "required": ["charityName"],
+          "properties": {
+            "charityName": {},
+            "listing": {
+              "required": ["minimumAge", "supervision"],
+              "properties": { "minimumAge": {}, "supervision": {} }
+            }
+          }
+        },
+        "else": { "properties": { "charityName": false } }
+      },
+      "OhafSubmission": {
+        "$ref": "#/components/schemas/OhafSubmissionFields",
+        "unevaluatedProperties": false
+      },
+      "OhafRevision": {
+        "$ref": "#/components/schemas/OhafSubmissionFields",
+        "required": ["version"],
+        "properties": { "version": { "type": "integer", "minimum": 1 } },
+        "unevaluatedProperties": false
+      },
+      "OhafRequest": {
+        "$ref": "#/components/schemas/OhafSubmissionFields",
+        "required": ["_id", "version", "reviewStatus", "acceptedCount"],
+        "properties": {
+          "_id": { "type": "string" }, "version": { "type": "integer", "minimum": 1 },
+          "reviewStatus": { "enum": ["pending", "changesRequested", "declined", "approved"] },
+          "acceptedCount": { "type": "integer", "minimum": 0 },
+          "completedAt": { "type": "string", "format": "date-time" }
+        },
+        "unevaluatedProperties": false
+      },
+      "OhafOpportunity": {
+        "$ref": "#/components/schemas/OhafListing",
+        "required": ["_id", "remaining", "filled"],
+        "properties": {
+          "_id": { "type": "string" }, "remaining": { "type": "integer", "minimum": 0 }, "filled": { "type": "boolean" }
+        },
+        "unevaluatedProperties": false
+      },
       "Message": {
         "type": "object",
         "required": [
