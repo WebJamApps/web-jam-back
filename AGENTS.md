@@ -49,3 +49,4 @@ Before changing anything under `src/model/backup/`, read `docs/rules/backup.md`.
 Before changing anything under `src/model/venue/`, read `docs/rules/venue.md`.
 Before changing anything under `src/model/openapi/`, read `docs/rules/openapi.md`.
 Before changing anything under `src/model/gig/`, read `docs/rules/gig.md`.
+Before changing anything under `src/model/supporter/`, read `docs/rules/supporter.md`.
