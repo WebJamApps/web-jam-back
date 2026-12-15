@@ -30,8 +30,8 @@ import { isMainModule } from '../lib/migration-cli.js';
 import {
   DEFAULT_ARTIST,
   artistOwnershipFilter,
+  isArtistSlug,
   normalizeArtist,
-  parseOwnerArtist,
 } from '../lib/artist.js';
 import { withRecordingIds } from '../model/song/recording-ids.js';
 
@@ -570,14 +570,30 @@ function mergeArchiveSong(catalogMap: Map<string, SongCatalogDoc>, song: Archive
 }
 
 function resolveTargetOwner(ownerArtist?: string): string {
-  const canonical = parseOwnerArtist(ownerArtist);
-  if (!canonical) {
+  if (ownerArtist === undefined) return DEFAULT_ARTIST;
+  const canonical = typeof ownerArtist === 'string' ? ownerArtist.trim().toLowerCase() : '';
+  if (!canonical || !isArtistSlug(canonical)) {
     throw new Error(`Invalid target ownerArtist slug "${String(ownerArtist)}"`);
   }
   return canonical;
 }
 
-export function assembleCatalog(sources: LoadSourcesOptions, ownerArtist = DEFAULT_ARTIST): SongCatalogDoc[] {
+function validateCatalogOwners(catalog: SongCatalogDoc[], targetOwner: string): void {
+  for (const item of catalog) {
+    if (item.ownerArtist === undefined) continue;
+    const itemOwner = typeof item.ownerArtist === 'string' ? item.ownerArtist.trim().toLowerCase() : '';
+    if (!itemOwner || !isArtistSlug(itemOwner)) {
+      throw new Error(`Invalid ownerArtist slug "${String(item.ownerArtist)}" on catalog item "${item.title}"`);
+    }
+    if (itemOwner !== targetOwner) {
+      throw new Error(
+        `Catalog item "${item.title}" ownerArtist "${itemOwner}" conflicts with target ownerArtist "${targetOwner}"`,
+      );
+    }
+  }
+}
+
+export function assembleCatalog(sources: LoadSourcesOptions, ownerArtist?: string): SongCatalogDoc[] {
   const targetOwner = resolveTargetOwner(ownerArtist);
   const catalogMap = new Map<string, SongCatalogDoc>();
 
@@ -696,9 +712,10 @@ function computeSongChanges(existing: Doc, item: SongCatalogDoc): Record<string,
 export async function planCatalogSync(
   store: CatalogStore,
   catalog: SongCatalogDoc[],
-  ownerArtist = DEFAULT_ARTIST,
+  ownerArtist?: string,
 ): Promise<PlanOperation[]> {
   const targetOwner = resolveTargetOwner(ownerArtist);
+  validateCatalogOwners(catalog, targetOwner);
   const ownerFilter = artistOwnershipFilter(targetOwner, 'ownerArtist');
   const existingDocs = await store.find(ownerFilter).toArray();
   const operations: PlanOperation[] = [];
@@ -812,9 +829,10 @@ export async function executeCatalogSync(
   catalog: SongCatalogDoc[],
   apply = false,
   log: (msg: string) => void = console.log,
-  ownerArtist = DEFAULT_ARTIST,
+  ownerArtist?: string,
 ) {
   const targetOwner = resolveTargetOwner(ownerArtist);
+  validateCatalogOwners(catalog, targetOwner);
   const ownerFilter = artistOwnershipFilter(targetOwner, 'ownerArtist');
   const operations = await planCatalogSync(store, catalog, targetOwner);
   const plannedInserts = operations.filter((op) => op.type === 'INSERT');
@@ -870,6 +888,38 @@ export interface CliOptions {
   ownerArtist?: string;
 }
 
+function parseOwnerArtistFlag(argv: string[]): string | undefined {
+  let ownerArtist: string | undefined;
+  for (let i = 0; i < argv.length; i += 1) {
+    // eslint-disable-next-line security/detect-object-injection
+    const arg = argv[i];
+    let candidate: string | undefined;
+    if (arg === '--owner-artist') {
+      // eslint-disable-next-line security/detect-object-injection
+      const next = argv[i + 1];
+      if (next === undefined || !next.trim() || next.startsWith('-')) {
+        throw new Error('--owner-artist requires a non-empty artist slug value');
+      }
+      candidate = next;
+      i += 1;
+    } else if (arg.startsWith('--owner-artist=')) {
+      const val = arg.slice('--owner-artist='.length);
+      if (!val.trim()) {
+        throw new Error('--owner-artist requires a non-empty artist slug value');
+      }
+      candidate = val;
+    }
+    if (candidate !== undefined) {
+      const canonical = resolveTargetOwner(candidate);
+      if (ownerArtist !== undefined && ownerArtist !== canonical) {
+        throw new Error(`Conflicting --owner-artist flags: "${ownerArtist}" vs "${canonical}"`);
+      }
+      ownerArtist = canonical;
+    }
+  }
+  return ownerArtist;
+}
+
 export function parseCliArgs(argv: string[]): CliOptions {
   const opts: CliOptions = {
     apply: argv.includes('--apply'),
@@ -885,8 +935,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
   if (cdBabyFile) opts.cdBabyFile = cdBabyFile;
   const archiveFile = getArg('--archive-file');
   if (archiveFile) opts.archiveFile = archiveFile;
-  const ownerArtist = getArg('--owner-artist');
-  if (ownerArtist) opts.ownerArtist = ownerArtist;
+  const ownerArtist = parseOwnerArtistFlag(argv);
+  if (ownerArtist !== undefined) opts.ownerArtist = ownerArtist;
   return opts;
 }
 

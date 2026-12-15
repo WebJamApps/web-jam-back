@@ -16,6 +16,7 @@ import {
   enrichRecording,
   mergeRecordingsList,
   assembleCatalog,
+  planCatalogSync,
   executeCatalogSync,
   resolveSources,
   run,
@@ -872,6 +873,61 @@ IPI: FAKE-IPI-000000000
 
       await expect(executeCatalogSync(store, riverCatalog, false, vi.fn(), 'Bad Slug!'))
         .rejects.toThrow('Invalid target ownerArtist slug');
+    });
+
+    it('rejects missing/empty --owner-artist CLI values and conflicting catalog item owners before writes', async () => {
+      // Missing, trailing, empty, flag-like, invalid, or conflicting --owner-artist values fail closed.
+      for (const badArgv of [
+        ['--apply', '--owner-artist'],
+        ['--owner-artist', '--apply'],
+        ['--owner-artist', ''],
+        ['--owner-artist', '   '],
+        ['--owner-artist='],
+        ['--owner-artist=   '],
+        ['--owner-artist', 'Bad Slug!'],
+        ['--owner-artist', 'river-road', '--owner-artist', 'tim'],
+      ]) {
+        expect(() => parseCliArgs(badArgv)).toThrow();
+      }
+      expect(parseCliArgs(['--apply']).ownerArtist).toBeUndefined();
+      expect(parseCliArgs(['--owner-artist', 'River-Road']).ownerArtist).toBe('river-road');
+      expect(parseCliArgs(['--owner-artist=River-Road']).ownerArtist).toBe('river-road');
+
+      const find = vi.fn(() => ({ toArray: () => Promise.resolve([]) }));
+      const insertOne = vi.fn(() => Promise.resolve({ acknowledged: true, insertedId: '1' }));
+      const updateOne = vi.fn(() => Promise.resolve({ acknowledged: true, matchedCount: 1 }));
+      const store: CatalogStore = {
+        find,
+        findOne: vi.fn(() => Promise.resolve(null)),
+        updateOne,
+        insertOne,
+        countDocuments: vi.fn(() => Promise.resolve(0)),
+      };
+
+      const riverAssembled = assembleCatalog({
+        archiveSongs: [{ title: 'River Track', artist: 'River Road', category: 'original' }],
+      }, 'river-road');
+      expect(riverAssembled[0].ownerArtist).toBe('river-road');
+
+      // Explicit empty ownerArtist is refused rather than defaulting to jammusic.
+      await expect(executeCatalogSync(store, riverAssembled, true, vi.fn(), ''))
+        .rejects.toThrow('Invalid target ownerArtist slug');
+      await expect(planCatalogSync(store, riverAssembled, '   '))
+        .rejects.toThrow('Invalid target ownerArtist slug');
+
+      // Passing a river-road catalog to the default sync (omitted ownerArtist) or a mismatched target is refused before writes.
+      await expect(executeCatalogSync(store, riverAssembled, true, vi.fn()))
+        .rejects.toThrow('conflicts with target ownerArtist "jammusic"');
+      await expect(planCatalogSync(store, riverAssembled, 'tim'))
+        .rejects.toThrow('conflicts with target ownerArtist "tim"');
+
+      expect(find).not.toHaveBeenCalled();
+      expect(insertOne).not.toHaveBeenCalled();
+      expect(updateOne).not.toHaveBeenCalled();
+
+      // Matching explicit target succeeds.
+      const res = await executeCatalogSync(store, riverAssembled, false, vi.fn(), 'River-Road');
+      expect(res.plannedInserts).toBe(1);
     });
   });
 

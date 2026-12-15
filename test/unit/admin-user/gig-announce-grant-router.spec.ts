@@ -30,7 +30,7 @@ describe('Granting gig:announce through /admin/user', () => {
   });
 
   it.each(['create', 'update'])('grants the capability on %s and authorizes an announcement', async (action) => {
-    const recipient = { name: 'Announcer', email: emails[1] };
+    const recipient = { name: 'Announcer', email: emails[1], artist: 'jammusic' };
     let grantRequest;
     if (action === 'create') {
       grantRequest = request(app).post('/admin/user').send({ ...recipient, privileges: ['gig:announce'] });

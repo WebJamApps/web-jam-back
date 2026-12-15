@@ -30,8 +30,47 @@ export type ArtistAccess =
   | { unrestricted: false; artists: Set<string> };
 
 const LEGACY_DEFAULT_ROLES = new Set(['JaM-admin', 'clc-admin', 'web-jam-llm']);
-const LEGACY_DEFAULT_CAPABILITY_PREFIXES = ['gig:', 'tour:'];
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSpecifiedValue(hasField: boolean, rawValue: unknown): boolean {
+  return hasField && rawValue !== undefined && rawValue !== null
+    && !(typeof rawValue === 'string' && !rawValue.trim());
+}
+
+type TargetArtistResolution =
+  | { ok: true; targetArtist: string }
+  | { ok: false; status: number; message: string };
+
+function resolveFindOneTargetArtist(
+  access: ArtistAccess,
+  queryOwner: { present: boolean; specified: boolean; parsed: string | null },
+  bodyOwner: { present: boolean; specified: boolean; parsed: string | null },
+): TargetArtistResolution {
+  if (!access.unrestricted && access.artists.size === 0) {
+    return { ok: false, status: 403, message: 'not authorized for this artist' };
+  }
+  if (queryOwner.present && bodyOwner.present && queryOwner.parsed !== bodyOwner.parsed) {
+    return { ok: false, status: 400, message: 'Conflicting owner artist in query and body' };
+  }
+  if (access.unrestricted) {
+    if (queryOwner.specified) return { ok: true, targetArtist: queryOwner.parsed! };
+    if (bodyOwner.specified) return { ok: true, targetArtist: bodyOwner.parsed! };
+    return { ok: true, targetArtist: DEFAULT_ARTIST };
+  }
+  if (queryOwner.present && !access.artists.has(queryOwner.parsed!)) {
+    return { ok: false, status: 403, message: 'not authorized for this artist' };
+  }
+  if (bodyOwner.present && !access.artists.has(bodyOwner.parsed!)) {
+    return { ok: false, status: 403, message: 'not authorized for this artist' };
+  }
+  if (access.artists.size === 1) {
+    const [soleArtist] = access.artists;
+    return { ok: true, targetArtist: soleArtist };
+  }
+  if (queryOwner.specified) return { ok: true, targetArtist: queryOwner.parsed! };
+  if (bodyOwner.specified) return { ok: true, targetArtist: bodyOwner.parsed! };
+  return { ok: false, status: 400, message: 'Owner artist is required' };
+}
 
 function isPlainObject(value: unknown): value is AnyDoc {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -59,18 +98,20 @@ class ArtistController extends Controller {
   // Field storing the owning artist/site slug (`artist` on gigs/books, `ownerArtist` on songs).
   protected ownerField = 'artist';
 
-  // GigController opts into legacy capability-only default-artist grants for
-  // accounts with no userType/artist/band grants holding gig:*/tour:* privileges.
-  protected allowLegacyCapabilityDefault = false;
-
   // Resolve the caller's authorized artist set.
+  // - Deleted/missing accounts (`userType === 'none'`) receive no artist grants.
   // - Only platform operators (`Developer` without an explicit `userArtist` slug)
   //   receive unrestricted cross-tenant access.
   // - All other authenticated accounts are scoped to the union of their explicit
   //   `userArtist` slug, their SC2RS band `ownerUserIds` grants, and explicit
-  //   legacy default-artist grants (`JaM-admin`, `clc-admin`, `web-jam-llm`).
+  //   legacy default-artist roles (`JaM-admin`, `clc-admin`, `web-jam-llm`),
+  //   independent of band count.
   // - Any account with no resolved artist grant gets an empty set and is refused (403).
-  async resolveArtistAccess(req: AuthRequest): Promise<ArtistAccess> {
+  async resolveArtistAccess(req: AuthRequest): Promise<ArtistAccess> { // eslint-disable-line class-methods-use-this
+    if (req.userType === 'none') {
+      return { unrestricted: false, artists: new Set<string>() };
+    }
+
     const rawArtist = typeof req.userArtist === 'string' ? req.userArtist.trim() : '';
     if (req.userType === 'Developer' && !rawArtist) {
       return { unrestricted: true };
@@ -82,7 +123,6 @@ class ArtistController extends Controller {
       if (canonical) artists.add(canonical);
     }
 
-    let hasBandGrant = false;
     if (typeof req.user === 'string' && mongoose.isObjectIdOrHexString(req.user)) {
       const ownedBands = await Bands.find({ ownerUserIds: new mongoose.Types.ObjectId(req.user) })
         .select('slug')
@@ -92,19 +132,13 @@ class ArtistController extends Controller {
         const slug = typeof band.slug === 'string' ? band.slug.trim().toLowerCase() : '';
         if (isArtistSlug(slug)) {
           artists.add(slug);
-          hasBandGrant = true;
         }
       }
     }
 
     if (!rawArtist) {
       const hasLegacyRole = typeof req.userType === 'string' && LEGACY_DEFAULT_ROLES.has(req.userType);
-      const hasLegacyCap = this.allowLegacyCapabilityDefault
-        && !hasBandGrant
-        && !req.userType
-        && Array.isArray(req.userPrivileges)
-        && req.userPrivileges.some((priv) => LEGACY_DEFAULT_CAPABILITY_PREFIXES.some((prefix) => priv.startsWith(prefix)));
-      if (hasLegacyRole || hasLegacyCap) {
+      if (hasLegacyRole) {
         artists.add(DEFAULT_ARTIST);
       }
     }
@@ -137,6 +171,9 @@ class ArtistController extends Controller {
 
   // Private single fetch by ID: enforced atomically with the caller's authorized owners.
   async findById(req: Request<{ id: string }>, res: Response): Promise<unknown> {
+    if ((req as AuthRequest).userType === 'none') {
+      return res.status(401).json({ message: 'Authentication failed' });
+    }
     let access: ArtistAccess;
     try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
       return this.readFailure(res, e as Error);
@@ -162,6 +199,9 @@ class ArtistController extends Controller {
 
   // Validate a single plain object, normalize/validate owner slug, and stamp ownership.
   async create(req: Request, res: Response): Promise<unknown> {
+    if ((req as AuthRequest).userType === 'none') {
+      return res.status(401).json({ message: 'Authentication failed' });
+    }
     const sanitized = sanitizeFlatObject(req.body, true);
     if (!sanitized.ok) return res.status(400).json({ message: sanitized.message });
     const doc = sanitized.data;
@@ -203,6 +243,9 @@ class ArtistController extends Controller {
   }
 
   async findByIdAndUpdate(req: Request<{ id: string }>, res: Response): Promise<unknown> {
+    if ((req as AuthRequest).userType === 'none') {
+      return res.status(401).json({ message: 'Authentication failed' });
+    }
     if (!req.params.id || !mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ message: 'Update id is invalid' });
     }
@@ -260,6 +303,9 @@ class ArtistController extends Controller {
   }
 
   async findByIdAndDelete(req: Request<{ id: string }>, res: Response): Promise<unknown> {
+    if ((req as AuthRequest).userType === 'none') {
+      return res.status(401).json({ message: 'Authentication failed' });
+    }
     if (!req.params.id || !mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ message: 'id is invalid' });
     }
@@ -284,9 +330,12 @@ class ArtistController extends Controller {
     return super.findByIdAndDelete(req, res);
   }
 
-  // Update-by-query (e.g. PUT /book/one). Validates payload shape, scopes the match
-  // atomically to the caller's authorized artists, and constructs `$set` on the server.
+  // Update-by-query (e.g. PUT /book/one). Validates payload shape, requires an
+  // unambiguous target artist, rejects conflicting selectors, and constructs `$set` on the server.
   async findOneAndUpdate(req: Request, res: Response): Promise<unknown> {
+    if ((req as AuthRequest).userType === 'none') {
+      return res.status(401).json({ message: 'Authentication failed' });
+    }
     const sanitizedBody = sanitizeFlatObject(req.body, true);
     if (!sanitizedBody.ok) return res.status(400).json({ message: sanitizedBody.message });
     const sanitizedQuery = sanitizeFlatObject(req.query || {}, false);
@@ -306,32 +355,22 @@ class ArtistController extends Controller {
     if (hasQueryOwner && !parsedQueryOwner) return res.status(400).json({ message: 'Invalid artist slug' });
 
     const hasBodyOwner = Object.prototype.hasOwnProperty.call(doc, this.ownerField);
-    if (hasBodyOwner) {
-      const parsedBodyOwner = parseOwnerArtist(doc[this.ownerField]);
-      if (!parsedBodyOwner) return res.status(400).json({ message: 'Invalid artist slug' });
-      doc[this.ownerField] = parsedBodyOwner;
+    const rawBodyOwner = doc[this.ownerField];
+    const parsedBodyOwner = parseOwnerArtist(rawBodyOwner);
+    if (hasBodyOwner && !parsedBodyOwner) return res.status(400).json({ message: 'Invalid artist slug' });
+
+    const resolved = resolveFindOneTargetArtist(
+      access,
+      { present: hasQueryOwner, specified: isSpecifiedValue(hasQueryOwner, rawQueryOwner), parsed: parsedQueryOwner },
+      { present: hasBodyOwner, specified: isSpecifiedValue(hasBodyOwner, rawBodyOwner), parsed: parsedBodyOwner },
+    );
+    if (!resolved.ok) return res.status(resolved.status).json({ message: resolved.message });
+
+    if (!access.unrestricted || hasBodyOwner) {
+      doc[this.ownerField] = resolved.targetArtist;
     }
 
-    let query: AnyDoc;
-    if (access.unrestricted) {
-      query = { ...restQuery, ...artistOwnershipFilter(parsedQueryOwner, this.ownerField) };
-    } else {
-      if (access.artists.size === 0) return res.status(403).json({ message: 'not authorized for this artist' });
-      if (hasQueryOwner && !access.artists.has(parsedQueryOwner!)) {
-        return res.status(403).json({ message: 'not authorized for this artist' });
-      }
-      if (hasBodyOwner && !access.artists.has(doc[this.ownerField] as string)) {
-        return res.status(403).json({ message: 'not authorized for this artist' });
-      }
-      if (access.artists.size === 1) {
-        const [soleArtist] = access.artists;
-        doc[this.ownerField] = soleArtist;
-      }
-      const ownerFilter = hasQueryOwner
-        ? artistOwnershipFilter(parsedQueryOwner, this.ownerField)
-        : authorizedOwnersFilter(access.artists, this.ownerField);
-      query = { ...restQuery, ...ownerFilter };
-    }
+    const query: AnyDoc = { ...restQuery, ...artistOwnershipFilter(resolved.targetArtist, this.ownerField) };
 
     let updated;
     try { updated = await this.model.findOneAndUpdate(query, { $set: doc }); } catch (e) {

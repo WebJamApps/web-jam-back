@@ -37,7 +37,7 @@ const authRoles = JSON.parse(process.env.AUTH_ROLES || /* istanbul ignore next *
 
 export class AuthLookupError extends Error {}
 
-const findUserById = async (req: AuthRequest): Promise<void> => {
+const findUserById = async (req: AuthRequest, skipRoleCheck = false): Promise<void> => {
   let myUser: UserDoc | null;
   try { myUser = await userModel.findById(req.user || '').lean().exec() as UserDoc | null; } catch (err) {
     const e = err as Error;
@@ -46,6 +46,7 @@ const findUserById = async (req: AuthRequest): Promise<void> => {
   req.userType = myUser ? myUser.userType : 'none';
   req.userArtist = myUser ? myUser.artist : undefined;
   req.userPrivileges = Array.isArray(myUser?.privileges) ? myUser.privileges : undefined;
+  if (skipRoleCheck) return;
   const route = req.baseUrl.split('/')[1] || '';
   // eslint-disable-next-line security/detect-object-injection
   const rolesArr: string[] = authRoles[route] || /* istanbul ignore next */[];
@@ -96,14 +97,14 @@ const extractSub = (req: { headers: { authorization?: string | string[]; Authori
   }
 };
 
-const ensureAuthenticated = (req: AuthRequest): Promise<void> => {
+const ensureAuthenticated = (req: AuthRequest, options?: { skipRoleCheck?: boolean }): Promise<void> => {
   if (!req.headers.authorization && !req.headers.Authorization) {
     throw new Error('The request does not have an Authorization header');
   }
   const token = extractToken(req);
   const payload = jwt.decode(token, process.env.HashString || /* istanbul ignore next */'') as JwtPayload;
   req.user = payload.sub;
-  return findUserById(req);
+  return findUserById(req, Boolean(options?.skipRoleCheck));
 };
 
 const checkEmailSyntax = async (req: EmailCheckRequest): Promise<boolean> => {

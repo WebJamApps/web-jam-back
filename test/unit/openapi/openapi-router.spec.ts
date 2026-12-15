@@ -220,6 +220,17 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
       expect(components.schemas.SongPublic.properties).toHaveProperty('artist');
       expect(components.schemas.Song.properties).toHaveProperty('ownerArtist');
       expect(paths['/song'].get.parameters.map((p: { name: string }) => p.name)).toContain('ownerArtist');
+      expect(paths['/gig'].post.responses['400']).toBeDefined();
+      expect(paths['/gig'].post.description).toMatch(/multiple artists/i);
+      expect(paths['/song'].post.responses['400']).toBeDefined();
+      expect(paths['/song'].post.responses['403']).toBeDefined();
+      expect(paths['/song'].post.description).toMatch(/ownerArtist/);
+      expect(paths['/book'].post.responses['400']).toBeDefined();
+      expect(paths['/book'].post.responses['403']).toBeDefined();
+      expect(paths['/book'].post.description).toMatch(/multiple artists/i);
+      expect(paths['/book/one'].put.responses['400']).toBeDefined();
+      expect(paths['/book/one'].put.responses['403']).toBeDefined();
+      expect(paths['/book/one'].put.description).toMatch(/multiple artists/i);
       expect(paths['/gig/{id}'].get.responses['403']).toBeDefined();
       expect(paths['/book/{id}'].get.responses['403']).toBeDefined();
     });

@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import { Types } from 'mongoose';
 import app from '#src/index.js';
-import auth from '#src/auth/authUtils.js';
+import auth, { type AuthRequest } from '#src/auth/authUtils.js';
 import User from '#src/model/user/user-schema.js';
 import Song from '#src/model/song/song-schema.js';
+import songController from '#src/model/song/song-controller.js';
+import type ArtistController from '#src/lib/artist-controller.js';
 import Gig from '#src/model/gig/gig-schema.js';
 import Book from '#src/model/book/book-schema.js';
 import Bands from '#src/model/sc2rs/band-schema.js';
@@ -17,9 +19,16 @@ const timAdmin = new Types.ObjectId();
 const riverOwner = new Types.ObjectId();
 const trioOwner = new Types.ObjectId();
 const removedOwner = new Types.ObjectId();
+const multiOwner = new Types.ObjectId();
+const capOnlyEditor = new Types.ObjectId();
+const legacyDuoEditor = new Types.ObjectId();
 const outsider = new Types.ObjectId();
-const testUserIds = [devUser, jamAdmin, timAdmin, riverOwner, trioOwner, removedOwner, outsider];
+const testUserIds = [
+  devUser, jamAdmin, timAdmin, riverOwner, trioOwner, removedOwner,
+  multiOwner, capOnlyEditor, legacyDuoEditor, outsider,
+];
 const testSlugs = ['jammusic-sc2rs-test', 'tim-sc2rs-test', 'river-road', 'river-road-trio'];
+const testUrl = (name: string) => `https://example.invalid/sc2rs-test/${name}-${new Types.ObjectId().toString()}`;
 
 interface JsonSchemaNode {
   $ref?: string;
@@ -162,8 +171,7 @@ const trioBand = {
   privateNotes: 'Verified management inbox',
 };
 
-const authRoles = JSON.parse(process.env.AUTH_ROLES || '{}') as Record<string, string[]>;
-const allowedSongRole = (authRoles.song ?? authRoles.user ?? []).find((role) => role !== 'Developer') || 'JaM-admin';
+const bandOwnerRole = 'User';
 
 beforeAll(async () => {
   await User.insertMany([
@@ -171,11 +179,20 @@ beforeAll(async () => {
     { _id: jamAdmin, name: 'Duo Admin', email: `sc2rs-jam-${jamAdmin}@example.invalid`, userType: 'JaM-admin' },
     {
       _id: timAdmin, name: 'Tim Admin', email: `sc2rs-tim-${timAdmin}@example.invalid`,
-      userType: allowedSongRole, artist: 'tim-sc2rs-test',
+      userType: 'tim-admin', artist: 'tim-sc2rs-test',
     },
-    { _id: riverOwner, name: 'River Owner', email: `sc2rs-river-${riverOwner}@example.invalid`, userType: 'User' },
-    { _id: trioOwner, name: 'Trio Owner', email: `sc2rs-trio-${trioOwner}@example.invalid`, userType: 'User' },
-    { _id: removedOwner, name: 'Removed Owner', email: `sc2rs-removed-${removedOwner}@example.invalid`, userType: 'User' },
+    { _id: riverOwner, name: 'River Owner', email: `sc2rs-river-${riverOwner}@example.invalid`, userType: bandOwnerRole },
+    { _id: trioOwner, name: 'Trio Owner', email: `sc2rs-trio-${trioOwner}@example.invalid`, userType: bandOwnerRole },
+    { _id: removedOwner, name: 'Removed Owner', email: `sc2rs-removed-${removedOwner}@example.invalid`, userType: bandOwnerRole },
+    { _id: multiOwner, name: 'Multi Band Owner', email: `sc2rs-multi-${multiOwner}@example.invalid`, userType: bandOwnerRole },
+    {
+      _id: capOnlyEditor, name: 'Capability Only Editor', email: `sc2rs-cap-${capOnlyEditor}@example.invalid`,
+      privileges: ['gig:create', 'gig:edit', 'gig:delete'],
+    },
+    {
+      _id: legacyDuoEditor, name: 'Legacy Duo Editor', email: `sc2rs-legacy-${legacyDuoEditor}@example.invalid`,
+      artist: 'jammusic', privileges: ['gig:create', 'gig:edit', 'gig:delete'],
+    },
     { _id: outsider, name: 'Outsider', email: `sc2rs-out-${outsider}@example.invalid`, userType: 'User' },
   ]);
 });
@@ -464,6 +481,7 @@ describe('Song catalog ownership separated from performance and guest credits', 
       artist: 'Josh, Maria, & Tim Sherman',
       ownerArtist: 'jammusic',
       category: 'mission',
+      url: testUrl('jam-guest'),
       writers: [{ name: 'Fictional Arranger', contribution: 'music', share: 100 }],
       recordings: [{
         artist: 'Josh, Maria, & Tim Sherman',
@@ -476,6 +494,7 @@ describe('Song catalog ownership separated from performance and guest credits', 
       title: 'SC2RS-TEST Legacy Duo Track',
       artist: 'Josh & Maria Sherman',
       category: 'original',
+      url: testUrl('jam-legacy'),
     });
 
     // Song 3: Owned by tim-sc2rs-test, crediting Josh & Maria as guest performers.
@@ -484,6 +503,7 @@ describe('Song catalog ownership separated from performance and guest credits', 
       artist: 'Tim Sherman feat. Josh & Maria Sherman',
       ownerArtist: 'jammusic', // scoped admin cannot spoof another tenant's ownership
       category: 'original',
+      url: testUrl('tim-own'),
       recordings: [{
         artist: 'Tim Sherman feat. Josh & Maria Sherman',
         performers: [{ name: 'Josh Sherman', roles: ['guitar'] }],
@@ -562,6 +582,7 @@ describe('Song catalog ownership separated from performance and guest credits', 
       title: 'SC2RS-TEST River Owner Song',
       artist: 'River Road',
       category: 'original',
+      url: testUrl('river-owner'),
       writers: [{ name: 'River Writer', contribution: 'both', share: 100 }],
     });
     expect(riverSongRes.status).toBe(201);
@@ -572,6 +593,7 @@ describe('Song catalog ownership separated from performance and guest credits', 
       title: 'SC2RS-TEST Trio Owner Song',
       artist: 'River Road Trio',
       category: 'original',
+      url: testUrl('trio-owner'),
       writers: [{ name: 'Trio Writer', contribution: 'both', share: 100 }],
     });
     expect(trioSongRes.status).toBe(201);
@@ -583,6 +605,7 @@ describe('Song catalog ownership separated from performance and guest credits', 
       artist: 'Josh & Maria Sherman',
       ownerArtist: 'jammusic',
       category: 'original',
+      url: testUrl('duo-private'),
       writers: [{ name: 'Duo Writer', share: 100 }],
     });
 
@@ -625,6 +648,7 @@ describe('Song catalog ownership separated from performance and guest credits', 
       artist: 'River Road',
       ownerArtist: 'River-Road',
       category: 'original',
+      url: testUrl('mixed-case'),
     });
     expect(mixedCreate.status).toBe(201);
     expect(mixedCreate.body.ownerArtist).toBe('river-road');
@@ -707,6 +731,146 @@ describe('Song catalog ownership separated from performance and guest credits', 
     vi.spyOn(Bands, 'find').mockImplementationOnce(() => { throw new Error('bands lookup unavailable'); });
     const failedLookup = await api.put(`/song/${songId}`).set(login(riverOwner)).send({ title: 'SC2RS-TEST Should Fail' });
     expect(failedLookup.status).toBe(500);
+  });
+
+  it('denies deleted users immediately even when retained in Bands.ownerUserIds', async () => {
+    const deletedUserId = new Types.ObjectId();
+    await User.create({
+      _id: deletedUserId,
+      name: 'Soon Deleted Owner',
+      email: `sc2rs-deleted-${deletedUserId}@example.invalid`,
+      userType: bandOwnerRole,
+    });
+    try {
+      await provision({ ...riverBand, ownerUserIds: [deletedUserId.toString()] });
+      const createdSong = await api.post('/song').set(login(deletedUserId)).send({
+        title: 'SC2RS-TEST Before Deletion',
+        artist: 'River Road',
+        category: 'original',
+        url: testUrl('before-del'),
+      });
+      expect(createdSong.status).toBe(201);
+      const songId = String(createdSong.body._id);
+      const riverGig = await Gig.create({ venue: 'SC2RS-TEST Deleted Owner Gig', artist: 'river-road' });
+
+      // Delete the User while intentionally retaining deletedUserId in Bands.ownerUserIds.
+      await User.deleteOne({ _id: deletedUserId });
+
+      // ArtistController.resolveArtistAccess itself refuses deleted accounts (userType === 'none').
+      const access = await (songController as unknown as ArtistController).resolveArtistAccess({
+        user: deletedUserId.toString(),
+        userType: 'none',
+      } as AuthRequest);
+      expect(access).toEqual({ unrestricted: false, artists: new Set<string>() });
+
+      // Private song reads and writes, plus /gig/:id (which has no AUTH_ROLES list), all fail with 401.
+      expect((await api.get(`/song/${songId}`).set(login(deletedUserId))).status).toBe(401);
+      expect((await api.post('/song').set(login(deletedUserId)).send({
+        title: 'SC2RS-TEST After Deletion',
+        artist: 'River Road',
+        category: 'original',
+        url: testUrl('after-del'),
+      })).status).toBe(401);
+      expect((await api.put(`/song/${songId}`).set(login(deletedUserId)).send({ title: 'SC2RS-TEST Mutated' })).status).toBe(401);
+      expect((await api.delete(`/song/${songId}`).set(login(deletedUserId))).status).toBe(401);
+      expect((await api.get(`/gig/${String(riverGig._id)}`).set(login(deletedUserId))).status).toBe(401);
+      expect((await Song.findById(songId).lean())?.title).toBe('SC2RS-TEST Before Deletion');
+    } finally {
+      await User.deleteOne({ _id: deletedUserId });
+    }
+  });
+
+  it('revokes capability-only editors when their last band is removed without granting jammusic, while preserving designated legacy editors', async () => {
+    const river = await provision({ ...riverBand, ownerUserIds: [capOnlyEditor.toString()] });
+    const riverGig = await Gig.create({ venue: 'SC2RS-TEST River Gig', artist: 'river-road' });
+    const jamGig = await Gig.create({ venue: 'SC2RS-TEST Duo Gig', artist: 'jammusic' });
+
+    // While assigned to river-road, capOnlyEditor edits river-road gigs but not jammusic gigs.
+    expect((await api.put(`/gig/${String(riverGig._id)}`).set(login(capOnlyEditor))
+      .send({ venue: 'SC2RS-TEST River Gig Edited' })).status).toBe(200);
+    expect((await api.put(`/gig/${String(jamGig._id)}`).set(login(capOnlyEditor))
+      .send({ venue: 'SC2RS-TEST Duo Hijack' })).status).toBe(403);
+
+    // Removing capOnlyEditor from their last band revokes ALL gig access — never grants jammusic!
+    const revokeCap = await api.put(`${privatePath}/${String(river._id)}`).set(login(devUser)).send({
+      version: 1,
+      displayName: 'River Road',
+      ownerUserIds: [],
+    });
+    expect(revokeCap.status).toBe(200);
+
+    expect((await api.put(`/gig/${String(riverGig._id)}`).set(login(capOnlyEditor))
+      .send({ venue: 'SC2RS-TEST River Stale' })).status).toBe(403);
+    expect((await api.put(`/gig/${String(jamGig._id)}`).set(login(capOnlyEditor))
+      .send({ venue: 'SC2RS-TEST Duo Escalation' })).status).toBe(403);
+    expect((await api.post('/gig').set(login(capOnlyEditor))
+      .send({ venue: 'SC2RS-TEST Duo Created After Revoke' })).status).toBe(403);
+    expect((await api.delete(`/gig/${String(jamGig._id)}`).set(login(capOnlyEditor))).status).toBe(403);
+    expect((await Gig.findById(String(jamGig._id)).lean())?.venue).toBe('SC2RS-TEST Duo Gig');
+
+    // A designated legacy editor (explicit artist: 'jammusic') keeps jammusic access independent of band count.
+    expect((await api.put(`/gig/${String(jamGig._id)}`).set(login(legacyDuoEditor))
+      .send({ venue: 'SC2RS-TEST Duo Edited 0 Bands' })).status).toBe(200);
+    await api.put(`${privatePath}/${String(river._id)}`).set(login(devUser)).send({
+      version: 2,
+      displayName: 'River Road',
+      ownerUserIds: [legacyDuoEditor.toString()],
+    });
+    expect((await api.put(`/gig/${String(jamGig._id)}`).set(login(legacyDuoEditor))
+      .send({ venue: 'SC2RS-TEST Duo Edited With Band' })).status).toBe(200);
+    await api.put(`${privatePath}/${String(river._id)}`).set(login(devUser)).send({
+      version: 3,
+      displayName: 'River Road',
+      ownerUserIds: [],
+    });
+    expect((await api.put(`/gig/${String(jamGig._id)}`).set(login(legacyDuoEditor))
+      .send({ venue: 'SC2RS-TEST Duo Edited After Band Removed' })).status).toBe(200);
+  });
+
+  it('requires unambiguous artist selection on PUT /book/one for a multi-band owner and rejects conflicting selectors', async () => {
+    await provision({ ...riverBand, ownerUserIds: [multiOwner.toString()] });
+    await provision({ ...trioBand, ownerUserIds: [multiOwner.toString()] });
+
+    const riverBio = await Book.create({
+      title: 'SC2RS-TEST River Bio', type: 'bio', artist: 'river-road', comments: 'Initial river bio',
+    });
+    const trioBio = await Book.create({
+      title: 'SC2RS-TEST Trio Bio', type: 'bio', artist: 'river-road-trio', comments: 'Initial trio bio',
+    });
+
+    // Omitting artist on both query and body is rejected with 400; neither bio changes.
+    const missingArtist = await api.put('/book/one').query({ type: 'bio' }).set(login(multiOwner))
+      .send({ comments: 'Ambiguous update' });
+    expect(missingArtist.status).toBe(400);
+
+    // Conflicting query and body artist selectors are rejected with 400; neither bio changes.
+    const conflicting = await api.put('/book/one').query({ type: 'bio', artist: 'river-road' }).set(login(multiOwner))
+      .send({ artist: 'river-road-trio', comments: 'Conflicting update' });
+    expect(conflicting.status).toBe(400);
+
+    // Unauthorized artist returns 403.
+    const unauthorized = await api.put('/book/one').query({ type: 'bio', artist: 'jammusic' }).set(login(multiOwner))
+      .send({ comments: 'Unauthorized duo bio edit' });
+    expect(unauthorized.status).toBe(403);
+
+    expect((await Book.findById(String(riverBio._id)).lean())?.comments).toBe('Initial river bio');
+    expect((await Book.findById(String(trioBio._id)).lean())?.comments).toBe('Initial trio bio');
+
+    // Selecting river-road-trio in the body matches and updates ONLY river-road-trio's bio.
+    const byBody = await api.put('/book/one').query({ type: 'bio' }).set(login(multiOwner))
+      .send({ artist: 'river-road-trio', comments: 'Updated trio bio' });
+    expect(byBody.status).toBe(200);
+    expect(byBody.body.artist).toBe('river-road-trio');
+    expect((await Book.findById(String(trioBio._id)).lean())?.comments).toBe('Updated trio bio');
+    expect((await Book.findById(String(riverBio._id)).lean())?.comments).toBe('Initial river bio');
+
+    // Selecting river-road in the query matches and updates ONLY river-road's bio.
+    const byQuery = await api.put('/book/one').query({ type: 'bio', artist: 'river-road' }).set(login(multiOwner))
+      .send({ comments: 'Updated river bio' });
+    expect(byQuery.status).toBe(200);
+    expect(byQuery.body.artist).toBe('river-road');
+    expect((await Book.findById(String(riverBio._id)).lean())?.comments).toBe('Updated river bio');
+    expect((await Book.findById(String(trioBio._id)).lean())?.comments).toBe('Updated trio bio');
   });
 
   it('validates actual HTTP responses against OpenAPI Draft 2020-12 response schemas', async () => {

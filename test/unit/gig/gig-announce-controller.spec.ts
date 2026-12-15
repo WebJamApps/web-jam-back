@@ -7,11 +7,18 @@ vi.mock('#src/lib/meta-publish.js', () => ({
   getFacebookPage: vi.fn(), getInstagramKey: vi.fn(), publishToFacebookPage: vi.fn(), publishToInstagram: vi.fn(),
 }));
 const c = controller as unknown as {
-  model: { findById(id: string): Promise<unknown>; findByIdAndUpdate(id: string, changes: unknown): Promise<unknown> };
+  model: {
+    findById(id: string): Promise<unknown>;
+    findOneAndUpdate(filter: Record<string, unknown>, changes: unknown): Promise<unknown>;
+  };
   announce(req: Request, res: Response): Promise<unknown>;
   getDefaultPromoImage(req: Request, res: Response): Promise<unknown>;
 };
 const id = '507f1f77bcf86cd799439011';
+const defaultArtistFilter = {
+  _id: id,
+  $or: [{ artist: { $exists: false } }, { artist: null }, { artist: 'jammusic' }],
+};
 const key = { userId: 'account', accessToken: 'fixture-key' };
 const page = { pageId: 'duo-page', accessToken: 'fixture-key' };
 const announcementId = '3f6d2c1e-0000-4000-8000-000000000001';
@@ -19,9 +26,9 @@ describe('Gig announce', () => {
   let res: Response;
   beforeEach(() => {
     res = { status: vi.fn().mockReturnThis(), json: vi.fn(), sendFile: vi.fn() } as unknown as Response;
-    vi.spyOn(userModel, 'findById').mockResolvedValue({ privileges: ['gig:announce'] });
+    vi.spyOn(userModel, 'findById').mockResolvedValue({ artist: 'jammusic', privileges: ['gig:announce'] });
     vi.spyOn(c.model, 'findById').mockResolvedValue({ promoImageUrl: 'https://example.com/promo.png' });
-    vi.spyOn(c.model, 'findByIdAndUpdate').mockResolvedValue({});
+    vi.spyOn(c.model, 'findOneAndUpdate').mockResolvedValue({});
     vi.mocked(getInstagramKey).mockReturnValue(key);
     vi.mocked(publishToInstagram).mockResolvedValue({ ok: true, id: 'post' });
     vi.mocked(getFacebookPage).mockReturnValue(page);
@@ -35,11 +42,15 @@ describe('Gig announce', () => {
     vi.spyOn(Date, 'now').mockReturnValue(1790000000000);
     await announce({ caption: '<p>Hi <a href="https://example.com">there</a></p>', imageUrl: 'https://example.com/custom.png',
       userTags: ['chemmariasherman', 'venue.name'] });
-    expect(c.model.findByIdAndUpdate).toHaveBeenNthCalledWith(1, id, { announceImageUrl: 'https://example.com/custom.png' });
+    expect(c.model.findOneAndUpdate).toHaveBeenNthCalledWith(
+      1,
+      defaultArtistFilter,
+      { announceImageUrl: 'https://example.com/custom.png' },
+    );
     expect(publishToInstagram).toHaveBeenCalledWith('Hi https://example.com', `http://localhost:7000/gig/${id}/announce-image/1790000000000.jpg`, [
       { username: 'chemmariasherman', x: 0.25, y: 0.85 }, { username: 'venue.name', x: 0.75, y: 0.85 },
     ], key, { collaborators: [], locationId: undefined });
-    expect(c.model.findByIdAndUpdate).toHaveBeenNthCalledWith(2, id, {
+    expect(c.model.findOneAndUpdate).toHaveBeenNthCalledWith(2, defaultArtistFilter, {
       $set: { announcedAt: expect.any(Date) },
       $push: { announcements: { at: expect.any(Date), imageUrl: 'https://example.com/custom.png' } },
     });
@@ -57,14 +68,17 @@ describe('Gig announce', () => {
   });
   it('uses the gig source and preserves the venue position when Maria is cleared', async () => {
     await announce({ caption: 'Hi', userTags: ['', 'venue'] });
-    expect(c.model.findByIdAndUpdate).toHaveBeenCalledWith(id, { announceImageUrl: 'https://example.com/promo.png' });
+    expect(c.model.findOneAndUpdate).toHaveBeenCalledWith(defaultArtistFilter, { announceImageUrl: 'https://example.com/promo.png' });
     expect(publishToInstagram).toHaveBeenCalledWith('Hi', expect.any(String), [{ username: 'venue', x: 0.75, y: 0.85 }], key,
       { collaborators: [], locationId: undefined });
   });
   it('uses the default source and accepts omitted tags', async () => {
     vi.mocked(c.model.findById).mockResolvedValue({});
     await announce({ caption: 'Hi' });
-    expect(c.model.findByIdAndUpdate).toHaveBeenCalledWith(id, { announceImageUrl: 'http://localhost:7000/gig/promo-default.jpg' });
+    expect(c.model.findOneAndUpdate).toHaveBeenCalledWith(
+      defaultArtistFilter,
+      { announceImageUrl: 'http://localhost:7000/gig/promo-default.jpg' },
+    );
     expect(publishToInstagram).toHaveBeenCalledWith('Hi', expect.any(String), [], key, { collaborators: [], locationId: undefined });
   });
   it.each([[], ['chemmariasherman'], ['one', 'two', 'three']].map((collaborators) => ({ collaborators })))(
@@ -95,7 +109,7 @@ describe('Gig announce', () => {
     await announce(body);
     expect(res.status).toHaveBeenCalledWith(400);
     expect(publishToInstagram).not.toHaveBeenCalled();
-    expect(c.model.findByIdAndUpdate).not.toHaveBeenCalled();
+    expect(c.model.findOneAndUpdate).not.toHaveBeenCalled();
   });
   it('rejects invalid ids', async () => {
     await announce({ caption: 'Hi' }, 'invalid');
@@ -125,7 +139,31 @@ describe('Gig announce', () => {
     expect(res.json).toHaveBeenCalledWith({ message: 'Social announce is not configured for this artist' });
     expect(publishToInstagram).not.toHaveBeenCalled();
     expect(publishToFacebookPage).not.toHaveBeenCalled();
-    expect(c.model.findByIdAndUpdate).not.toHaveBeenCalled();
+    expect(c.model.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it('stops before publishing if ownership transfers before saving announceImageUrl', async () => {
+    vi.mocked(c.model.findOneAndUpdate).mockResolvedValueOnce(null);
+    await announce({ announcementId, caption: 'Hi' });
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(res.json).toHaveBeenCalledWith({ message: 'not authorized for this artist' });
+    expect(publishToInstagram).not.toHaveBeenCalled();
+    expect(publishToFacebookPage).not.toHaveBeenCalled();
+    expect(c.model.findOneAndUpdate).toHaveBeenCalledTimes(1);
+    expect(c.model.findOneAndUpdate).toHaveBeenCalledWith(defaultArtistFilter, { announceImageUrl: 'https://example.com/promo.png' });
+  });
+
+  it('keeps the post-publish history update scoped to the default artist when ownership transfers during publication', async () => {
+    vi.mocked(c.model.findOneAndUpdate).mockResolvedValueOnce({}).mockResolvedValueOnce(null);
+    await announce({ announcementId, caption: 'Hi' });
+    expect(c.model.findOneAndUpdate).toHaveBeenNthCalledWith(2, defaultArtistFilter, {
+      $set: { announcedAt: expect.any(Date) },
+      $push: { announcements: { at: expect.any(Date), imageUrl: 'https://example.com/promo.png' } },
+    });
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(res.json).toHaveBeenCalledWith({
+      announcementId, instagram: { ok: true, id: 'post' }, facebook: { state: 'posted', id: 'fb-post' },
+    });
   });
 
   it('reports absent configuration without publishing', async () => {
@@ -143,7 +181,7 @@ describe('Gig announce', () => {
     expect(publishToInstagram).not.toHaveBeenCalled();
   });
   it('does not publish when saving the source fails', async () => {
-    vi.mocked(c.model.findByIdAndUpdate).mockRejectedValue(new Error('db unavailable'));
+    vi.mocked(c.model.findOneAndUpdate).mockRejectedValue(new Error('db unavailable'));
     await announce({ caption: 'Hi' });
     expect(res.status).toHaveBeenCalledWith(500);
     expect(publishToInstagram).not.toHaveBeenCalled();
@@ -151,16 +189,16 @@ describe('Gig announce', () => {
   it('passes through refusal without stamping announcedAt', async () => {
     vi.mocked(publishToInstagram).mockResolvedValue({ ok: false, error: 'tag refused' });
     await announce({ caption: 'Hi' });
-    expect(c.model.findByIdAndUpdate).toHaveBeenCalledTimes(1);
+    expect(c.model.findOneAndUpdate).toHaveBeenCalledTimes(1);
     expect(res.json).toHaveBeenCalledWith({ instagram: { ok: false, error: 'tag refused' } });
   });
   it('preserves success when the stamp fails', async () => {
-    vi.mocked(c.model.findByIdAndUpdate).mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('db unavailable'));
+    vi.mocked(c.model.findOneAndUpdate).mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('db unavailable'));
     await announce({ caption: 'Hi' });
     expect(res.json).toHaveBeenCalledWith({ instagram: { ok: true, id: 'post' } });
   });
   describe('with an announcementId (#1255)', () => {
-    const stamped = () => vi.mocked(c.model.findByIdAndUpdate).mock.calls.length === 2;
+    const stamped = () => vi.mocked(c.model.findOneAndUpdate).mock.calls.length === 2;
 
     it('sends the Page the same caption and picture address as Instagram, with the location as its place', async () => {
       await announce({ announcementId, caption: '<p>Hi</p>', userTags: ['chemmariasherman'], locationId: '378590115336095' });
@@ -230,7 +268,7 @@ describe('Gig announce', () => {
       expect(res.status).toHaveBeenCalledWith(400);
       expect(publishToInstagram).not.toHaveBeenCalled();
       expect(publishToFacebookPage).not.toHaveBeenCalled();
-      expect(c.model.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(c.model.findOneAndUpdate).not.toHaveBeenCalled();
     });
   });
   it.each([true, false])('serves the default photo or returns 404', async (exists) => {

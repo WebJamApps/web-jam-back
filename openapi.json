@@ -418,7 +418,7 @@
         ],
         "operationId": "createGig",
         "summary": "Create a gig",
-        "description": "The artist is stamped on the record: forced to the caller's artist when the caller is tied to one, otherwise taken from the body, defaulting to jammusic. Any _id in the body is ignored.",
+        "description": "The artist is stamped on the record: forced to the caller's artist when the caller is scoped to a single artist; callers authorized for multiple artists must explicitly select an authorized artist slug in the request body (400 if omitted or invalid, 403 if unauthorized); unrestricted Developer operators default to jammusic when omitted. Any _id in the body is ignored.",
         "security": [
           {
             "bearerAuth": []
@@ -445,6 +445,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Gig"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request payload, invalid artist slug, or missing artist when a multi-artist caller must select an owner.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
                 }
               }
             }
@@ -1982,6 +1992,7 @@
         ],
         "operationId": "createSong",
         "summary": "Create a private song catalog record",
+        "description": "Catalog ownership is stored in ownerArtist separately from performance credits in artist. Single-artist callers are stamped with their authorized slug; callers authorized for multiple artists must explicitly select an authorized ownerArtist slug in the request body (400 if omitted or invalid, 403 if unauthorized); unrestricted Developer operators default to jammusic when omitted.",
         "security": [
           {
             "bearerAuth": []
@@ -1998,8 +2009,21 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid request payload, invalid ownerArtist slug, or missing ownerArtist when a multi-artist caller must select an owner.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -2780,7 +2804,7 @@
         ],
         "operationId": "createBook",
         "summary": "Create a book or content document",
-        "description": "Requires authentication. Creates a new book or content document. If caller is an artist-scoped admin, the record is stamped with their artist.",
+        "description": "Requires authentication. Creates a new book or content document. Single-artist callers are stamped with their authorized artist; callers authorized for multiple artists must explicitly select an authorized artist slug in the request body (400 if omitted or invalid, 403 if unauthorized); unrestricted Developer operators default to jammusic when omitted.",
         "security": [
           {
             "bearerAuth": []
@@ -2807,8 +2831,21 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid request payload, invalid artist slug, or missing artist when a multi-artist caller must select an owner.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -2877,7 +2914,7 @@
         ],
         "operationId": "updateBookOne",
         "summary": "Update a single book or content document by query",
-        "description": "Requires authentication. Scopes update to caller artist if artist-scoped admin.",
+        "description": "Requires authentication. Single-artist callers are scoped to their authorized artist. Callers authorized for multiple artists must unambiguously select one authorized artist via the query parameter or request body (400 if omitted or if query and body selectors conflict, 403 if unauthorized). Unrestricted Developer operators default to jammusic when no artist is selected.",
         "security": [
           {
             "bearerAuth": []
@@ -2925,7 +2962,7 @@
             }
           },
           "400": {
-            "description": "Invalid request or document not found.",
+            "description": "Invalid request, invalid or conflicting artist selector, missing artist for a multi-artist caller, or document not found.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2936,6 +2973,9 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"

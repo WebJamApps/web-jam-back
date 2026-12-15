@@ -4,7 +4,7 @@ import { fileURLToPath } from 'url';
 import mongoose from 'mongoose';
 import { Request, Response } from 'express';
 import ArtistController, { DEFAULT_ARTIST, type ArtistAccess } from '../../lib/artist-controller.js';
-import { normalizeArtist } from '../../lib/artist.js';
+import { artistOwnershipFilter, normalizeArtist } from '../../lib/artist.js';
 import type { AuthRequest as BaseAuthRequest } from '../../auth/authUtils.js';
 import gigModel from './gig-facade.js';
 import { Icontroller } from '../../lib/routeUtils.js';
@@ -113,8 +113,6 @@ function resolveDefaultPromoAsset(): string | null {
 // Gigs are shared across artists (#885): reads scope by ?artist=, writes stamp
 // the artist and respect artist-scoped admins.
 class GigController extends ArtistController {
-  protected override allowLegacyCapabilityDefault = true;
-
   // Load the token's user, then apply the access gate. The routes run
   // ensureAuthenticated first (valid token -> req.user); this adds
   // authorization on top, same pattern as TemplateController/VenueController.
@@ -242,11 +240,16 @@ class GigController extends ArtistController {
     const page = announcementId ? getFacebookPage() : null;
     if (!key && !page) return res.status(500).json({ message: NOT_CONFIGURED });
 
+    const scopedFilter = { _id: req.params.id, ...artistOwnershipFilter(DEFAULT_ARTIST, this.ownerField) };
     const imageUrl = body.imageUrl || gig.promoImageUrl || `${selfBaseUrl(req)}/gig/promo-default.jpg`;
+    let savedGig: unknown;
     try {
-      await this.model.findByIdAndUpdate(req.params.id, { announceImageUrl: imageUrl });
+      savedGig = await this.model.findOneAndUpdate(scopedFilter, { announceImageUrl: imageUrl });
     } catch {
       return res.status(500).json({ message: 'Announce image could not be saved' });
+    }
+    if (!savedGig) {
+      return res.status(403).json({ message: 'not authorized for this artist' });
     }
     const captionText = htmlCaptionToText(body.caption);
     // A new address for every announcement, so Meta cannot post a copy it kept from
@@ -261,7 +264,7 @@ class GigController extends ArtistController {
       // A stamp failure must not invite a duplicate post by hiding publish success.
       const at = new Date();
       try {
-        await this.model.findByIdAndUpdate(req.params.id, {
+        await this.model.findOneAndUpdate(scopedFilter, {
           $set: { announcedAt: at }, $push: { announcements: { at, imageUrl } },
         });
       } catch { /* ignore */ }
