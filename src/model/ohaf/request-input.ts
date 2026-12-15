@@ -2,7 +2,9 @@ import type { Listing, NeighborhoodRequest } from './request-schema.js';
 
 type Submission = Pick<NeighborhoodRequest, 'kind' | 'charityName' | 'listing' | 'privateDetails'>;
 
-function only(value: unknown, keys: string[]): value is Record<string, unknown> {
+export const listingFields = ['task', 'generalArea', 'timing', 'volunteersNeeded', 'minimumAge', 'supervision'] as const;
+
+function only(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     && Object.keys(value).every(key => keys.includes(key));
 }
@@ -16,11 +18,10 @@ function integer(value: unknown, minimum: number): boolean {
 }
 
 export function validListing(value: unknown): value is Listing {
-  return only(value, ['task', 'generalArea', 'timing', 'volunteersNeeded', 'minimumAge', 'supervision'])
-    && nonblank(value.task) && nonblank(value.generalArea) && nonblank(value.timing)
-    && integer(value.volunteersNeeded, 1)
-    && (value.minimumAge === undefined || integer(value.minimumAge, 0))
-    && (value.supervision === undefined || nonblank(value.supervision));
+  if (!only(value, listingFields) || !integer(value.volunteersNeeded, 1)) return false;
+  if (![value.task, value.generalArea, value.timing].every(nonblank)) return false;
+  if (value.minimumAge !== undefined && !integer(value.minimumAge, 0)) return false;
+  return value.supervision === undefined || nonblank(value.supervision);
 }
 
 // Reject client-supplied ownership, decisions, capacity counters, dotted keys

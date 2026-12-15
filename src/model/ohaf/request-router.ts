@@ -3,7 +3,7 @@ import { Error as MongoError, isObjectIdOrHexString } from 'mongoose';
 import type { AuthRequest } from '../../auth/authUtils.js';
 import { privateAuth } from '../../auth/private-auth.js';
 import Requests from './request-schema.js';
-import { isSubmission, validListing } from './request-input.js';
+import { isSubmission, listingFields, validListing } from './request-input.js';
 
 const router = express.Router();
 const missing = { message: 'Request not found' };
@@ -52,11 +52,12 @@ router.post('/requests', async (req: AuthRequest, res) => {
 // alone control the approved snapshot, accepted count and completion.
 router.put('/requests/:id', async (req: AuthRequest, res) => {
   const { version, ...body } = req.body ?? {};
-  if (!isSubmission(body) || !Number.isSafeInteger(version)) return res.status(400).json(invalid);
+  if (!isSubmission(body) || !Number.isSafeInteger(version) || version < 1) return res.status(400).json(invalid);
   const record = await Requests.findOne({ _id: req.params.id, ownerId: req.user });
   if (!record) return res.status(404).json(missing);
   if (record.kind !== body.kind) return res.status(400).json(invalid);
   if (record.version !== version || record.completedAt) return res.status(409).json(conflict);
+  record.$where = { ownerId: record.ownerId, version, completedAt: null };
   record.listing = body.listing;
   record.privateDetails = body.privateDetails;
   record.charityName = body.charityName;
@@ -75,8 +76,7 @@ async function opportunities(id?: string) {
     'published.approvedAt': { $type: 'date' },
     'published.version': { $gte: 1 },
     completedAt: null,
-  }).select('acceptedCount published.listing.task published.listing.generalArea published.listing.timing '
-    + 'published.listing.volunteersNeeded published.listing.minimumAge published.listing.supervision').lean();
+  }).select(['acceptedCount', ...listingFields.map(field => `published.listing.${field}`)]).lean();
   return records.flatMap(({ _id, published, acceptedCount }) => {
     const listing = published?.listing;
     if (!validListing(listing) || !Number.isSafeInteger(acceptedCount) || acceptedCount < 0) return [];
@@ -97,7 +97,7 @@ router.get('/opportunities/:id', async (req, res) => {
 
 router.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
   if (error instanceof MongoError.ValidationError) res.status(400).json(invalid);
-  else if (error instanceof MongoError.VersionError) res.status(409).json(conflict);
+  else if (error instanceof MongoError.VersionError || error instanceof MongoError.DocumentNotFoundError) res.status(409).json(conflict);
   else next(error);
 });
 

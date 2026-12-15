@@ -60,7 +60,7 @@ async function approve(id: string) {
 }
 
 describe('Private OHAF requests', () => {
-  it('scopes requests to the posting account, even for music admins and other charity users', async () => {
+  it('scopes requests to the posting account, even for music admins', async () => {
     const leafId = await post();
     const pantryId = await post(charity, pantry);
     for (const [owner, own, other, details] of [
@@ -77,6 +77,25 @@ describe('Private OHAF requests', () => {
         expect((await api.put(path).set(login(actor)).send({ ...details, version: 1 })).status).toBe(404);
       }
     }
+  });
+
+  it('accepts only one concurrent revision of a pantry submission and never promotes either edit', async () => {
+    const id = await post(charity, pantry);
+    await approve(id);
+    const path = `${privatePath}/${id}`;
+    const edits = await Promise.all(['Sunday', 'Monday'].map(timing =>
+      api.put(path).set(login(charity)).send({ ...pantry, listing: { ...pantry.listing, timing }, version: 1 })));
+    expect(edits.map(edit => edit.status).sort()).toEqual([200, 409]);
+    const revised = await api.get(path).set(login(charity));
+    expect(revised.body).toMatchObject({ reviewStatus: 'pending', version: 2 });
+    expect((await api.get(`${publicPath}/${id}`)).body.timing).toBe(pantry.listing.timing);
+  });
+
+  it('never includes storage errors in a public response', async () => {
+    vi.spyOn(Requests, 'find').mockImplementation(() => { throw new Error(leaves.privateDetails.address); });
+    const result = await api.get(publicPath);
+    expect(result.status).toBe(500);
+    expect(result.body).toEqual({ message: 'Request failed' });
   });
 
   it('requires a current account and distinguishes a lookup failure without saving or leaking data', async () => {
