@@ -3,6 +3,8 @@ import crypto from 'node:crypto';
 export const DEFAULT_WEBHOOK_TOLERANCE_SECONDS = 300;
 const DEFAULT_STRIPE_API_BASE = 'https://api.stripe.com/v1';
 const DEFAULT_STRIPE_TIMEOUT_MS = 10_000;
+const STRIPE_PAGE_LIMIT = '100';
+const MAX_PAGINATION_PAGES = 100;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 
 export class StripeWebhookSignatureError extends Error {
@@ -86,6 +88,8 @@ export interface StripePriceRef {
 
 export interface StripeSubscriptionItem {
   price?: StripePriceRef | string | null;
+  current_period_start?: number | null;
+  current_period_end?: number | null;
 }
 
 export interface StripeSubscription {
@@ -109,6 +113,22 @@ export interface StripeInvoiceLine {
   period?: { start?: number | null; end?: number | null } | null;
 }
 
+export interface StripePaymentIntent {
+  id: string;
+  latest_charge?: string | { id: string } | null;
+}
+
+export interface StripeInvoicePayment {
+  id: string;
+  invoice?: string | { id: string } | null;
+  status?: string | null;
+  payment?: {
+    type?: string | null;
+    payment_intent?: string | StripePaymentIntent | null;
+    charge?: string | { id: string } | null;
+  } | null;
+}
+
 export interface StripeInvoice {
   id: string;
   customer?: string | { id: string } | null;
@@ -122,6 +142,7 @@ export interface StripeInvoice {
   period_end?: number | null;
   charge?: string | { id: string } | null;
   payment_intent?: string | { id: string } | null;
+  payments?: { data?: StripeInvoicePayment[] } | null;
   status_transitions?: { paid_at?: number | null } | null;
   lines?: { data?: StripeInvoiceLine[] };
 }
@@ -179,18 +200,28 @@ export interface StripeCheckoutSessionResult {
   url: string;
 }
 
+export interface InvoicePaymentQuery {
+  paymentIntentId?: string | null;
+  chargeId?: string | null;
+}
+
 export interface StripeMembershipClient {
   createCheckoutSession(params: CreateCheckoutSessionParams): Promise<StripeCheckoutSessionResult>;
   listCustomersByEmail(email: string): Promise<StripeCustomer[]>;
   listSubscriptionsByCustomer(customerId: string): Promise<StripeSubscription[]>;
   listInvoicesBySubscription(subscriptionId: string): Promise<StripeInvoice[]>;
+  listInvoicePaymentsByInvoice(invoiceId: string): Promise<StripeInvoicePayment[]>;
+  listInvoicePaymentsByPayment(query: InvoicePaymentQuery): Promise<StripeInvoicePayment[]>;
+  retrieveCustomer(customerId: string): Promise<StripeCustomer>;
   retrieveSubscription(subscriptionId: string): Promise<StripeSubscription>;
   retrieveInvoice(invoiceId: string): Promise<StripeInvoice>;
+  retrievePaymentIntent(paymentIntentId: string): Promise<StripePaymentIntent>;
   retrieveCharge(chargeId: string): Promise<StripeCharge>;
 }
 
 interface StripeListResponse<T> {
   data?: T[];
+  has_more?: boolean;
 }
 
 export function extractStripeId(value: string | { id?: string | null } | null | undefined): string | null {
@@ -211,6 +242,19 @@ export function extractSubscriptionPriceIds(sub: StripeSubscription): string[] {
   return ids;
 }
 
+// Stripe Basil moved current_period_start/end onto SubscriptionItem; prefer the
+// matching price item's period and fall back to legacy top-level fields.
+export function extractSubscriptionItemPeriod(
+  sub: StripeSubscription,
+  priceId: string,
+): { start: number | null; end: number | null } {
+  const items = sub.items?.data ?? [];
+  const matching = items.find((item) => extractStripeId(item.price) === priceId);
+  const start = matching?.current_period_start ?? sub.current_period_start ?? null;
+  const end = matching?.current_period_end ?? sub.current_period_end ?? null;
+  return { start, end };
+}
+
 export function extractInvoiceSubscriptionId(invoice: StripeInvoice): string | null {
   return extractStripeId(invoice.subscription)
     ?? extractStripeId(invoice.parent?.subscription_details?.subscription);
@@ -218,6 +262,33 @@ export function extractInvoiceSubscriptionId(invoice: StripeInvoice): string | n
 
 export function extractInvoiceLinePriceId(line: StripeInvoiceLine): string | null {
   return extractStripeId(line.price) ?? extractStripeId(line.pricing?.price_details?.price);
+}
+
+export function extractInvoicePaymentLinks(payments: readonly StripeInvoicePayment[]): {
+  chargeIds: string[];
+  paymentIntentIds: string[];
+  invoicePaymentIds: string[];
+} {
+  const chargeIds = new Set<string>();
+  const paymentIntentIds = new Set<string>();
+  const invoicePaymentIds = new Set<string>();
+  for (const entry of payments) {
+    if (entry.id) invoicePaymentIds.add(entry.id);
+    const chargeId = extractStripeId(entry.payment?.charge);
+    if (chargeId) chargeIds.add(chargeId);
+    const pi = entry.payment?.payment_intent;
+    const piId = extractStripeId(pi);
+    if (piId) paymentIntentIds.add(piId);
+    if (pi && typeof pi === 'object') {
+      const latestChargeId = extractStripeId(pi.latest_charge);
+      if (latestChargeId) chargeIds.add(latestChargeId);
+    }
+  }
+  return {
+    chargeIds: Array.from(chargeIds),
+    paymentIntentIds: Array.from(paymentIntentIds),
+    invoicePaymentIds: Array.from(invoicePaymentIds),
+  };
 }
 
 async function stripeRequest<T>(
@@ -256,6 +327,40 @@ async function stripeRequest<T>(
   } catch {
     throw new StripeApiError(502, 'Stripe API returned invalid JSON');
   }
+}
+
+async function paginateStripeList<T extends { id: string }>(
+  secretKey: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  path: string,
+  baseParams: Record<string, string>,
+): Promise<T[]> {
+  const all: T[] = [];
+  let startingAfter: string | undefined;
+
+  for (let pageIndex = 0; pageIndex < MAX_PAGINATION_PAGES; pageIndex += 1) {
+    const qs = new URLSearchParams({ ...baseParams, limit: STRIPE_PAGE_LIMIT });
+    if (startingAfter) qs.set('starting_after', startingAfter);
+    // eslint-disable-next-line no-await-in-loop
+    const res = await stripeRequest<StripeListResponse<T>>(
+      secretKey,
+      fetchImpl,
+      timeoutMs,
+      'GET',
+      `${path}?${qs.toString()}`,
+    );
+    const items = Array.isArray(res.data) ? res.data : [];
+    all.push(...items);
+    if (!res.has_more || items.length === 0) return all;
+    const lastId = items[items.length - 1]?.id;
+    if (!lastId || lastId === startingAfter) {
+      throw new StripeApiError(502, 'Stripe pagination cursor did not advance');
+    }
+    startingAfter = lastId;
+  }
+
+  throw new StripeApiError(502, 'Stripe pagination exceeded safety limit');
 }
 
 export function createStripeClient(
@@ -298,40 +403,72 @@ export function createStripeClient(
       return { id: data.id, url: data.url };
     },
 
-    async listCustomersByEmail(email: string): Promise<StripeCustomer[]> {
-      const qs = new URLSearchParams({ email, limit: '20' });
-      const res = await stripeRequest<StripeListResponse<StripeCustomer>>(
-        trimmedKey,
-        fetchImpl,
-        timeoutMs,
-        'GET',
-        `/customers?${qs.toString()}`,
-      );
-      return Array.isArray(res.data) ? res.data : [];
+    listCustomersByEmail(email: string): Promise<StripeCustomer[]> {
+      return paginateStripeList<StripeCustomer>(trimmedKey, fetchImpl, timeoutMs, '/customers', { email });
     },
 
-    async listSubscriptionsByCustomer(customerId: string): Promise<StripeSubscription[]> {
-      const qs = new URLSearchParams({ customer: customerId, status: 'all', limit: '20' });
-      const res = await stripeRequest<StripeListResponse<StripeSubscription>>(
-        trimmedKey,
-        fetchImpl,
-        timeoutMs,
-        'GET',
-        `/subscriptions?${qs.toString()}`,
-      );
-      return Array.isArray(res.data) ? res.data : [];
+    listSubscriptionsByCustomer(customerId: string): Promise<StripeSubscription[]> {
+      return paginateStripeList<StripeSubscription>(trimmedKey, fetchImpl, timeoutMs, '/subscriptions', {
+        customer: customerId,
+        status: 'all',
+      });
     },
 
-    async listInvoicesBySubscription(subscriptionId: string): Promise<StripeInvoice[]> {
-      const qs = new URLSearchParams({ subscription: subscriptionId, limit: '50' });
-      const res = await stripeRequest<StripeListResponse<StripeInvoice>>(
+    listInvoicesBySubscription(subscriptionId: string): Promise<StripeInvoice[]> {
+      return paginateStripeList<StripeInvoice>(trimmedKey, fetchImpl, timeoutMs, '/invoices', {
+        subscription: subscriptionId,
+      });
+    },
+
+    listInvoicePaymentsByInvoice(invoiceId: string): Promise<StripeInvoicePayment[]> {
+      return paginateStripeList<StripeInvoicePayment>(trimmedKey, fetchImpl, timeoutMs, '/invoice_payments', {
+        invoice: invoiceId,
+      });
+    },
+
+    async listInvoicePaymentsByPayment(query: InvoicePaymentQuery): Promise<StripeInvoicePayment[]> {
+      const results: StripeInvoicePayment[] = [];
+      const seen = new Set<string>();
+      const pushUnique = (items: StripeInvoicePayment[]) => {
+        for (const item of items) {
+          if (item.id && !seen.has(item.id)) {
+            seen.add(item.id);
+            results.push(item);
+          }
+        }
+      };
+
+      if (query.paymentIntentId) {
+        const byPi = await paginateStripeList<StripeInvoicePayment>(
+          trimmedKey,
+          fetchImpl,
+          timeoutMs,
+          '/invoice_payments',
+          { 'payment[type]': 'payment_intent', 'payment[payment_intent]': query.paymentIntentId },
+        );
+        pushUnique(byPi);
+      }
+      if (query.chargeId) {
+        const byCharge = await paginateStripeList<StripeInvoicePayment>(
+          trimmedKey,
+          fetchImpl,
+          timeoutMs,
+          '/invoice_payments',
+          { 'payment[type]': 'charge', 'payment[charge]': query.chargeId },
+        );
+        pushUnique(byCharge);
+      }
+      return results;
+    },
+
+    retrieveCustomer(customerId: string): Promise<StripeCustomer> {
+      return stripeRequest<StripeCustomer>(
         trimmedKey,
         fetchImpl,
         timeoutMs,
         'GET',
-        `/invoices?${qs.toString()}`,
+        `/customers/${encodeURIComponent(customerId)}`,
       );
-      return Array.isArray(res.data) ? res.data : [];
     },
 
     retrieveSubscription(subscriptionId: string): Promise<StripeSubscription> {
@@ -351,6 +488,16 @@ export function createStripeClient(
         timeoutMs,
         'GET',
         `/invoices/${encodeURIComponent(invoiceId)}`,
+      );
+    },
+
+    retrievePaymentIntent(paymentIntentId: string): Promise<StripePaymentIntent> {
+      return stripeRequest<StripePaymentIntent>(
+        trimmedKey,
+        fetchImpl,
+        timeoutMs,
+        'GET',
+        `/payment_intents/${encodeURIComponent(paymentIntentId)}`,
       );
     },
 

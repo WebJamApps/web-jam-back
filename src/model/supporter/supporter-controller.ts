@@ -1,6 +1,10 @@
 import type { Request, Response } from 'express';
+import { isObjectIdOrHexString } from 'mongoose';
+import authUtils from '#src/auth/authUtils.js';
+import userModel from '#src/model/user/user-schema.js';
 import { readStaticOrigins } from '#src/lib/cors.js';
 import { reportFailure } from '#src/lib/private-errors.js';
+import { normalizeEmail } from './membership-rules.js';
 import {
   MembershipService,
   readSupporterConfig,
@@ -14,6 +18,7 @@ import {
 } from './stripe-client.js';
 
 const SUBSCRIPTION_ID_RE = /^sub_[A-Za-z0-9_]{4,120}$/;
+const PAGES_DEV_HOST_RE = /(?:^|\.)pages\.dev$/i;
 
 function isValidStripeEvent(value: unknown): value is StripeEvent {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -25,6 +30,55 @@ function isValidStripeEvent(value: unknown): value is StripeEvent {
   if (typeof data !== 'object' || data === null || Array.isArray(data)) return false;
   const obj = (data as Record<string, unknown>).object;
   return typeof obj === 'object' && obj !== null && !Array.isArray(obj);
+}
+
+// Restrict fallback static origins to explicit artist-site entries only,
+// never wildcard Cloudflare Pages hosts.
+function readExplicitArtistOrigins(): string[] {
+  const explicit: string[] = [];
+  for (const raw of readStaticOrigins()) {
+    try {
+      const parsed = new URL(raw);
+      if (PAGES_DEV_HOST_RE.test(parsed.hostname)) continue;
+      explicit.push(parsed.origin);
+    } catch {
+      // Ignore malformed env entries
+    }
+  }
+  return explicit;
+}
+
+type VerifiedCallerOutcome =
+  | { status: 'anonymous' }
+  | { status: 'verified'; email: string }
+  | { status: 'unauthorized' }
+  | { status: 'storage_error' };
+
+async function resolveVerifiedCallerEmail(req: Request): Promise<VerifiedCallerOutcome> {
+  if (!req.headers.authorization && !req.headers.Authorization) {
+    return { status: 'anonymous' };
+  }
+  const sub = authUtils.extractSub(req);
+  if (!sub || !isObjectIdOrHexString(sub)) {
+    return { status: 'unauthorized' };
+  }
+  let user: { email?: string; verifiedEmail?: boolean } | null;
+  try {
+    user = await userModel.findById(sub).select('email verifiedEmail').lean().exec() as {
+      email?: string;
+      verifiedEmail?: boolean;
+    } | null;
+  } catch {
+    return { status: 'storage_error' };
+  }
+  if (!user || user.verifiedEmail === false) {
+    return { status: 'unauthorized' };
+  }
+  const email = normalizeEmail(user.email);
+  if (!email) {
+    return { status: 'unauthorized' };
+  }
+  return { status: 'verified', email };
 }
 
 export interface SupporterControllerDeps {
@@ -46,16 +100,29 @@ export class SupporterController {
   constructor(deps: SupporterControllerDeps = {}) {
     this.service = deps.service ?? new MembershipService();
     this.getConfig = deps.getConfig ?? (() => readSupporterConfig());
-    this.getAllowedOrigins = deps.getAllowedOrigins ?? (() => readStaticOrigins());
+    this.getAllowedOrigins = deps.getAllowedOrigins ?? (() => readExplicitArtistOrigins());
     this.nowFn = deps.now ?? (() => new Date());
   }
 
   async createCheckout(req: Request, res: Response): Promise<void> {
+    const caller = await resolveVerifiedCallerEmail(req);
+    if (caller.status === 'unauthorized') {
+      reportFailure('authentication', 'invalid');
+      res.status(401).json({ message: 'Authentication failed' });
+      return;
+    }
+    if (caller.status === 'storage_error') {
+      reportFailure('authentication', 'storage');
+      res.status(500).json({ message: 'Authentication failed' });
+      return;
+    }
+
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
       const result = await this.service.startMembershipCheckout(
         {
           email: body.email,
+          verifiedEmail: caller.status === 'verified' ? caller.email : null,
           successUrl: body.successUrl,
           cancelUrl: body.cancelUrl,
           idempotencyKey: body.idempotencyKey,
@@ -64,6 +131,10 @@ export class SupporterController {
       );
       if (result.outcome === 'invalid') {
         res.status(400).json({ message: result.message });
+        return;
+      }
+      if (result.outcome === 'forbidden') {
+        res.status(403).json({ message: result.message });
         return;
       }
       if (result.outcome === 'unconfigured') {
@@ -81,7 +152,6 @@ export class SupporterController {
       res.status(201).json({
         sessionId: result.sessionId,
         url: result.url,
-        reusedCustomer: result.reusedCustomer,
       });
     } catch (err) {
       const category = err instanceof StripeApiError ? 'delivery' : 'storage';

@@ -5,8 +5,10 @@ import {
   StripeWebhookSignatureError,
   createStripeClient,
   extractInvoiceLinePriceId,
+  extractInvoicePaymentLinks,
   extractInvoiceSubscriptionId,
   extractStripeId,
+  extractSubscriptionItemPeriod,
   extractSubscriptionPriceIds,
   verifyStripeWebhookSignature,
 } from '#src/model/supporter/stripe-client.js';
@@ -60,7 +62,7 @@ describe('supporter stripe-client', () => {
   });
 
   describe('extract helpers', () => {
-    it('extracts Stripe IDs across string, object, and modern nested invoice shapes', () => {
+    it('extracts Stripe IDs across string, object, Basil item periods, and modern invoice payment shapes', () => {
       expect(extractStripeId('cus_123')).toBe('cus_123');
       expect(extractStripeId({ id: 'cus_456' })).toBe('cus_456');
       expect(extractStripeId(null)).toBeNull();
@@ -72,6 +74,18 @@ describe('supporter stripe-client', () => {
         items: { data: [{ price: 'price_a' }, { price: { id: 'price_b' } }, { price: null }] },
       })).toEqual(['price_a', 'price_b']);
 
+      expect(extractSubscriptionItemPeriod({
+        id: 'sub_basil',
+        customer: 'cus_1',
+        status: 'active',
+        items: {
+          data: [
+            { price: 'price_other', current_period_start: 100, current_period_end: 200 },
+            { price: { id: 'price_target' }, current_period_start: 300, current_period_end: 400 },
+          ],
+        },
+      }, 'price_target')).toEqual({ start: 300, end: 400 });
+
       expect(extractInvoiceSubscriptionId({ id: 'in_1', subscription: 'sub_old' })).toBe('sub_old');
       expect(extractInvoiceSubscriptionId({
         id: 'in_2',
@@ -82,6 +96,23 @@ describe('supporter stripe-client', () => {
       expect(extractInvoiceLinePriceId({
         pricing: { price_details: { price: 'price_new' } },
       })).toBe('price_new');
+
+      expect(extractInvoicePaymentLinks([
+        {
+          id: 'inpay_1',
+          invoice: 'in_1',
+          payment: { type: 'payment_intent', payment_intent: { id: 'pi_1', latest_charge: 'ch_1' } },
+        },
+        {
+          id: 'inpay_2',
+          invoice: 'in_1',
+          payment: { type: 'charge', charge: 'ch_2' },
+        },
+      ])).toEqual({
+        chargeIds: ['ch_1', 'ch_2'],
+        paymentIntentIds: ['pi_1'],
+        invoicePaymentIds: ['inpay_1', 'inpay_2'],
+      });
     });
   });
 
@@ -123,11 +154,45 @@ describe('supporter stripe-client', () => {
       expect(bodyParams.get('metadata[webjam_product]')).toBe('monthly_membership');
     });
 
-    it('lists and retrieves Stripe resources and scrubs errors without leaking API keys', async () => {
+    it('follows Stripe pagination across multiple pages for customers, subscriptions, invoices, and invoice payments', async () => {
+      const fetchMock = vi.fn<typeof fetch>()
+        // Customers page 1 & page 2
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'cus_p1', email: 'fan@example.test' }], has_more: true }))
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'cus_p2', email: 'fan@example.test' }], has_more: false }))
+        // Subscriptions page 1 & page 2
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'sub_p1', customer: 'cus_p2', status: 'canceled' }], has_more: true }))
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'sub_p2', customer: 'cus_p2', status: 'active' }], has_more: false }))
+        // Invoices page 1 & page 2
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'in_p1', status: 'paid' }], has_more: true }))
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'in_p2', status: 'paid' }], has_more: false }))
+        // Invoice payments by invoice page 1 & page 2
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'inpay_1', invoice: 'in_p2' }], has_more: true }))
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'inpay_2', invoice: 'in_p2' }], has_more: false }))
+        // Invoice payments by payment_intent + charge
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'inpay_1', invoice: 'in_p2' }], has_more: false }))
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'inpay_1', invoice: 'in_p2' }, { id: 'inpay_3', invoice: 'in_p3' }], has_more: false }));
+
+      const client = createStripeClient('sk_test_fixture_key', fetchMock, 5000);
+      const customers = await client.listCustomersByEmail('fan@example.test');
+      const subs = await client.listSubscriptionsByCustomer('cus_p2');
+      const invoices = await client.listInvoicesBySubscription('sub_p2');
+      const byInv = await client.listInvoicePaymentsByInvoice('in_p2');
+      const byPay = await client.listInvoicePaymentsByPayment({ paymentIntentId: 'pi_1', chargeId: 'ch_1' });
+
+      expect(customers.map((c) => c.id)).toEqual(['cus_p1', 'cus_p2']);
+      expect(subs.map((s) => s.id)).toEqual(['sub_p1', 'sub_p2']);
+      expect(invoices.map((i) => i.id)).toEqual(['in_p1', 'in_p2']);
+      expect(byInv.map((p) => p.id)).toEqual(['inpay_1', 'inpay_2']);
+      expect(byPay.map((p) => p.id)).toEqual(['inpay_1', 'inpay_3']);
+      expect(String(fetchMock.mock.calls[1][0])).toContain('starting_after=cus_p1');
+      expect(String(fetchMock.mock.calls[3][0])).toContain('starting_after=sub_p1');
+      expect(String(fetchMock.mock.calls[5][0])).toContain('starting_after=in_p1');
+    });
+
+    it('retrieves customers, payment intents, subscriptions, invoices, charges and fails closed on API or cursor errors', async () => {
       const responses = [
-        Response.json({ data: [{ id: 'cus_1', email: 'fan@example.test' }] }, { status: 200 }),
-        Response.json({ data: [{ id: 'sub_1', customer: 'cus_1', status: 'active' }] }, { status: 200 }),
-        Response.json({ data: [{ id: 'in_1', status: 'paid' }] }, { status: 200 }),
+        Response.json({ id: 'cus_1', email: 'fan@example.test' }, { status: 200 }),
+        Response.json({ id: 'pi_1', latest_charge: 'ch_1' }, { status: 200 }),
         Response.json({ id: 'sub_1', customer: 'cus_1', status: 'active' }, { status: 200 }),
         Response.json({ id: 'in_1', status: 'paid' }, { status: 200 }),
         Response.json({ id: 'ch_1', refunded: false }, { status: 200 }),
@@ -140,9 +205,8 @@ describe('supporter stripe-client', () => {
       });
 
       const client = createStripeClient('sk_test_fixture_key', fetchMock, 5000);
-      expect(await client.listCustomersByEmail('fan@example.test')).toHaveLength(1);
-      expect(await client.listSubscriptionsByCustomer('cus_1')).toHaveLength(1);
-      expect(await client.listInvoicesBySubscription('sub_1')).toHaveLength(1);
+      expect((await client.retrieveCustomer('cus_1')).id).toBe('cus_1');
+      expect((await client.retrievePaymentIntent('pi_1')).latest_charge).toBe('ch_1');
       expect((await client.retrieveSubscription('sub_1')).id).toBe('sub_1');
       expect((await client.retrieveInvoice('in_1')).id).toBe('in_1');
       expect((await client.retrieveCharge('ch_1')).id).toBe('ch_1');
@@ -151,30 +215,22 @@ describe('supporter stripe-client', () => {
         .mockResolvedValueOnce(new Response('secret sk_test_fixture_key error', { status: 404 }))
         .mockRejectedValueOnce(new Error('network boom sk_test_fixture_key'))
         .mockResolvedValueOnce(new Response('not-json', { status: 200 }))
-        .mockResolvedValueOnce(Response.json({ id: 'cs_missing_url' }, { status: 200 }));
+        .mockResolvedValueOnce(Response.json({ id: 'cs_missing_url' }, { status: 200 }))
+        // Stalled pagination cursor
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'cus_stuck' }], has_more: true }))
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'cus_stuck' }], has_more: true }));
 
       const errClient = createStripeClient('sk_test_fixture_key', failingFetch, 5000);
-      await expect(errClient.retrieveSubscription('sub_missing')).rejects.toMatchObject({
-        name: 'StripeApiError',
-        status: 404,
-      });
-      await expect(errClient.retrieveInvoice('in_net')).rejects.toMatchObject({
-        name: 'StripeApiError',
-        status: 502,
-      });
-      await expect(errClient.retrieveCharge('ch_badjson')).rejects.toMatchObject({
-        name: 'StripeApiError',
-        status: 502,
-      });
+      await expect(errClient.retrieveSubscription('sub_missing')).rejects.toMatchObject({ name: 'StripeApiError', status: 404 });
+      await expect(errClient.retrieveInvoice('in_net')).rejects.toMatchObject({ name: 'StripeApiError', status: 502 });
+      await expect(errClient.retrieveCharge('ch_badjson')).rejects.toMatchObject({ name: 'StripeApiError', status: 502 });
       await expect(errClient.createCheckoutSession({
         priceId: 'price_1',
         successUrl: 'http://localhost:7878/s',
         cancelUrl: 'http://localhost:7878/c',
         customerEmail: 'fan@example.test',
-      })).rejects.toMatchObject({
-        name: 'StripeApiError',
-        status: 502,
-      });
+      })).rejects.toMatchObject({ name: 'StripeApiError', status: 502 });
+      await expect(errClient.listCustomersByEmail('stuck@example.test')).rejects.toMatchObject({ name: 'StripeApiError', status: 502 });
     });
   });
 });

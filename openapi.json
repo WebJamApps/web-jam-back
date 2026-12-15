@@ -7984,8 +7984,13 @@
         ],
         "operationId": "createSupporterCheckout",
         "summary": "Start monthly supporter checkout",
-        "description": "Public. Creates a Stripe Checkout Session for the single fixed monthly membership price (STRIPE_SUPPORTER_PRICE_ID, quantity 1). Checks local membership records and Stripe customers by email before creating a session to prevent duplicate active memberships and reuses an existing Stripe customer when available.",
-        "security": [],
+        "description": "Public or authenticated. Creates a Stripe Checkout Session for the single fixed monthly membership price (STRIPE_SUPPORTER_PRICE_ID, quantity 1) using a required signup idempotencyKey and explicit artist-site return URLs. Customer lookup, overlapping/recoverable subscription detection (409), and prior membership customer reuse run only when a verified bearer token proves ownership of the email; unverified requests never bind an existing Stripe customer or disclose membership status.",
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -8008,7 +8013,20 @@
             }
           },
           "400": {
-            "description": "Invalid redirect URL origin or invalid email address.",
+            "description": "Missing or invalid idempotencyKey, redirect URL origin, or email address.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "description": "Provided email does not match the signed-in account.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8018,7 +8036,7 @@
             }
           },
           "409": {
-            "description": "An active monthly membership already exists for this email.",
+            "description": "An active or recoverable monthly membership already exists for the verified signed-in account.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8026,6 +8044,9 @@
                 }
               }
             }
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
           },
           "502": {
             "description": "Stripe or storage failure while creating checkout.",
@@ -12853,28 +12874,31 @@
         "type": "object",
         "required": [
           "successUrl",
-          "cancelUrl"
+          "cancelUrl",
+          "idempotencyKey"
         ],
         "properties": {
           "email": {
             "type": "string",
             "format": "email",
-            "description": "Optional supporter email used for duplicate checks and customer reuse."
+            "description": "Optional supporter email (used only to prefill Checkout on unverified calls; must match the signed-in account when authenticated)."
           },
           "successUrl": {
             "type": "string",
             "format": "uri",
-            "description": "Allowed-origin return URL after Stripe Checkout succeeds."
+            "description": "Explicit artist-site return URL after Stripe Checkout succeeds."
           },
           "cancelUrl": {
             "type": "string",
             "format": "uri",
-            "description": "Allowed-origin return URL if Stripe Checkout is canceled."
+            "description": "Explicit artist-site return URL if Stripe Checkout is canceled."
           },
           "idempotencyKey": {
             "type": "string",
+            "minLength": 1,
             "maxLength": 128,
-            "description": "Optional idempotency key for duplicate submission safety."
+            "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+            "description": "Required stable signup attempt identifier sent to Stripe as Idempotency-Key."
           }
         }
       },
@@ -12882,8 +12906,7 @@
         "type": "object",
         "required": [
           "sessionId",
-          "url",
-          "reusedCustomer"
+          "url"
         ],
         "properties": {
           "sessionId": {
@@ -12892,9 +12915,6 @@
           "url": {
             "type": "string",
             "format": "uri"
-          },
-          "reusedCustomer": {
-            "type": "boolean"
           }
         }
       },

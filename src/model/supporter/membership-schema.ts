@@ -25,6 +25,9 @@ export interface ConfirmedInvoiceRecord {
   paidAt: Date;
   chargeId?: string | null;
   paymentIntentId?: string | null;
+  chargeIds?: string[];
+  paymentIntentIds?: string[];
+  invoicePaymentIds?: string[];
   refundedAmount: number;
   refundedAt?: Date | null;
   fullyRefunded: boolean;
@@ -48,7 +51,10 @@ export interface MusicMembershipRecord {
   paymentMethodUpdatedAt?: Date | null;
   lastEventCreated: number;
   lastEventId?: string | null;
+  lastCustomerEventCreated: number;
+  lastCustomerEventId?: string | null;
   lastReconciledAt?: Date | null;
+  docVersion: number;
   checkoutSessionIds: string[];
   processedEventIds: string[];
   confirmedInvoices: ConfirmedInvoiceRecord[];
@@ -65,6 +71,9 @@ const confirmedInvoiceSchema = new mongoose.Schema<ConfirmedInvoiceRecord>({
   paidAt: { type: Date, required: true },
   chargeId: { type: String, default: null },
   paymentIntentId: { type: String, default: null },
+  chargeIds: { type: [String], default: [] },
+  paymentIntentIds: { type: [String], default: [] },
+  invoicePaymentIds: { type: [String], default: [] },
   refundedAmount: { type: Number, default: 0, min: 0 },
   refundedAt: { type: Date, default: null },
   fullyRefunded: { type: Boolean, default: false },
@@ -87,7 +96,10 @@ const musicMembershipSchema = new mongoose.Schema<MusicMembershipRecord>({
   paymentMethodUpdatedAt: { type: Date, default: null },
   lastEventCreated: { type: Number, default: 0 },
   lastEventId: { type: String, default: null },
+  lastCustomerEventCreated: { type: Number, default: 0 },
+  lastCustomerEventId: { type: String, default: null },
   lastReconciledAt: { type: Date, default: null },
+  docVersion: { type: Number, default: 0 },
   checkoutSessionIds: { type: [String], default: [] },
   processedEventIds: { type: [String], default: [] },
   confirmedInvoices: { type: [confirmedInvoiceSchema], default: [] },
@@ -99,6 +111,8 @@ const musicMembershipSchema = new mongoose.Schema<MusicMembershipRecord>({
 musicMembershipSchema.index({ 'confirmedInvoices.invoiceId': 1 });
 musicMembershipSchema.index({ 'confirmedInvoices.chargeId': 1 });
 musicMembershipSchema.index({ 'confirmedInvoices.paymentIntentId': 1 });
+musicMembershipSchema.index({ 'confirmedInvoices.chargeIds': 1 });
+musicMembershipSchema.index({ 'confirmedInvoices.paymentIntentIds': 1 });
 
 export type MusicMembershipModel = mongoose.Model<MusicMembershipRecord>;
 

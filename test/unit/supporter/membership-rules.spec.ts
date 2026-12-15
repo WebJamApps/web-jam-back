@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import {
   effectivePaidThrough,
+  findCoveringPaidInvoice,
   hasCurrentPaidMembership,
+  isOverlappingSubscriptionStatus,
   isSafePortalUrl,
   isSafeRedirectUrl,
   matchesMembershipPrice,
@@ -46,7 +48,10 @@ function makeMembership(overrides: Partial<MusicMembershipRecord> = {}): MusicMe
     paymentMethodUpdatedAt: null,
     lastEventCreated: 1767225600,
     lastEventId: 'evt_fixture_1',
+    lastCustomerEventCreated: 0,
+    lastCustomerEventId: null,
     lastReconciledAt: null,
+    docVersion: 0,
     checkoutSessionIds: ['cs_fixture_1'],
     processedEventIds: ['evt_fixture_1'],
     confirmedInvoices: [makeInvoice()],
@@ -62,11 +67,20 @@ describe('supporter membership rules', () => {
     expect(normalizeEmail(null)).toBeNull();
   });
 
-  it('normalizes known Stripe statuses and falls back for unknown ones', () => {
+  it('normalizes known Stripe statuses, classifies overlapping statuses, and falls back for unknown ones', () => {
     expect(normalizeMembershipStatus('active')).toBe('active');
     expect(normalizeMembershipStatus('past_due')).toBe('past_due');
     expect(normalizeMembershipStatus('unknown_status', 'incomplete')).toBe('incomplete');
     expect(normalizeMembershipStatus(42)).toBe('incomplete');
+
+    expect(isOverlappingSubscriptionStatus('active')).toBe(true);
+    expect(isOverlappingSubscriptionStatus('trialing')).toBe(true);
+    expect(isOverlappingSubscriptionStatus('past_due')).toBe(true);
+    expect(isOverlappingSubscriptionStatus('unpaid')).toBe(true);
+    expect(isOverlappingSubscriptionStatus('paused')).toBe(true);
+    expect(isOverlappingSubscriptionStatus('incomplete')).toBe(true);
+    expect(isOverlappingSubscriptionStatus('canceled')).toBe(false);
+    expect(isOverlappingSubscriptionStatus('incomplete_expired')).toBe(false);
   });
 
   it('matches only the configured membership price ID', () => {
@@ -75,10 +89,14 @@ describe('supporter membership rules', () => {
     expect(matchesMembershipPrice(['price_monthly'], '   ')).toBe(false);
   });
 
-  it('allows redirect URLs only on allowed origins and rejects credentials or other protocols', () => {
-    const allowed = ['http://localhost:7878', 'https://joshuamariasherman.example'];
+  it('allows redirect URLs only on explicit artist-site origins and rejects unrelated Pages or tenant origins', () => {
+    const allowed = ['http://localhost:7878', 'https://joshandmariamusic.com'];
     expect(isSafeRedirectUrl('http://localhost:7878/support?done=1', allowed)).toBe('http://localhost:7878/support?done=1');
-    expect(isSafeRedirectUrl('https://timshermanmusic.com/thanks', allowed)).toBe('https://timshermanmusic.com/thanks');
+    expect(isSafeRedirectUrl('https://joshandmariamusic.com/thanks', allowed)).toBe('https://joshandmariamusic.com/thanks');
+    // Unrelated Cloudflare Pages projects and other tenants must be rejected.
+    expect(isSafeRedirectUrl('https://unrelated-tenant.pages.dev/support', allowed)).toBeNull();
+    expect(isSafeRedirectUrl('https://preview.other-app.pages.dev/ok', allowed)).toBeNull();
+    expect(isSafeRedirectUrl('https://timshermanmusic.com/thanks', allowed)).toBeNull();
     expect(isSafeRedirectUrl('https://evil.example/steal', allowed)).toBeNull();
     expect(isSafeRedirectUrl('javascript:alert(1)', allowed)).toBeNull();
     expect(isSafeRedirectUrl('http://user:pass@localhost:7878/support', allowed)).toBeNull();
@@ -101,6 +119,7 @@ describe('supporter membership rules', () => {
     });
     const febRefunded = makeInvoice({
       invoiceId: 'in_2',
+      periodStart: new Date('2026-02-01T00:00:00.000Z'),
       periodEnd: new Date('2026-03-01T00:00:00.000Z'),
       fullyRefunded: true,
       refundedAmount: 500,
@@ -108,34 +127,57 @@ describe('supporter membership rules', () => {
     const marZero = makeInvoice({
       invoiceId: 'in_3',
       amountPaid: 0,
+      periodStart: new Date('2026-03-01T00:00:00.000Z'),
       periodEnd: new Date('2026-04-01T00:00:00.000Z'),
     });
     expect(effectivePaidThrough([jan, febRefunded, marZero])?.toISOString()).toBe('2026-02-01T00:00:00.000Z');
     expect(effectivePaidThrough([febRefunded, marZero])).toBeNull();
   });
 
+  it('requires a qualifying invoice covering periodStart <= now < periodEnd (no access in refunded gaps)', () => {
+    const refundedJan = makeInvoice({
+      invoiceId: 'in_jan_refunded',
+      periodStart: new Date('2026-01-01T00:00:00.000Z'),
+      periodEnd: new Date('2026-02-01T00:00:00.000Z'),
+      fullyRefunded: true,
+      refundedAmount: 500,
+    });
+    const prepaidFeb = makeInvoice({
+      invoiceId: 'in_feb_prepaid',
+      periodStart: new Date('2026-02-01T00:00:00.000Z'),
+      periodEnd: new Date('2026-03-01T00:00:00.000Z'),
+    });
+    const membership = makeMembership({ confirmedInvoices: [refundedJan, prepaidFeb] });
+
+    // During refunded January gap -> NOT current even though February is prepaid.
+    expect(findCoveringPaidInvoice([refundedJan, prepaidFeb], new Date('2026-01-15T12:00:00.000Z'))).toBeNull();
+    expect(hasCurrentPaidMembership(membership, new Date('2026-01-15T12:00:00.000Z'))).toBe(false);
+    // 1ms before periodStart -> NOT current.
+    expect(hasCurrentPaidMembership(membership, new Date('2026-01-31T23:59:59.999Z'))).toBe(false);
+    // Exact periodStart boundary (inclusive) -> current.
+    expect(hasCurrentPaidMembership(membership, new Date('2026-02-01T00:00:00.000Z'))).toBe(true);
+    // Mid-February -> current.
+    expect(hasCurrentPaidMembership(membership, new Date('2026-02-15T12:00:00.000Z'))).toBe(true);
+    // 1ms before periodEnd -> current.
+    expect(hasCurrentPaidMembership(membership, new Date('2026-02-28T23:59:59.999Z'))).toBe(true);
+    // Exact periodEnd boundary (exclusive) -> NOT current.
+    expect(hasCurrentPaidMembership(membership, new Date('2026-03-01T00:00:00.000Z'))).toBe(false);
+  });
+
   it('evaluates hasCurrentPaidMembership across active, cancel-at-period-end, ended, past_due, and refunded states', () => {
     const midJan = new Date('2026-01-15T12:00:00.000Z');
     const febExact = new Date('2026-02-01T00:00:00.000Z');
 
-    // Active with confirmed paid invoice covering now
     expect(hasCurrentPaidMembership(makeMembership(), midJan)).toBe(true);
-    // Active with cancelAtPeriodEnd remains eligible until periodEnd, then expires
     expect(hasCurrentPaidMembership(makeMembership({ cancelAtPeriodEnd: true }), midJan)).toBe(true);
     expect(hasCurrentPaidMembership(makeMembership({ cancelAtPeriodEnd: true }), febExact)).toBe(false);
-    // No confirmed invoice (checkout return alone) grants no membership
     expect(hasCurrentPaidMembership(makeMembership({ confirmedInvoices: [] }), midJan)).toBe(false);
-    // Immediate cancellation revokes immediately even before periodEnd
     expect(hasCurrentPaidMembership(makeMembership({ status: 'canceled', endedAt: midJan }), midJan)).toBe(false);
-    // Future endedAt does not revoke early, past endedAt does
     expect(hasCurrentPaidMembership(makeMembership({ endedAt: new Date('2026-01-10T00:00:00.000Z') }), midJan)).toBe(false);
-    // Unpaid/incomplete/paused are never eligible
     expect(hasCurrentPaidMembership(makeMembership({ status: 'unpaid' }), midJan)).toBe(false);
     expect(hasCurrentPaidMembership(makeMembership({ status: 'incomplete' }), midJan)).toBe(false);
     expect(hasCurrentPaidMembership(makeMembership({ status: 'paused' }), midJan)).toBe(false);
-    // Past due with expired period is not eligible
     expect(hasCurrentPaidMembership(makeMembership({ status: 'past_due' }), febExact)).toBe(false);
-    // Full refund revokes immediately
     expect(hasCurrentPaidMembership(
       makeMembership({ confirmedInvoices: [makeInvoice({ fullyRefunded: true, refundedAmount: 500 })] }),
       midJan,

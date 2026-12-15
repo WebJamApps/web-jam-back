@@ -1,5 +1,4 @@
 import { isValidEmail } from '#src/lib/email.js';
-import { isAllowedOrigin } from '#src/lib/cors.js';
 import {
   MEMBERSHIP_STATUSES,
   type ConfirmedInvoiceRecord,
@@ -10,6 +9,14 @@ import {
 export const MEMBERSHIP_CURRENCY = 'usd';
 
 const ELIGIBLE_STATUSES = new Set<MembershipStatus>(['active', 'trialing', 'past_due']);
+const OVERLAPPING_SUBSCRIPTION_STATUSES = new Set<MembershipStatus>([
+  'active',
+  'trialing',
+  'past_due',
+  'unpaid',
+  'paused',
+  'incomplete',
+]);
 const STATUS_SET = new Set<string>(MEMBERSHIP_STATUSES);
 
 export function normalizeEmail(value: unknown): string | null {
@@ -25,13 +32,33 @@ export function normalizeMembershipStatus(value: unknown, fallback: MembershipSt
   return fallback;
 }
 
+export function isOverlappingSubscriptionStatus(status: MembershipStatus): boolean {
+  return OVERLAPPING_SUBSCRIPTION_STATUSES.has(status);
+}
+
 export function matchesMembershipPrice(priceIds: readonly string[], expectedPriceId: string): boolean {
   const expected = expectedPriceId.trim();
   if (!expected) return false;
   return priceIds.some((id) => id === expected);
 }
 
-export function isSafeRedirectUrl(raw: unknown, allowedOrigins: string[]): string | null {
+function parseHttpOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  return parsed.origin;
+}
+
+// Checkout return URLs must match an explicit artist-site origin (never wildcard
+// `*.pages.dev` or unrelated tenant origins from the general CORS helper).
+export function isSafeRedirectUrl(raw: unknown, allowedOrigins: readonly string[]): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -43,7 +70,10 @@ export function isSafeRedirectUrl(raw: unknown, allowedOrigins: string[]): strin
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
   if (parsed.username || parsed.password) return null;
-  if (!isAllowedOrigin(parsed.origin, allowedOrigins, false)) return null;
+  const explicitOrigins = new Set(
+    allowedOrigins.map(parseHttpOrigin).filter((origin): origin is string => Boolean(origin)),
+  );
+  if (!explicitOrigins.has(parsed.origin)) return null;
   return parsed.toString();
 }
 
@@ -75,6 +105,27 @@ export function effectivePaidThrough(invoices: readonly ConfirmedInvoiceRecord[]
   return latest;
 }
 
+export function findCoveringPaidInvoice(
+  invoices: readonly ConfirmedInvoiceRecord[],
+  now: Date = new Date(),
+): ConfirmedInvoiceRecord | null {
+  const nowMs = now.getTime();
+  let best: ConfirmedInvoiceRecord | null = null;
+  let bestEndMs = -1;
+  for (const invoice of invoices) {
+    if (invoice.fullyRefunded || invoice.amountPaid <= 0) continue;
+    const start = invoice.periodStart instanceof Date ? invoice.periodStart : new Date(invoice.periodStart);
+    const end = invoice.periodEnd instanceof Date ? invoice.periodEnd : new Date(invoice.periodEnd);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) continue;
+    if (end.getTime() <= start.getTime()) continue;
+    if (start.getTime() <= nowMs && nowMs < end.getTime() && end.getTime() > bestEndMs) {
+      best = invoice;
+      bestEndMs = end.getTime();
+    }
+  }
+  return best;
+}
+
 export function hasCurrentPaidMembership(
   membership: Pick<MusicMembershipRecord, 'status' | 'endedAt' | 'confirmedInvoices'>,
   now: Date = new Date(),
@@ -84,9 +135,7 @@ export function hasCurrentPaidMembership(
     const ended = membership.endedAt instanceof Date ? membership.endedAt : new Date(membership.endedAt);
     if (!Number.isNaN(ended.getTime()) && ended.getTime() <= now.getTime()) return false;
   }
-  const paidThrough = effectivePaidThrough(membership.confirmedInvoices ?? []);
-  if (!paidThrough) return false;
-  return paidThrough.getTime() > now.getTime();
+  return findCoveringPaidInvoice(membership.confirmedInvoices ?? [], now) !== null;
 }
 
 export interface MembershipSummary {

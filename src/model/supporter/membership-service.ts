@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import musicMembershipModel, {
   type ConfirmedInvoiceRecord,
   type MembershipStatus,
@@ -9,6 +8,7 @@ import {
   MEMBERSHIP_CURRENCY,
   effectivePaidThrough,
   hasCurrentPaidMembership,
+  isOverlappingSubscriptionStatus,
   isSafePortalUrl,
   isSafeRedirectUrl,
   matchesMembershipPrice,
@@ -18,10 +18,13 @@ import {
   type MembershipSummary,
 } from './membership-rules.js';
 import {
+  StripeApiError,
   createStripeClient,
   extractInvoiceLinePriceId,
+  extractInvoicePaymentLinks,
   extractInvoiceSubscriptionId,
   extractStripeId,
+  extractSubscriptionItemPeriod,
   extractSubscriptionPriceIds,
   type StripeCharge,
   type StripeCheckoutSession,
@@ -33,7 +36,7 @@ import {
 } from './stripe-client.js';
 
 const MAX_PROCESSED_EVENTS = 500;
-const CHECKOUT_BUCKET_MS = 5 * 60 * 1000;
+const MAX_VERSION_RETRIES = 8;
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export interface SupporterConfig {
@@ -41,6 +44,23 @@ export interface SupporterConfig {
   stripeWebhookSecret: string;
   membershipPriceId: string;
   portalUrl: string;
+  returnOrigins: string[];
+}
+
+function parseExplicitReturnOrigins(raw: string | undefined): string[] {
+  if (!raw || !raw.trim()) return [];
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map((v) => v.trim());
+      }
+    } catch {
+      return [];
+    }
+  }
+  return trimmed.split(',').map((entry) => entry.trim()).filter(Boolean);
 }
 
 export function readSupporterConfig(env: NodeJS.ProcessEnv = process.env): SupporterConfig {
@@ -49,6 +69,7 @@ export function readSupporterConfig(env: NodeJS.ProcessEnv = process.env): Suppo
     stripeWebhookSecret: (env.STRIPE_WEBHOOK_SECRET ?? '').trim(),
     membershipPriceId: (env.STRIPE_SUPPORTER_PRICE_ID ?? '').trim(),
     portalUrl: (env.STRIPE_SUPPORTER_PORTAL_URL ?? '').trim(),
+    returnOrigins: parseExplicitReturnOrigins(env.STRIPE_SUPPORTER_RETURN_ORIGINS),
   };
 }
 
@@ -61,6 +82,7 @@ export interface MembershipServiceDeps {
 
 export interface CheckoutInput {
   email?: unknown;
+  verifiedEmail?: string | null;
   successUrl?: unknown;
   cancelUrl?: unknown;
   idempotencyKey?: unknown;
@@ -68,9 +90,10 @@ export interface CheckoutInput {
 
 export type CheckoutResult =
   | { outcome: 'invalid'; message: string }
+  | { outcome: 'forbidden'; message: string }
   | { outcome: 'unconfigured'; message: string }
   | { outcome: 'already_active'; message: string; manageUrl: string | null }
-  | { outcome: 'created'; sessionId: string; url: string; reusedCustomer: boolean };
+  | { outcome: 'created'; sessionId: string; url: string };
 
 export interface WebhookProcessResult {
   handled: boolean;
@@ -99,6 +122,10 @@ function isDuplicateKeyError(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: number }).code === 11000;
 }
 
+function isNotFoundStripeError(err: unknown): boolean {
+  return err instanceof StripeApiError && err.status === 404;
+}
+
 function extractCustomerEmail(customer: StripeSubscription['customer']): string | null {
   if (customer && typeof customer === 'object') {
     return normalizeEmail(customer.email);
@@ -110,6 +137,17 @@ function appendBounded(list: readonly string[], item: string, maxItems: number):
   if (!item || list.includes(item)) return [...list];
   const next = [...list, item];
   return next.length > maxItems ? next.slice(next.length - maxItems) : next;
+}
+
+function mergeUniqueStrings(...lists: (readonly string[] | undefined)[]): string[] {
+  const set = new Set<string>();
+  for (const list of lists) {
+    if (!list) continue;
+    for (const item of list) {
+      if (item && item.trim()) set.add(item.trim());
+    }
+  }
+  return Array.from(set);
 }
 
 function extractMatchingInvoicePeriod(
@@ -136,6 +174,13 @@ function buildConfirmedInvoice(
   if (currency !== MEMBERSHIP_CURRENCY || amountPaid <= 0) return null;
   const period = extractMatchingInvoicePeriod(invoice, priceId);
   if (!period) return null;
+
+  const inlineLinks = extractInvoicePaymentLinks(invoice.payments?.data ?? []);
+  const legacyCharge = extractStripeId(invoice.charge);
+  const legacyPi = extractStripeId(invoice.payment_intent);
+  const chargeIds = mergeUniqueStrings(legacyCharge ? [legacyCharge] : [], inlineLinks.chargeIds);
+  const paymentIntentIds = mergeUniqueStrings(legacyPi ? [legacyPi] : [], inlineLinks.paymentIntentIds);
+
   return {
     invoiceId: invoice.id,
     amountPaid,
@@ -143,32 +188,142 @@ function buildConfirmedInvoice(
     periodStart: period.periodStart,
     periodEnd: period.periodEnd,
     paidAt: unixToDate(invoice.status_transitions?.paid_at) ?? fallbackPaidAt,
-    chargeId: extractStripeId(invoice.charge),
-    paymentIntentId: extractStripeId(invoice.payment_intent),
+    chargeId: chargeIds[0] ?? null,
+    paymentIntentId: paymentIntentIds[0] ?? null,
+    chargeIds,
+    paymentIntentIds,
+    invoicePaymentIds: inlineLinks.invoicePaymentIds,
     refundedAmount: 0,
     refundedAt: null,
     fullyRefunded: false,
   };
 }
 
-function deriveCheckoutIdempotencyKey(
-  explicitKey: unknown,
-  email: string | null,
-  successUrl: string,
-  cancelUrl: string,
-  now: Date,
-): string | undefined {
-  if (typeof explicitKey === 'string' && IDEMPOTENCY_KEY_RE.test(explicitKey.trim())) {
-    return `membership-checkout:${explicitKey.trim()}`;
+function mergeConfirmedInvoice(
+  existingInvoices: readonly ConfirmedInvoiceRecord[],
+  incoming: ConfirmedInvoiceRecord,
+): { inserted: boolean; invoices: ConfirmedInvoiceRecord[] } {
+  const invoices = existingInvoices.map((inv) => ({
+    ...inv,
+    chargeIds: [...(inv.chargeIds ?? [])],
+    paymentIntentIds: [...(inv.paymentIntentIds ?? [])],
+    invoicePaymentIds: [...(inv.invoicePaymentIds ?? [])],
+  }));
+  const existing = invoices.find((inv) => inv.invoiceId === incoming.invoiceId);
+  if (!existing) {
+    invoices.push({
+      ...incoming,
+      chargeIds: [...(incoming.chargeIds ?? [])],
+      paymentIntentIds: [...(incoming.paymentIntentIds ?? [])],
+      invoicePaymentIds: [...(incoming.invoicePaymentIds ?? [])],
+    });
+    return { inserted: true, invoices };
   }
-  if (!email) return undefined;
-  const bucket = Math.floor(now.getTime() / CHECKOUT_BUCKET_MS);
-  const hash = crypto
-    .createHash('sha256')
-    .update(`${email}|${successUrl}|${cancelUrl}|${bucket}`)
-    .digest('hex')
-    .slice(0, 32);
-  return `membership-checkout:${hash}`;
+
+  const chargeIds = mergeUniqueStrings(
+    existing.chargeId ? [existing.chargeId] : [],
+    existing.chargeIds,
+    incoming.chargeId ? [incoming.chargeId] : [],
+    incoming.chargeIds,
+  );
+  const paymentIntentIds = mergeUniqueStrings(
+    existing.paymentIntentId ? [existing.paymentIntentId] : [],
+    existing.paymentIntentIds,
+    incoming.paymentIntentId ? [incoming.paymentIntentId] : [],
+    incoming.paymentIntentIds,
+  );
+  const invoicePaymentIds = mergeUniqueStrings(existing.invoicePaymentIds, incoming.invoicePaymentIds);
+  existing.chargeIds = chargeIds;
+  existing.paymentIntentIds = paymentIntentIds;
+  existing.invoicePaymentIds = invoicePaymentIds;
+  existing.chargeId ??= chargeIds[0] ?? null;
+  existing.paymentIntentId ??= paymentIntentIds[0] ?? null;
+  existing.refundedAmount = Math.max(existing.refundedAmount ?? 0, incoming.refundedAmount ?? 0);
+  if (incoming.refundedAt && !existing.refundedAt) existing.refundedAt = incoming.refundedAt;
+  if (incoming.fullyRefunded || existing.refundedAmount >= existing.amountPaid) {
+    existing.fullyRefunded = true;
+  }
+  return { inserted: false, invoices };
+}
+
+function invoiceMatchesCharge(
+  inv: ConfirmedInvoiceRecord,
+  chargeId: string,
+  paymentIntentId: string | null,
+  invoiceIds: ReadonlySet<string>,
+): boolean {
+  if (chargeId && (inv.chargeId === chargeId || (inv.chargeIds ?? []).includes(chargeId))) return true;
+  if (paymentIntentId && (inv.paymentIntentId === paymentIntentId || (inv.paymentIntentIds ?? []).includes(paymentIntentId))) {
+    return true;
+  }
+  return invoiceIds.has(inv.invoiceId);
+}
+
+function applyChargeRefundToInvoices(
+  existingInvoices: readonly ConfirmedInvoiceRecord[],
+  charge: StripeCharge,
+  eventDate: Date,
+  extraInvoiceIds: readonly string[] = [],
+): { matched: boolean; invoices: ConfirmedInvoiceRecord[] } {
+  const chargeId = charge.id;
+  const paymentIntentId = extractStripeId(charge.payment_intent);
+  const legacyInvoiceId = extractStripeId(charge.invoice);
+  const invoiceIdSet = new Set<string>(extraInvoiceIds.filter(Boolean));
+  if (legacyInvoiceId) invoiceIdSet.add(legacyInvoiceId);
+
+  const invoices = existingInvoices.map((inv) => ({
+    ...inv,
+    chargeIds: [...(inv.chargeIds ?? [])],
+    paymentIntentIds: [...(inv.paymentIntentIds ?? [])],
+    invoicePaymentIds: [...(inv.invoicePaymentIds ?? [])],
+  }));
+
+  let matched = false;
+  for (const target of invoices) {
+    if (!invoiceMatchesCharge(target, chargeId, paymentIntentId, invoiceIdSet)) continue;
+    matched = true;
+    const amountRefunded = typeof charge.amount_refunded === 'number' && charge.amount_refunded >= 0
+      ? charge.amount_refunded
+      : (charge.refunded ? target.amountPaid : 0);
+    target.refundedAmount = Math.max(target.refundedAmount ?? 0, amountRefunded);
+    if (target.refundedAmount > 0 || charge.refunded) {
+      target.refundedAt ??= eventDate;
+    }
+    if (charge.refunded === true || target.refundedAmount >= target.amountPaid) {
+      target.fullyRefunded = true;
+    }
+    target.chargeIds = mergeUniqueStrings(target.chargeId ? [target.chargeId] : [], target.chargeIds, [chargeId]);
+    target.chargeId ??= chargeId;
+    if (paymentIntentId) {
+      target.paymentIntentIds = mergeUniqueStrings(
+        target.paymentIntentId ? [target.paymentIntentId] : [],
+        target.paymentIntentIds,
+        [paymentIntentId],
+      );
+      target.paymentIntentId ??= paymentIntentId;
+    }
+  }
+  return { matched, invoices };
+}
+
+function applyCustomerFieldsToPatch(
+  doc: MusicMembershipRecord,
+  customer: StripeCustomer,
+  eventDate: Date,
+  updateSet: Record<string, unknown>,
+): void {
+  const email = normalizeEmail(customer.email);
+  if (email && email !== doc.email) {
+    updateSet.email = email;
+  }
+  if (customer.invoice_settings && Object.prototype.hasOwnProperty.call(customer.invoice_settings, 'default_payment_method')) {
+    const nextPm = extractStripeId(customer.invoice_settings.default_payment_method);
+    const currentPm = doc.defaultPaymentMethodId ?? null;
+    if (nextPm !== currentPm) {
+      updateSet.defaultPaymentMethodId = nextPm;
+      updateSet.paymentMethodUpdatedAt = eventDate;
+    }
+  }
 }
 
 export class MembershipService {
@@ -220,6 +375,8 @@ export class MembershipService {
       status: initialStatus,
       cancelAtPeriodEnd: false,
       lastEventCreated: 0,
+      lastCustomerEventCreated: 0,
+      docVersion: 0,
       checkoutSessionIds: [],
       processedEventIds: [],
       confirmedInvoices: [],
@@ -241,75 +398,66 @@ export class MembershipService {
     }
   }
 
-  private async recordConfirmedInvoiceAtomic(
+  // Optimistic-concurrency conditional update loop: re-reads on version conflict
+  // so concurrent webhooks (e.g. renewal + prior-month refund) never clobber
+  // each other's invoices, processedEventIds, or derived state.
+  private async updateMembershipVersioned<T>(
     subscriptionId: string,
-    invoiceRecord: ConfirmedInvoiceRecord,
-  ): Promise<{ inserted: boolean; doc: MusicMembershipRecord }> {
-    const insertedDoc = await this.model.findOneAndUpdate(
-      {
-        stripeSubscriptionId: subscriptionId,
-        'confirmedInvoices.invoiceId': { $ne: invoiceRecord.invoiceId },
-      },
-      { $push: { confirmedInvoices: invoiceRecord } },
-      { returnDocument: 'after', lean: true },
-    ).exec();
+    mutator: (doc: MusicMembershipRecord) => { patch: Record<string, unknown>; result: T } | null,
+  ): Promise<{ applied: boolean; doc: MusicMembershipRecord | null; result?: T }> {
+    for (let attempt = 0; attempt < MAX_VERSION_RETRIES; attempt += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const current = await this.model.findOne({ stripeSubscriptionId: subscriptionId }).lean().exec() as MusicMembershipRecord | null;
+      if (!current) return { applied: false, doc: null };
 
-    if (insertedDoc) {
-      return { inserted: true, doc: insertedDoc as MusicMembershipRecord };
+      const decision = mutator(current);
+      if (!decision) return { applied: false, doc: current };
+
+      const currentVersion = typeof current.docVersion === 'number' ? current.docVersion : 0;
+      const versionMatch = currentVersion === 0
+        ? { $or: [{ docVersion: 0 }, { docVersion: { $exists: false } }] }
+        : { docVersion: currentVersion };
+
+      // eslint-disable-next-line no-await-in-loop
+      const updated = await this.model.findOneAndUpdate(
+        { stripeSubscriptionId: subscriptionId, ...versionMatch },
+        { $set: { ...decision.patch, docVersion: currentVersion + 1 } },
+        { returnDocument: 'after', lean: true },
+      ).exec() as MusicMembershipRecord | null;
+
+      if (updated) {
+        return { applied: true, doc: updated, result: decision.result };
+      }
     }
-
-    const existing = await this.model.findOne({ stripeSubscriptionId: subscriptionId }).lean().exec();
-    if (!existing) throw new Error('Membership record disappeared during invoice update');
-    return { inserted: false, doc: existing as MusicMembershipRecord };
+    throw new Error('Membership concurrent write conflict');
   }
 
-  private async applyChargeRefundToDoc(
-    doc: MusicMembershipRecord,
-    charge: StripeCharge,
-    eventDate: Date,
-    eventId?: string,
-  ): Promise<MusicMembershipRecord | null> {
-    const chargeId = charge.id;
-    const paymentIntentId = extractStripeId(charge.payment_intent);
-    const invoiceId = extractStripeId(charge.invoice);
-    const invoices = (doc.confirmedInvoices ?? []).map((inv) => ({ ...inv }));
-    const target = invoices.find((inv) => (
-      (chargeId && inv.chargeId === chargeId)
-      || (paymentIntentId && inv.paymentIntentId === paymentIntentId)
-      || (invoiceId && inv.invoiceId === invoiceId)
-    ));
-    if (!target) return null;
-
-    const amountRefunded = typeof charge.amount_refunded === 'number' && charge.amount_refunded >= 0
-      ? charge.amount_refunded
-      : (charge.refunded ? target.amountPaid : 0);
-    target.refundedAmount = Math.max(target.refundedAmount ?? 0, amountRefunded);
-    if (target.refundedAmount > 0 || charge.refunded) {
-      target.refundedAt ??= eventDate;
-    }
-    if (charge.refunded === true || target.refundedAmount >= target.amountPaid) {
-      target.fullyRefunded = true;
-    }
-    if (!target.chargeId && chargeId) target.chargeId = chargeId;
-    if (!target.paymentIntentId && paymentIntentId) target.paymentIntentId = paymentIntentId;
-
-    const paidThrough = effectivePaidThrough(invoices);
-    const processedEventIds = eventId
-      ? appendBounded(doc.processedEventIds ?? [], eventId, MAX_PROCESSED_EVENTS)
-      : (doc.processedEventIds ?? []);
-
-    const updated = await this.model.findOneAndUpdate(
-      { stripeSubscriptionId: doc.stripeSubscriptionId },
-      {
-        $set: {
-          confirmedInvoices: invoices,
-          currentPeriodEnd: paidThrough,
-          processedEventIds,
-        },
-      },
-      { returnDocument: 'after', lean: true },
-    ).exec();
-    return (updated as MusicMembershipRecord | null) ?? doc;
+  private async enrichInvoicePaymentLinks(
+    confirmed: ConfirmedInvoiceRecord,
+    client: StripeMembershipClient | null,
+  ): Promise<ConfirmedInvoiceRecord> {
+    if (!client) return confirmed;
+    const payments = await client.listInvoicePaymentsByInvoice(confirmed.invoiceId);
+    const extracted = extractInvoicePaymentLinks(payments);
+    const chargeIds = mergeUniqueStrings(
+      confirmed.chargeId ? [confirmed.chargeId] : [],
+      confirmed.chargeIds,
+      extracted.chargeIds,
+    );
+    const paymentIntentIds = mergeUniqueStrings(
+      confirmed.paymentIntentId ? [confirmed.paymentIntentId] : [],
+      confirmed.paymentIntentIds,
+      extracted.paymentIntentIds,
+    );
+    const invoicePaymentIds = mergeUniqueStrings(confirmed.invoicePaymentIds, extracted.invoicePaymentIds);
+    return {
+      ...confirmed,
+      chargeId: chargeIds[0] ?? null,
+      paymentIntentId: paymentIntentIds[0] ?? null,
+      chargeIds,
+      paymentIntentIds,
+      invoicePaymentIds,
+    };
   }
 
   async resolvePortalUrl(): Promise<{ ok: true; url: string } | { ok: false; message: string }> {
@@ -320,7 +468,7 @@ export class MembershipService {
     return { ok: true, url: safeUrl };
   }
 
-  async startMembershipCheckout(input: CheckoutInput, allowedOrigins: string[]): Promise<CheckoutResult> {
+  async startMembershipCheckout(input: CheckoutInput, allowedOrigins: readonly string[]): Promise<CheckoutResult> {
     const config = this.getConfig();
     if (!config.membershipPriceId) {
       return { outcome: 'unconfigured', message: 'Membership checkout is not configured' };
@@ -330,79 +478,96 @@ export class MembershipService {
       return { outcome: 'unconfigured', message: 'Membership checkout is not configured' };
     }
 
-    const successUrl = isSafeRedirectUrl(input.successUrl, allowedOrigins);
-    const cancelUrl = isSafeRedirectUrl(input.cancelUrl, allowedOrigins);
+    const effectiveOrigins = config.returnOrigins.length > 0 ? config.returnOrigins : allowedOrigins;
+    const successUrl = isSafeRedirectUrl(input.successUrl, effectiveOrigins);
+    const cancelUrl = isSafeRedirectUrl(input.cancelUrl, effectiveOrigins);
     if (!successUrl || !cancelUrl) {
-      return { outcome: 'invalid', message: 'Valid successUrl and cancelUrl on an allowed origin are required' };
+      return { outcome: 'invalid', message: 'Valid successUrl and cancelUrl on an allowed artist-site origin are required' };
     }
 
-    let email: string | null = null;
+    const rawIdempotencyKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
+    if (!rawIdempotencyKey || !IDEMPOTENCY_KEY_RE.test(rawIdempotencyKey)) {
+      return { outcome: 'invalid', message: 'A valid idempotencyKey is required' };
+    }
+
+    let providedEmail: string | null = null;
     if (input.email !== undefined && input.email !== null && String(input.email).trim() !== '') {
-      email = normalizeEmail(input.email);
-      if (!email) {
+      providedEmail = normalizeEmail(input.email);
+      if (!providedEmail) {
         return { outcome: 'invalid', message: 'A valid email address is required when email is provided' };
       }
+    }
+
+    const verifiedEmail = normalizeEmail(input.verifiedEmail);
+    if (verifiedEmail && providedEmail && providedEmail !== verifiedEmail) {
+      return { outcome: 'forbidden', message: 'Email does not match the verified signed-in account' };
     }
 
     const now = this.nowFn();
     const manageUrl = isSafePortalUrl(config.portalUrl);
     let reusedCustomerId: string | undefined;
 
-    if (email) {
-      const localDocs = await this.model.find({ email }).lean().exec();
-      if (localDocs.some((doc) => hasCurrentPaidMembership(doc as MusicMembershipRecord, now))) {
+    // Customer lookup, overlapping-subscription detection, and customer reuse
+    // run ONLY when the caller proved ownership of the email address.
+    if (verifiedEmail) {
+      const localDocs = await this.model.find({ email: verifiedEmail }).lean().exec() as MusicMembershipRecord[];
+      if (localDocs.some((doc) => hasCurrentPaidMembership(doc, now) || isOverlappingSubscriptionStatus(doc.status))) {
         return {
           outcome: 'already_active',
-          message: 'An active monthly membership already exists for this email. Use the portal to manage it.',
+          message: 'An active or recoverable monthly membership already exists for your account. Use the portal to manage it.',
           manageUrl,
         };
       }
 
-      const customers = await client.listCustomersByEmail(email);
+      const customers = await client.listCustomersByEmail(verifiedEmail);
       const sortedCustomers = [...customers].sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
+      const priorMembershipCustomerIds: string[] = [];
+
       for (const customer of sortedCustomers) {
         // eslint-disable-next-line no-await-in-loop
         const subs = await client.listSubscriptionsByCustomer(customer.id);
+        let customerHadMembershipSub = false;
         for (const sub of subs) {
           if (!matchesMembershipPrice(extractSubscriptionPriceIds(sub), config.membershipPriceId)) continue;
+          customerHadMembershipSub = true;
           // eslint-disable-next-line no-await-in-loop
-          const reconciled = await this.reconcileSubscriptionRecord(sub, { fallbackEmail: email, now });
-          const activeInStripe = sub.status === 'active' || sub.status === 'trialing';
-          if (reconciled && (hasCurrentPaidMembership(reconciled, now) || activeInStripe)) {
+          const reconciled = await this.reconcileSubscriptionRecord(sub, { fallbackEmail: verifiedEmail, now });
+          const subStatus = normalizeMembershipStatus(sub.status);
+          if (
+            isOverlappingSubscriptionStatus(subStatus)
+            || (reconciled && (hasCurrentPaidMembership(reconciled, now) || isOverlappingSubscriptionStatus(reconciled.status)))
+          ) {
             return {
               outcome: 'already_active',
-              message: 'An active monthly membership already exists for this email. Use the portal to manage it.',
+              message: 'An active or recoverable monthly membership already exists for your account. Use the portal to manage it.',
               manageUrl,
             };
           }
         }
+        if (customerHadMembershipSub) {
+          priorMembershipCustomerIds.push(customer.id);
+        }
       }
-      if (sortedCustomers.length > 0) {
-        reusedCustomerId = sortedCustomers[0].id;
+
+      if (priorMembershipCustomerIds.length > 0) {
+        reusedCustomerId = priorMembershipCustomerIds[0];
       }
     }
 
-    const idempotencyKey = deriveCheckoutIdempotencyKey(
-      input.idempotencyKey,
-      email,
-      successUrl,
-      cancelUrl,
-      now,
-    );
+    const customerEmail = reusedCustomerId ? undefined : (verifiedEmail ?? providedEmail ?? undefined);
     const session = await client.createCheckoutSession({
       priceId: config.membershipPriceId,
       successUrl,
       cancelUrl,
       customerId: reusedCustomerId,
-      customerEmail: reusedCustomerId ? undefined : (email ?? undefined),
-      idempotencyKey,
+      customerEmail,
+      idempotencyKey: `membership-checkout:${rawIdempotencyKey}`,
     });
 
     return {
       outcome: 'created',
       sessionId: session.id,
       url: session.url,
-      reusedCustomer: Boolean(reusedCustomerId),
     };
   }
 
@@ -451,20 +616,22 @@ export class MembershipService {
     }
 
     const email = normalizeEmail(session.customer_details?.email) ?? normalizeEmail(session.customer_email);
-    const doc = await this.ensureRecord(subscriptionId, customerId, priceId, email, 'incomplete');
-    if (doc.processedEventIds.includes(event.id)) {
-      return { handled: true, outcome: 'duplicate-event', subscriptionId };
-    }
+    await this.ensureRecord(subscriptionId, customerId, priceId, email, 'incomplete');
 
-    const updateFields: Record<string, unknown> = {
-      checkoutSessionIds: appendBounded(doc.checkoutSessionIds ?? [], session.id, 50),
-      processedEventIds: appendBounded(doc.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS),
-    };
-    if (email && !doc.email) updateFields.email = email;
-    if (!doc.stripeCustomerId) updateFields.stripeCustomerId = customerId;
+    const updated = await this.updateMembershipVersioned<'applied' | 'duplicate-event'>(subscriptionId, (doc) => {
+      if (doc.processedEventIds.includes(event.id)) {
+        return null;
+      }
+      const patch: Record<string, unknown> = {
+        checkoutSessionIds: appendBounded(doc.checkoutSessionIds ?? [], session.id, 50),
+        processedEventIds: appendBounded(doc.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS),
+      };
+      if (email && !doc.email) patch.email = email;
+      if (!doc.stripeCustomerId) patch.stripeCustomerId = customerId;
+      return { patch, result: 'applied' };
+    });
 
-    await this.model.updateOne({ stripeSubscriptionId: subscriptionId }, { $set: updateFields }).exec();
-    return { handled: true, outcome: 'applied', subscriptionId };
+    return { handled: true, outcome: updated.applied ? 'applied' : 'duplicate-event', subscriptionId };
   }
 
   private async handleInvoicePaid(event: StripeEvent, priceId: string): Promise<WebhookProcessResult> {
@@ -474,55 +641,92 @@ export class MembershipService {
     if (!subscriptionId || !customerId) return { handled: false, outcome: 'ignored' };
 
     const eventDate = unixToDate(event.created) ?? this.nowFn();
-    const confirmed = buildConfirmedInvoice(invoice, priceId, eventDate);
-    if (!confirmed) return { handled: false, outcome: 'ignored' };
+    const rawConfirmed = buildConfirmedInvoice(invoice, priceId, eventDate);
+    if (!rawConfirmed) return { handled: false, outcome: 'ignored' };
 
-    const email = normalizeEmail(invoice.customer_email);
-    const existing = await this.ensureRecord(subscriptionId, customerId, priceId, email, 'incomplete');
-    if (existing.processedEventIds.includes(event.id)) {
+    const client = this.stripe();
+    let liveSub: StripeSubscription | null = null;
+    if (client) {
+      try {
+        liveSub = await client.retrieveSubscription(subscriptionId);
+      } catch (err) {
+        if (isNotFoundStripeError(err)) return { handled: false, outcome: 'ignored' };
+        throw err;
+      }
+      if (!matchesMembershipPrice(extractSubscriptionPriceIds(liveSub), priceId)) {
+        return { handled: false, outcome: 'ignored' };
+      }
+    }
+
+    const confirmed = await this.enrichInvoicePaymentLinks(rawConfirmed, client);
+    const email = normalizeEmail(invoice.customer_email) ?? (liveSub ? extractCustomerEmail(liveSub.customer) : null);
+    await this.ensureRecord(
+      subscriptionId,
+      customerId,
+      priceId,
+      email,
+      liveSub ? normalizeMembershipStatus(liveSub.status) : 'incomplete',
+    );
+
+    const updated = await this.updateMembershipVersioned<'applied' | 'duplicate-invoice'>(subscriptionId, (doc) => {
+      if (doc.processedEventIds.includes(event.id)) {
+        return null;
+      }
+
+      const { inserted, invoices } = mergeConfirmedInvoice(doc.confirmedInvoices ?? [], confirmed);
+      const paidThrough = effectivePaidThrough(invoices);
+      const processedEventIds = appendBounded(doc.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS);
+
+      const patch: Record<string, unknown> = {
+        confirmedInvoices: invoices,
+        currentPeriodEnd: paidThrough,
+        processedEventIds,
+      };
+      if (email && !doc.email) patch.email = email;
+
+      if (liveSub) {
+        const subStatus = normalizeMembershipStatus(liveSub.status, doc.status);
+        const itemPeriod = extractSubscriptionItemPeriod(liveSub, priceId);
+        patch.status = subStatus;
+        patch.cancelAtPeriodEnd = Boolean(liveSub.cancel_at_period_end);
+        patch.canceledAt = unixToDate(liveSub.canceled_at) ?? doc.canceledAt ?? null;
+        patch.endedAt = unixToDate(liveSub.ended_at) ?? doc.endedAt ?? null;
+        patch.currentPeriodStart = unixToDate(itemPeriod.start) ?? doc.currentPeriodStart ?? confirmed.periodStart;
+        patch.lastEventCreated = Math.max(doc.lastEventCreated ?? 0, event.created);
+        patch.lastEventId = event.id;
+        if (subStatus === 'active') {
+          patch.paymentFailedAt = null;
+          patch.lastFailureInvoiceId = null;
+        }
+        return { patch, result: inserted ? 'applied' : 'duplicate-invoice' };
+      }
+
+      // Offline path (no Stripe client): never erase a newer failure or promote
+      // status on duplicate/stale/older-invoice arrivals.
+      const isStale = doc.lastEventCreated > 0 && event.created < doc.lastEventCreated;
+      const unresolvedLaterFailure = Boolean(doc.lastFailureInvoiceId && doc.lastFailureInvoiceId !== confirmed.invoiceId);
+      const isTerminal = doc.status === 'canceled' || doc.status === 'unpaid';
+
+      if (inserted && !isStale && !unresolvedLaterFailure && !isTerminal) {
+        const nextStart = !doc.currentPeriodStart
+          || confirmed.periodStart.getTime() > new Date(doc.currentPeriodStart).getTime()
+          ? confirmed.periodStart
+          : doc.currentPeriodStart;
+        patch.status = 'active';
+        patch.currentPeriodStart = nextStart;
+        patch.paymentFailedAt = null;
+        patch.lastFailureInvoiceId = null;
+        patch.lastEventCreated = Math.max(doc.lastEventCreated ?? 0, event.created);
+        patch.lastEventId = event.id;
+      }
+
+      return { patch, result: inserted ? 'applied' : 'duplicate-invoice' };
+    });
+
+    if (!updated.applied) {
       return { handled: true, outcome: 'duplicate-event', subscriptionId };
     }
-
-    const { inserted, doc: afterPush } = await this.recordConfirmedInvoiceAtomic(subscriptionId, confirmed);
-    const paidThrough = effectivePaidThrough(afterPush.confirmedInvoices);
-    const isStale = existing.lastEventCreated > 0 && event.created < existing.lastEventCreated;
-
-    if (isStale) {
-      if (this.stripe()) {
-        await this.reconcileSubscription(subscriptionId, { eventId: event.id });
-        return { handled: true, outcome: 'reconciled', subscriptionId };
-      }
-      const staleSet: Record<string, unknown> = {
-        currentPeriodEnd: paidThrough,
-        processedEventIds: appendBounded(afterPush.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS),
-      };
-      if (email && !afterPush.email) staleSet.email = email;
-      await this.model.updateOne({ stripeSubscriptionId: subscriptionId }, { $set: staleSet }).exec();
-      return { handled: true, outcome: inserted ? 'applied' : 'duplicate-invoice', subscriptionId };
-    }
-
-    const nextStatus: MembershipStatus = existing.status === 'canceled' && existing.endedAt
-      ? existing.status
-      : 'active';
-    const nextStart = !afterPush.currentPeriodStart
-      || confirmed.periodStart.getTime() > new Date(afterPush.currentPeriodStart).getTime()
-      ? confirmed.periodStart
-      : afterPush.currentPeriodStart;
-
-    const updateSet: Record<string, unknown> = {
-      status: nextStatus,
-      currentPeriodStart: nextStart,
-      currentPeriodEnd: paidThrough,
-      paymentFailedAt: null,
-      lastFailureInvoiceId: null,
-      processedEventIds: appendBounded(afterPush.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS),
-      lastEventCreated: Math.max(afterPush.lastEventCreated ?? 0, event.created),
-      lastEventId: event.id,
-    };
-    if (email && !afterPush.email) updateSet.email = email;
-
-    await this.model.updateOne({ stripeSubscriptionId: subscriptionId }, { $set: updateSet }).exec();
-    return { handled: true, outcome: inserted ? 'applied' : 'duplicate-invoice', subscriptionId };
+    return { handled: true, outcome: updated.result ?? 'applied', subscriptionId };
   }
 
   private async handleInvoicePaymentFailed(event: StripeEvent, priceId: string): Promise<WebhookProcessResult> {
@@ -544,35 +748,34 @@ export class MembershipService {
       return { handled: true, outcome: 'duplicate-event', subscriptionId };
     }
 
-    if (existing.lastEventCreated > 0 && event.created < existing.lastEventCreated) {
-      if (this.stripe()) {
-        await this.reconcileSubscription(subscriptionId, { eventId: event.id });
-        return { handled: true, outcome: 'reconciled', subscriptionId };
-      }
-      await this.model.updateOne(
-        { stripeSubscriptionId: subscriptionId },
-        { $set: { processedEventIds: appendBounded(existing.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS) } },
-      ).exec();
-      return { handled: true, outcome: 'applied', subscriptionId };
+    if (existing.lastEventCreated > 0 && event.created < existing.lastEventCreated && this.stripe()) {
+      await this.reconcileSubscription(subscriptionId, { eventId: event.id });
+      return { handled: true, outcome: 'reconciled', subscriptionId };
     }
 
     const eventDate = unixToDate(event.created) ?? this.nowFn();
-    const nextStatus: MembershipStatus = existing.status === 'canceled' || existing.status === 'unpaid'
-      ? existing.status
-      : 'past_due';
+    const updated = await this.updateMembershipVersioned<'applied'>(subscriptionId, (doc) => {
+      if (doc.processedEventIds.includes(event.id)) return null;
+      const processedEventIds = appendBounded(doc.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS);
+      if (doc.lastEventCreated > 0 && event.created < doc.lastEventCreated) {
+        return { patch: { processedEventIds }, result: 'applied' };
+      }
+      const nextStatus: MembershipStatus = doc.status === 'canceled' || doc.status === 'unpaid'
+        ? doc.status
+        : 'past_due';
+      const patch: Record<string, unknown> = {
+        status: nextStatus,
+        paymentFailedAt: eventDate,
+        lastFailureInvoiceId: invoice.id,
+        processedEventIds,
+        lastEventCreated: Math.max(doc.lastEventCreated ?? 0, event.created),
+        lastEventId: event.id,
+      };
+      if (email && !doc.email) patch.email = email;
+      return { patch, result: 'applied' };
+    });
 
-    const updateSet: Record<string, unknown> = {
-      status: nextStatus,
-      paymentFailedAt: eventDate,
-      lastFailureInvoiceId: invoice.id,
-      processedEventIds: appendBounded(existing.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS),
-      lastEventCreated: Math.max(existing.lastEventCreated ?? 0, event.created),
-      lastEventId: event.id,
-    };
-    if (email && !existing.email) updateSet.email = email;
-
-    await this.model.updateOne({ stripeSubscriptionId: subscriptionId }, { $set: updateSet }).exec();
-    return { handled: true, outcome: 'applied', subscriptionId };
+    return { handled: true, outcome: updated.applied ? 'applied' : 'duplicate-event', subscriptionId };
   }
 
   private async handleSubscriptionUpdated(event: StripeEvent, priceId: string): Promise<WebhookProcessResult> {
@@ -589,43 +792,46 @@ export class MembershipService {
       return { handled: true, outcome: 'duplicate-event', subscriptionId: sub.id };
     }
 
-    if (existing.lastEventCreated > 0 && event.created < existing.lastEventCreated) {
-      if (this.stripe()) {
-        await this.reconcileSubscription(sub.id, { eventId: event.id });
-        return { handled: true, outcome: 'reconciled', subscriptionId: sub.id };
-      }
-      await this.model.updateOne(
-        { stripeSubscriptionId: sub.id },
-        { $set: { processedEventIds: appendBounded(existing.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS) } },
-      ).exec();
-      return { handled: true, outcome: 'applied', subscriptionId: sub.id };
+    if (existing.lastEventCreated > 0 && event.created < existing.lastEventCreated && this.stripe()) {
+      await this.reconcileSubscription(sub.id, { eventId: event.id });
+      return { handled: true, outcome: 'reconciled', subscriptionId: sub.id };
     }
 
     const eventDate = unixToDate(event.created) ?? this.nowFn();
     const paymentMethodId = extractStripeId(sub.default_payment_method);
-    const paymentMethodChanged = Boolean(paymentMethodId && paymentMethodId !== existing.defaultPaymentMethodId);
-    const nextStatus = normalizeMembershipStatus(sub.status, existing.status);
+    const itemPeriod = extractSubscriptionItemPeriod(sub, priceId);
 
-    const updateSet: Record<string, unknown> = {
-      stripeCustomerId: customerId,
-      status: nextStatus,
-      cancelAtPeriodEnd: Boolean(sub.cancel_at_period_end),
-      canceledAt: unixToDate(sub.canceled_at) ?? existing.canceledAt ?? null,
-      endedAt: unixToDate(sub.ended_at) ?? existing.endedAt ?? null,
-      processedEventIds: appendBounded(existing.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS),
-      lastEventCreated: Math.max(existing.lastEventCreated ?? 0, event.created),
-      lastEventId: event.id,
-    };
-    if (email) updateSet.email = email;
-    if (paymentMethodId) updateSet.defaultPaymentMethodId = paymentMethodId;
-    if (paymentMethodChanged) updateSet.paymentMethodUpdatedAt = eventDate;
-    if (nextStatus === 'active') {
-      updateSet.paymentFailedAt = null;
-      updateSet.lastFailureInvoiceId = null;
-    }
+    const updated = await this.updateMembershipVersioned<'applied'>(sub.id, (doc) => {
+      if (doc.processedEventIds.includes(event.id)) return null;
+      const processedEventIds = appendBounded(doc.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS);
+      if (doc.lastEventCreated > 0 && event.created < doc.lastEventCreated) {
+        return { patch: { processedEventIds }, result: 'applied' };
+      }
 
-    await this.model.updateOne({ stripeSubscriptionId: sub.id }, { $set: updateSet }).exec();
-    return { handled: true, outcome: 'applied', subscriptionId: sub.id };
+      const paymentMethodChanged = Boolean(paymentMethodId && paymentMethodId !== doc.defaultPaymentMethodId);
+      const nextStatus = normalizeMembershipStatus(sub.status, doc.status);
+      const patch: Record<string, unknown> = {
+        stripeCustomerId: customerId,
+        status: nextStatus,
+        cancelAtPeriodEnd: Boolean(sub.cancel_at_period_end),
+        currentPeriodStart: unixToDate(itemPeriod.start) ?? doc.currentPeriodStart ?? null,
+        canceledAt: unixToDate(sub.canceled_at) ?? doc.canceledAt ?? null,
+        endedAt: unixToDate(sub.ended_at) ?? doc.endedAt ?? null,
+        processedEventIds,
+        lastEventCreated: Math.max(doc.lastEventCreated ?? 0, event.created),
+        lastEventId: event.id,
+      };
+      if (email) patch.email = email;
+      if (paymentMethodId) patch.defaultPaymentMethodId = paymentMethodId;
+      if (paymentMethodChanged) patch.paymentMethodUpdatedAt = eventDate;
+      if (nextStatus === 'active') {
+        patch.paymentFailedAt = null;
+        patch.lastFailureInvoiceId = null;
+      }
+      return { patch, result: 'applied' };
+    });
+
+    return { handled: true, outcome: updated.applied ? 'applied' : 'duplicate-event', subscriptionId: sub.id };
   }
 
   private async handleSubscriptionDeleted(event: StripeEvent, priceId: string): Promise<WebhookProcessResult> {
@@ -640,61 +846,121 @@ export class MembershipService {
     }
 
     const email = extractCustomerEmail(sub.customer);
-    const existing = existingLookup
-      ? (existingLookup as MusicMembershipRecord)
-      : await this.ensureRecord(sub.id, customerId, priceId, email, 'canceled');
-    if (existing.processedEventIds.includes(event.id)) {
-      return { handled: true, outcome: 'duplicate-event', subscriptionId: sub.id };
+    if (!existingLookup) {
+      await this.ensureRecord(sub.id, customerId, priceId, email, 'canceled');
     }
 
     const eventDate = unixToDate(event.created) ?? this.nowFn();
-    const updateSet: Record<string, unknown> = {
-      status: 'canceled',
-      cancelAtPeriodEnd: false,
-      canceledAt: unixToDate(sub.canceled_at) ?? existing.canceledAt ?? eventDate,
-      endedAt: unixToDate(sub.ended_at) ?? eventDate,
-      processedEventIds: appendBounded(existing.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS),
-      lastEventCreated: Math.max(existing.lastEventCreated ?? 0, event.created),
-      lastEventId: event.id,
-    };
-    if (email && !existing.email) updateSet.email = email;
+    const updated = await this.updateMembershipVersioned<'applied'>(sub.id, (doc) => {
+      if (doc.processedEventIds.includes(event.id)) return null;
+      const patch: Record<string, unknown> = {
+        status: 'canceled',
+        cancelAtPeriodEnd: false,
+        canceledAt: unixToDate(sub.canceled_at) ?? doc.canceledAt ?? eventDate,
+        endedAt: unixToDate(sub.ended_at) ?? eventDate,
+        processedEventIds: appendBounded(doc.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS),
+        lastEventCreated: Math.max(doc.lastEventCreated ?? 0, event.created),
+        lastEventId: event.id,
+      };
+      if (email && !doc.email) patch.email = email;
+      return { patch, result: 'applied' };
+    });
 
-    await this.model.updateOne({ stripeSubscriptionId: sub.id }, { $set: updateSet }).exec();
-    return { handled: true, outcome: 'applied', subscriptionId: sub.id };
+    return { handled: true, outcome: updated.applied ? 'applied' : 'duplicate-event', subscriptionId: sub.id };
+  }
+
+  private async resolveInvoiceIdsForCharge(
+    charge: StripeCharge,
+    client: StripeMembershipClient,
+  ): Promise<string[]> {
+    const ids = new Set<string>();
+    const legacyInvoiceId = extractStripeId(charge.invoice);
+    if (legacyInvoiceId) ids.add(legacyInvoiceId);
+
+    const paymentIntentId = extractStripeId(charge.payment_intent);
+    const payments = await client.listInvoicePaymentsByPayment({
+      paymentIntentId,
+      chargeId: charge.id,
+    });
+    for (const payment of payments) {
+      const invId = extractStripeId(payment.invoice);
+      if (invId) ids.add(invId);
+    }
+    return Array.from(ids);
   }
 
   private async handleChargeRefunded(event: StripeEvent): Promise<WebhookProcessResult> {
     const charge = event.data.object as unknown as StripeCharge;
     if (!charge.id) return { handled: false, outcome: 'ignored' };
 
-    const orFilters: Record<string, unknown>[] = [{ 'confirmedInvoices.chargeId': charge.id }];
     const paymentIntentId = extractStripeId(charge.payment_intent);
-    const invoiceId = extractStripeId(charge.invoice);
-    if (paymentIntentId) orFilters.push({ 'confirmedInvoices.paymentIntentId': paymentIntentId });
-    if (invoiceId) orFilters.push({ 'confirmedInvoices.invoiceId': invoiceId });
+    const legacyInvoiceId = extractStripeId(charge.invoice);
+    const orFilters: Record<string, unknown>[] = [
+      { 'confirmedInvoices.chargeId': charge.id },
+      { 'confirmedInvoices.chargeIds': charge.id },
+    ];
+    if (paymentIntentId) {
+      orFilters.push(
+        { 'confirmedInvoices.paymentIntentId': paymentIntentId },
+        { 'confirmedInvoices.paymentIntentIds': paymentIntentId },
+      );
+    }
+    if (legacyInvoiceId) orFilters.push({ 'confirmedInvoices.invoiceId': legacyInvoiceId });
 
     const doc = await this.model.findOne({ $or: orFilters }).lean().exec() as MusicMembershipRecord | null;
+    const eventDate = unixToDate(event.created) ?? this.nowFn();
+
     if (!doc) {
-      if (invoiceId && this.stripe()) {
-        const client = this.stripe();
-        const invoice = await client?.retrieveInvoice(invoiceId).catch(() => null);
-        const subId = invoice ? extractInvoiceSubscriptionId(invoice) : null;
-        if (subId) {
-          const reconciled = await this.reconcileSubscription(subId, { eventId: event.id });
-          if (reconciled.matched) {
-            return { handled: true, outcome: 'reconciled', subscriptionId: subId };
-          }
+      const client = this.stripe();
+      if (!client) return { handled: false, outcome: 'ignored' };
+      const invoiceIds = await this.resolveInvoiceIdsForCharge(charge, client);
+      for (const invoiceId of invoiceIds) {
+        let invoice: StripeInvoice;
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          invoice = await client.retrieveInvoice(invoiceId);
+        } catch (err) {
+          if (isNotFoundStripeError(err)) continue;
+          throw err;
+        }
+        const subId = extractInvoiceSubscriptionId(invoice);
+        if (!subId) continue;
+        // eslint-disable-next-line no-await-in-loop
+        const reconciled = await this.reconcileSubscription(subId, {
+          eventId: event.id,
+          refundedCharge: charge,
+          matchedInvoiceIds: [invoiceId],
+        });
+        if (reconciled.matched) {
+          return { handled: true, outcome: 'reconciled', subscriptionId: subId };
         }
       }
       return { handled: false, outcome: 'ignored' };
     }
-    if (doc.processedEventIds.includes(event.id)) {
+
+    const updated = await this.updateMembershipVersioned<'applied' | 'ignored'>(doc.stripeSubscriptionId, (latest) => {
+      if (latest.processedEventIds.includes(event.id)) return null;
+      const { matched, invoices } = applyChargeRefundToInvoices(latest.confirmedInvoices ?? [], charge, eventDate);
+      if (!matched) {
+        return {
+          patch: { processedEventIds: appendBounded(latest.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS) },
+          result: 'ignored',
+        };
+      }
+      return {
+        patch: {
+          confirmedInvoices: invoices,
+          currentPeriodEnd: effectivePaidThrough(invoices),
+          processedEventIds: appendBounded(latest.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS),
+        },
+        result: 'applied',
+      };
+    });
+
+    if (!updated.applied) {
       return { handled: true, outcome: 'duplicate-event', subscriptionId: doc.stripeSubscriptionId };
     }
-
-    const eventDate = unixToDate(event.created) ?? this.nowFn();
-    await this.applyChargeRefundToDoc(doc, charge, eventDate, event.id);
-    return { handled: true, outcome: 'applied', subscriptionId: doc.stripeSubscriptionId };
+    return { handled: true, outcome: updated.result === 'ignored' ? 'ignored' : 'applied', subscriptionId: doc.stripeSubscriptionId };
   }
 
   private async handleCustomerUpdated(event: StripeEvent): Promise<WebhookProcessResult> {
@@ -704,36 +970,72 @@ export class MembershipService {
     const docs = await this.model.find({ stripeCustomerId: customer.id }).lean().exec() as MusicMembershipRecord[];
     if (docs.length === 0) return { handled: false, outcome: 'ignored' };
 
-    const email = normalizeEmail(customer.email);
-    const paymentMethodId = extractStripeId(customer.invoice_settings?.default_payment_method);
     const eventDate = unixToDate(event.created) ?? this.nowFn();
-    let appliedAny = false;
+    const needsAuthoritativeRead = docs.some((d) => (
+      !d.processedEventIds.includes(event.id)
+      && (d.lastCustomerEventCreated ?? 0) > 0
+      && event.created <= (d.lastCustomerEventCreated ?? 0)
+    ));
 
-    for (const doc of docs) {
-      if (doc.processedEventIds.includes(event.id)) continue;
-      const updateSet: Record<string, unknown> = {
-        processedEventIds: appendBounded(doc.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS),
-      };
-      if (email && email !== doc.email) updateSet.email = email;
-      if (paymentMethodId && paymentMethodId !== doc.defaultPaymentMethodId) {
-        updateSet.defaultPaymentMethodId = paymentMethodId;
-        updateSet.paymentMethodUpdatedAt = eventDate;
+    let liveCustomer: StripeCustomer | null = null;
+    if (needsAuthoritativeRead) {
+      const client = this.stripe();
+      if (client) {
+        liveCustomer = await client.retrieveCustomer(customer.id);
       }
-      // eslint-disable-next-line no-await-in-loop
-      await this.model.updateOne({ stripeSubscriptionId: doc.stripeSubscriptionId }, { $set: updateSet }).exec();
-      appliedAny = true;
     }
 
+    let appliedAny = false;
+    let reconciledAny = false;
+
+    for (const doc of docs) {
+      // eslint-disable-next-line no-await-in-loop
+      const updated = await this.updateMembershipVersioned<'applied' | 'reconciled'>(doc.stripeSubscriptionId, (latest) => {
+        if (latest.processedEventIds.includes(event.id)) return null;
+        const processedEventIds = appendBounded(latest.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS);
+        const lastCustomerCreated = latest.lastCustomerEventCreated ?? 0;
+        const isDelayedOrTie = lastCustomerCreated > 0 && event.created <= lastCustomerCreated;
+
+        const patch: Record<string, unknown> = { processedEventIds };
+        if (isDelayedOrTie) {
+          if (liveCustomer) {
+            applyCustomerFieldsToPatch(latest, liveCustomer, eventDate, patch);
+            patch.lastCustomerEventCreated = Math.max(lastCustomerCreated, event.created);
+            return { patch, result: 'reconciled' };
+          }
+          // Offline delayed/tied customer update: record event ID without regressing newer state.
+          return { patch, result: 'applied' };
+        }
+
+        applyCustomerFieldsToPatch(latest, customer, eventDate, patch);
+        patch.lastCustomerEventCreated = event.created;
+        patch.lastCustomerEventId = event.id;
+        return { patch, result: 'applied' };
+      });
+
+      if (updated.applied) {
+        appliedAny = true;
+        if (updated.result === 'reconciled') reconciledAny = true;
+      }
+    }
+
+    const outcome = !appliedAny ? 'duplicate-event' : (reconciledAny ? 'reconciled' : 'applied');
     return {
       handled: true,
-      outcome: appliedAny ? 'applied' : 'duplicate-event',
+      outcome,
       subscriptionId: docs[0].stripeSubscriptionId,
     };
   }
 
   private async reconcileSubscriptionRecord(
     sub: StripeSubscription,
-    opts: { fallbackEmail?: string | null; eventId?: string; now: Date },
+    opts: {
+      fallbackEmail?: string | null;
+      eventId?: string;
+      refundedCharge?: StripeCharge;
+      matchedInvoiceIds?: readonly string[];
+      now: Date;
+    },
   ): Promise<MusicMembershipRecord | null> {
     const config = this.getConfig();
     if (!matchesMembershipPrice(extractSubscriptionPriceIds(sub), config.membershipPriceId)) {
@@ -746,7 +1048,7 @@ export class MembershipService {
     if (!customerId) return null;
 
     const subEmail = extractCustomerEmail(sub.customer) ?? normalizeEmail(opts.fallbackEmail);
-    let doc = await this.ensureRecord(
+    await this.ensureRecord(
       sub.id,
       customerId,
       config.membershipPriceId,
@@ -756,67 +1058,117 @@ export class MembershipService {
 
     const invoices = await client.listInvoicesBySubscription(sub.id);
     let invoiceEmail: string | null = subEmail;
+    const confirmedInvoices: ConfirmedInvoiceRecord[] = [];
+
     for (const inv of invoices) {
       const invEmail = normalizeEmail(inv.customer_email);
       if (!invoiceEmail && invEmail) invoiceEmail = invEmail;
-      const confirmed = buildConfirmedInvoice(inv, config.membershipPriceId, opts.now);
-      if (!confirmed) continue;
+      const rawConfirmed = buildConfirmedInvoice(inv, config.membershipPriceId, opts.now);
+      if (!rawConfirmed) continue;
       // eslint-disable-next-line no-await-in-loop
-      const pushed = await this.recordConfirmedInvoiceAtomic(sub.id, confirmed);
-      doc = pushed.doc;
-      if (confirmed.chargeId) {
-        // eslint-disable-next-line no-await-in-loop
-        const charge = await client.retrieveCharge(confirmed.chargeId).catch(() => null);
-        if (charge && ((charge.amount_refunded ?? 0) > 0 || charge.refunded)) {
+      let enriched = await this.enrichInvoicePaymentLinks(rawConfirmed, client);
+
+      const chargeIdsToInspect = new Set<string>(enriched.chargeIds);
+      if (chargeIdsToInspect.size === 0 && (enriched.paymentIntentIds?.length ?? 0) > 0) {
+        for (const piId of enriched.paymentIntentIds ?? []) {
           // eslint-disable-next-line no-await-in-loop
-          const afterRefund = await this.applyChargeRefundToDoc(doc, charge, opts.now);
-          if (afterRefund) doc = afterRefund;
+          const pi = await client.retrievePaymentIntent(piId);
+          const latestChargeId = extractStripeId(pi.latest_charge);
+          if (latestChargeId) {
+            chargeIdsToInspect.add(latestChargeId);
+            enriched = {
+              ...enriched,
+              chargeId: enriched.chargeId ?? latestChargeId,
+              chargeIds: mergeUniqueStrings(enriched.chargeIds, [latestChargeId]),
+            };
+          }
         }
       }
+
+      for (const chargeId of chargeIdsToInspect) {
+        // Propagate transient Stripe errors instead of swallowing them as null.
+        // eslint-disable-next-line no-await-in-loop
+        const charge = await client.retrieveCharge(chargeId);
+        if ((charge.amount_refunded ?? 0) > 0 || charge.refunded) {
+          const applied = applyChargeRefundToInvoices([enriched], charge, opts.now, [enriched.invoiceId]);
+          enriched = applied.invoices[0];
+        }
+      }
+
+      if (opts.refundedCharge) {
+        const applied = applyChargeRefundToInvoices(
+          [enriched],
+          opts.refundedCharge,
+          opts.now,
+          opts.matchedInvoiceIds ?? [],
+        );
+        enriched = applied.invoices[0];
+      }
+
+      confirmedInvoices.push(enriched);
     }
 
-    const paidThrough = effectivePaidThrough(doc.confirmedInvoices);
     const paymentMethodId = extractStripeId(sub.default_payment_method);
-    const paymentMethodChanged = Boolean(paymentMethodId && paymentMethodId !== doc.defaultPaymentMethodId);
-    const nextStatus = normalizeMembershipStatus(sub.status, doc.status);
-    const updateSet: Record<string, unknown> = {
-      stripeCustomerId: customerId,
-      status: nextStatus,
-      cancelAtPeriodEnd: Boolean(sub.cancel_at_period_end),
-      currentPeriodStart: unixToDate(sub.current_period_start) ?? doc.currentPeriodStart ?? null,
-      currentPeriodEnd: paidThrough,
-      canceledAt: unixToDate(sub.canceled_at) ?? doc.canceledAt ?? null,
-      endedAt: unixToDate(sub.ended_at) ?? doc.endedAt ?? null,
-      lastReconciledAt: opts.now,
-    };
-    if (invoiceEmail) updateSet.email = invoiceEmail;
-    if (paymentMethodId) updateSet.defaultPaymentMethodId = paymentMethodId;
-    if (paymentMethodChanged) updateSet.paymentMethodUpdatedAt = opts.now;
-    if (nextStatus === 'active') {
-      updateSet.paymentFailedAt = null;
-      updateSet.lastFailureInvoiceId = null;
-    }
-    if (opts.eventId) {
-      updateSet.processedEventIds = appendBounded(doc.processedEventIds ?? [], opts.eventId, MAX_PROCESSED_EVENTS);
-    }
+    const nextStatus = normalizeMembershipStatus(sub.status);
+    const itemPeriod = extractSubscriptionItemPeriod(sub, config.membershipPriceId);
 
-    const updated = await this.model.findOneAndUpdate(
-      { stripeSubscriptionId: sub.id },
-      { $set: updateSet },
-      { returnDocument: 'after', lean: true },
-    ).exec();
-    return (updated as MusicMembershipRecord | null) ?? doc;
+    const updated = await this.updateMembershipVersioned<'reconciled'>(sub.id, (doc) => {
+      let mergedInvoices = [...(doc.confirmedInvoices ?? [])];
+      for (const inv of confirmedInvoices) {
+        mergedInvoices = mergeConfirmedInvoice(mergedInvoices, inv).invoices;
+      }
+      if (opts.refundedCharge) {
+        mergedInvoices = applyChargeRefundToInvoices(
+          mergedInvoices,
+          opts.refundedCharge,
+          opts.now,
+          opts.matchedInvoiceIds ?? [],
+        ).invoices;
+      }
+
+      const paidThrough = effectivePaidThrough(mergedInvoices);
+      const paymentMethodChanged = Boolean(paymentMethodId && paymentMethodId !== doc.defaultPaymentMethodId);
+      const patch: Record<string, unknown> = {
+        stripeCustomerId: customerId,
+        status: nextStatus,
+        cancelAtPeriodEnd: Boolean(sub.cancel_at_period_end),
+        currentPeriodStart: unixToDate(itemPeriod.start) ?? doc.currentPeriodStart ?? null,
+        currentPeriodEnd: paidThrough,
+        canceledAt: unixToDate(sub.canceled_at) ?? doc.canceledAt ?? null,
+        endedAt: unixToDate(sub.ended_at) ?? doc.endedAt ?? null,
+        lastReconciledAt: opts.now,
+        confirmedInvoices: mergedInvoices,
+      };
+      if (invoiceEmail) patch.email = invoiceEmail;
+      if (paymentMethodId) patch.defaultPaymentMethodId = paymentMethodId;
+      if (paymentMethodChanged) patch.paymentMethodUpdatedAt = opts.now;
+      if (nextStatus === 'active') {
+        patch.paymentFailedAt = null;
+        patch.lastFailureInvoiceId = null;
+      }
+      if (opts.eventId) {
+        patch.processedEventIds = appendBounded(doc.processedEventIds ?? [], opts.eventId, MAX_PROCESSED_EVENTS);
+      }
+      return { patch, result: 'reconciled' };
+    });
+
+    return updated.doc;
   }
 
   async reconcileSubscription(
     subscriptionId: string,
-    opts: { eventId?: string } = {},
+    opts: { eventId?: string; refundedCharge?: StripeCharge; matchedInvoiceIds?: readonly string[] } = {},
   ): Promise<{ matched: boolean; membership: MembershipSummary | null }> {
     const client = this.stripe();
     if (!client) throw new Error('Stripe client is not configured');
     const now = this.nowFn();
     const sub = await client.retrieveSubscription(subscriptionId);
-    const doc = await this.reconcileSubscriptionRecord(sub, { eventId: opts.eventId, now });
+    const doc = await this.reconcileSubscriptionRecord(sub, {
+      eventId: opts.eventId,
+      refundedCharge: opts.refundedCharge,
+      matchedInvoiceIds: opts.matchedInvoiceIds,
+      now,
+    });
     if (!doc) return { matched: false, membership: null };
     const relatedCustomers = await this.relatedCustomersForEmail(doc.email, doc.stripeCustomerId);
     return {
