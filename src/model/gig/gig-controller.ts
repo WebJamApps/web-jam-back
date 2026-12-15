@@ -209,19 +209,18 @@ class GigController extends ArtistController {
     const tags: InstagramTag[] = usernames.flatMap((username: string, index: number) => (
       username ? [{ username, x: index === 0 ? 0.25 : 0.75, y: 0.85 }] : []
     ));
-    const key = getInstagramKey();
-    const page = announcementId ? getFacebookPage() : null;
-    if (!key && !page) return res.status(500).json({ message: NOT_CONFIGURED });
-
     let gig: GigDoc | null;
     try { gig = await this.model.findById(req.params.id) as unknown as GigDoc | null; } catch (e) {
       return res.status(500).json({ message: (e as Error).message });
     }
-    if (!gig) return res.status(400).json({ message: 'nothing found with id provided' });
     const scope = this.scopedArtist(req);
-    if (scope && normalizeArtist(gig.artist) !== scope) {
+    if (scope && (!gig || normalizeArtist(gig.artist) !== scope)) {
       return res.status(403).json({ message: 'not authorized for this artist' });
     }
+    const key = getInstagramKey();
+    const page = announcementId ? getFacebookPage() : null;
+    if (!key && !page) return res.status(500).json({ message: NOT_CONFIGURED });
+    if (!gig) return res.status(400).json({ message: 'nothing found with id provided' });
 
     const imageUrl = body.imageUrl || gig.promoImageUrl || `${selfBaseUrl(req)}/gig/promo-default.jpg`;
     try {

@@ -44,7 +44,7 @@ router.use((_req, res, next) => {
 });
 
 function isPlatformAdmin(req: AuthRequest): boolean {
-  return req.userType === 'Developer';
+  return req.userType === 'Developer' && !req.userArtist;
 }
 
 function ownerFilter(req: AuthRequest): Record<string, unknown> | null {
