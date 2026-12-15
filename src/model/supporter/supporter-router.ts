@@ -8,6 +8,10 @@ export function createSupporterRouter(controller: SupporterController = defaultC
     .post((req, res) => { controller.handleWebhook(req, res).catch(() => res.status(500).json({ message: 'Webhook failed' })); })
     .all((_req, res) => { res.set('Allow', 'POST').sendStatus(405); });
 
+  router.route('/membership/attempt')
+    .post((req, res) => { controller.createAttempt(req, res).catch(() => res.status(500).json({ message: 'Attempt failed' })); })
+    .all((_req, res) => { res.set('Allow', 'POST').sendStatus(405); });
+
   router.route('/membership/checkout')
     .post((req, res) => { controller.createCheckout(req, res).catch(() => res.status(500).json({ message: 'Checkout failed' })); })
     .all((_req, res) => { res.set('Allow', 'POST').sendStatus(405); });

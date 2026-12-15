@@ -8,7 +8,11 @@ import userModel from '#src/model/user/user-facade.js';
 import userSchemaModel from '#src/model/user/user-schema.js';
 import subscribers from '#src/model/subscriber/subscriber-facade.js';
 import musicMembershipModel from '#src/model/supporter/membership-schema.js';
-import { MembershipService, type SupporterConfig } from '#src/model/supporter/membership-service.js';
+import {
+  MembershipService,
+  readSupporterConfig,
+  type SupporterConfig,
+} from '#src/model/supporter/membership-service.js';
 import { SupporterController } from '#src/model/supporter/supporter-controller.js';
 import { createSupporterRouter } from '#src/model/supporter/supporter-router.js';
 import { createAdminSupporterRouter } from '#src/model/supporter/admin-supporter-router.js';
@@ -58,13 +62,22 @@ class FakeStripeClient implements StripeMembershipClient {
 
   checkoutCalls: CreateCheckoutSessionParams[] = [];
 
+  private checkoutSessionsByKey = new Map<string, { id: string; url: string }>();
+
   private checkoutCounter = 0;
 
   createCheckoutSession(params: CreateCheckoutSessionParams): Promise<{ id: string; url: string }> {
     this.checkoutCalls.push(params);
+    if (params.idempotencyKey && this.checkoutSessionsByKey.has(params.idempotencyKey)) {
+      return Promise.resolve(this.checkoutSessionsByKey.get(params.idempotencyKey)!);
+    }
     this.checkoutCounter += 1;
     const id = `cs_fixture_${this.checkoutCounter}`;
-    return Promise.resolve({ id, url: `https://checkout.stripe.com/c/pay/${id}` });
+    const result = { id, url: `https://checkout.stripe.com/c/pay/${id}` };
+    if (params.idempotencyKey) {
+      this.checkoutSessionsByKey.set(params.idempotencyKey, result);
+    }
+    return Promise.resolve(result);
   }
 
   listCustomersByEmail(email: string): Promise<StripeCustomer[]> {
@@ -91,9 +104,7 @@ class FakeStripeClient implements StripeMembershipClient {
   listInvoicePaymentsByPayment(query: InvoicePaymentQuery): Promise<StripeInvoicePayment[]> {
     return Promise.resolve(this.invoicePayments.filter((p) => {
       const piId = extractStripeId(p.payment?.payment_intent);
-      const chId = extractStripeId(p.payment?.charge);
-      return Boolean((query.paymentIntentId && piId === query.paymentIntentId)
-        || (query.chargeId && chId === query.chargeId));
+      return Boolean(query.paymentIntentId && piId === query.paymentIntentId);
     }));
   }
 
@@ -345,7 +356,7 @@ describe('Supporter monthly membership (database-backed)', () => {
 
     h.stripe.subscriptions.set('sub_fixture_1', makeSubscription({ id: 'sub_fixture_1', status: 'active' }));
 
-    // 1. Double submission without email uses required stable idempotencyKey -> identical Stripe Idempotency-Key
+    // 1. Server-issued attempt token reuses ONE session on retry, while two independent visitors get DIFFERENT sessions
     const missingKey = await request(h.testApp)
       .post('/supporter/membership/checkout')
       .send({
@@ -354,9 +365,14 @@ describe('Supporter monthly membership (database-backed)', () => {
       });
     expect(missingKey.status).toBe(400);
 
+    const attemptRes = await request(h.testApp).post('/supporter/membership/attempt').send({});
+    expect(attemptRes.status).toBe(201);
+    const visitorOneToken = String(attemptRes.body.attemptToken);
+
     const firstCheckout = await request(h.testApp)
       .post('/supporter/membership/checkout')
       .send({
+        attemptToken: visitorOneToken,
         idempotencyKey: 'attempt_anon_1',
         successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
         cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
@@ -367,15 +383,28 @@ describe('Supporter monthly membership (database-backed)', () => {
     const dupCheckout = await request(h.testApp)
       .post('/supporter/membership/checkout')
       .send({
+        attemptToken: visitorOneToken,
         idempotencyKey: 'attempt_anon_1',
         successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
         cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
       });
     expect(dupCheckout.status).toBe(201);
-    expect(h.stripe.checkoutCalls[0].idempotencyKey).toBe('membership-checkout:attempt_anon_1');
-    expect(h.stripe.checkoutCalls[1].idempotencyKey).toBe('membership-checkout:attempt_anon_1');
+    expect(dupCheckout.body.sessionId).toBe(firstCheckout.body.sessionId);
+    expect(h.stripe.checkoutCalls[0].idempotencyKey).toBe(h.stripe.checkoutCalls[1].idempotencyKey);
     expect(h.stripe.checkoutCalls[0].customerId).toBeUndefined();
     expect(h.stripe.checkoutCalls[0].priceId).toBe(PRICE_ID);
+
+    // An independent anonymous visitor sending the exact same client key & URLs gets a DISTINCT session!
+    const visitorTwoCheckout = await request(h.testApp)
+      .post('/supporter/membership/checkout')
+      .send({
+        idempotencyKey: 'attempt_anon_1',
+        successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+        cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+      });
+    expect(visitorTwoCheckout.status).toBe(201);
+    expect(visitorTwoCheckout.body.sessionId).not.toBe(firstCheckout.body.sessionId);
+    expect(h.stripe.checkoutCalls[2].idempotencyKey).not.toBe(h.stripe.checkoutCalls[0].idempotencyKey);
 
     // 2. Checkout return alone grants NO paid period
     const checkoutEvt: StripeEvent = {
@@ -722,7 +751,7 @@ describe('Supporter monthly membership (database-backed)', () => {
         },
       },
     });
-    expect(tempFail.status).toBe(500);
+    expect(tempFail.status).toBe(503);
 
     // Retry succeeds and resolves the invoice via InvoicePayment, marking it refunded and reading item-level period start!
     const retryOk = await h.postWebhook({
@@ -1249,43 +1278,41 @@ describe('Supporter monthly membership (database-backed)', () => {
     expect((await request(h.testApp).get('/supporter/membership/checkout')).status).toBe(405);
     expect((await request(h.testApp).get('/supporter/membership/portal')).status).toBe(405);
 
-    // Offline stale invoice + Stripe outage (502) handling
+    // Signed invoice.paid with NO Stripe API client returns retryable 503 and grants nothing,
+    // then succeeds cleanly on replay after recovery!
     h.setStripeEnabled(false);
-    const failTs = Math.floor(new Date('2026-01-20T11:00:00.000Z').getTime() / 1000);
     const oldPaidTs = Math.floor(new Date('2026-01-01T00:00:05.000Z').getTime() / 1000);
-    await h.postWebhook({
-      id: 'evt_offline_fail',
-      type: 'invoice.payment_failed',
-      created: failTs,
-      data: {
-        object: makeInvoice({
-          id: 'in_offline_fail',
-          subscription: 'sub_offline_1',
-          customer: 'cus_offline_1',
-          customer_email: 'offline@example.test',
-          status: 'open',
-          amount_paid: 0,
-        }) as unknown as Record<string, unknown>,
-      },
-    });
-    await h.postWebhook({
-      id: 'evt_offline_old_paid',
+    const offlineEvent: StripeEvent = {
+      id: 'evt_offline_unverified_paid',
       type: 'invoice.paid',
       created: oldPaidTs,
       data: {
         object: makeInvoice({
-          id: 'in_offline_old',
+          id: 'in_offline_unverified',
           subscription: 'sub_offline_1',
           customer: 'cus_offline_1',
           customer_email: 'offline@example.test',
         }) as unknown as Record<string, unknown>,
       },
-    });
-    const offlineList = await request(h.testApp)
+    };
+    const offlinePaidRes = await h.postWebhook(offlineEvent);
+    expect(offlinePaidRes.status).toBe(503);
+    expect(await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_offline_1' }).lean().exec()).toBeNull();
+
+    // Recover Stripe API client and replay the exact same signed event -> activates cleanly!
+    h.setStripeEnabled(true);
+    h.stripe.subscriptions.set('sub_offline_1', makeSubscription({
+      id: 'sub_offline_1',
+      customer: 'cus_offline_1',
+      status: 'active',
+    }));
+    const replayPaidRes = await h.postWebhook(offlineEvent);
+    expect(replayPaidRes.status).toBe(200);
+    expect(replayPaidRes.body.outcome).toBe('applied');
+    const recoveredList = await request(h.testApp)
       .get('/admin/supporter/memberships?email=offline@example.test')
       .set('Authorization', `Bearer ${adminToken}`);
-    expect(offlineList.body.memberships[0]).toMatchObject({ status: 'past_due', confirmedInvoiceCount: 1 });
-    expect(offlineList.body.memberships[0].paymentFailedAt).not.toBeNull();
+    expect(recoveredList.body.memberships[0]).toMatchObject({ status: 'active', confirmedInvoiceCount: 1 });
 
     // Unconfigured portal & checkout -> 503; Stripe outage -> 502
     h.setStripeEnabled(true);
@@ -1555,5 +1582,416 @@ describe('Supporter monthly membership (database-backed)', () => {
 
     const stored = await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_page_2_match' }).lean().exec();
     expect(stored?.confirmedInvoices.map((inv) => inv.invoiceId)).toEqual(['in_page_2_paid']);
+  });
+
+  it('rejects unsupported Stripe invoice_payments charge filters, handles refund-first and unrelated charges cleanly', async () => {
+    const start = Math.floor(new Date('2026-01-01T00:00:00.000Z').getTime() / 1000);
+    const end = Math.floor(new Date('2026-02-01T00:00:00.000Z').getTime() / 1000);
+
+    // Strict Stripe HTTP mock: rejects ANY /v1/invoice_payments request with unsupported payment[type] (like charge)!
+    const strictFetch = vi.fn((urlInput: string | URL) => {
+      const url = new URL(String(urlInput));
+      const p = url.pathname;
+      if (p === '/v1/invoice_payments') {
+        const payType = url.searchParams.get('payment[type]');
+        if (payType && payType !== 'payment_intent' && payType !== 'payment_record') {
+          return Promise.resolve(Response.json({ error: { message: `Invalid payment[type]: ${payType}` } }, { status: 400 }));
+        }
+        if (payType === 'payment_intent' && url.searchParams.get('payment[payment_intent]') === 'pi_strict_ref') {
+          return Promise.resolve(Response.json({
+            data: [{ id: 'inpay_strict_1', invoice: 'in_strict_ref', payment: { type: 'payment_intent', payment_intent: 'pi_strict_ref' } }],
+            has_more: false,
+          }));
+        }
+        if (url.searchParams.get('invoice') === 'in_strict_ref') {
+          return Promise.resolve(Response.json({
+            data: [{ id: 'inpay_strict_1', invoice: 'in_strict_ref', payment: { type: 'payment_intent', payment_intent: 'pi_strict_ref' } }],
+            has_more: false,
+          }));
+        }
+        return Promise.resolve(Response.json({ data: [], has_more: false }));
+      }
+      if (p === '/v1/invoices/in_strict_ref') {
+        return Promise.resolve(Response.json({
+          id: 'in_strict_ref',
+          customer: 'cus_strict_1',
+          customer_email: 'strict@example.test',
+          parent: { subscription_details: { subscription: 'sub_strict_1' } },
+          status: 'paid',
+          amount_paid: 500,
+          currency: 'usd',
+          period_start: start,
+          period_end: end,
+          lines: { data: [{ pricing: { price_details: { price: PRICE_ID } }, period: { start, end } }] },
+        }));
+      }
+      if (p === '/v1/subscriptions/sub_strict_1') {
+        return Promise.resolve(Response.json(makeSubscription({ id: 'sub_strict_1', customer: 'cus_strict_1' })));
+      }
+      if (p === '/v1/customers/cus_strict_1') {
+        return Promise.resolve(Response.json({ id: 'cus_strict_1', email: 'strict@example.test' }));
+      }
+      if (p === '/v1/invoices' && url.searchParams.get('subscription') === 'sub_strict_1') {
+        return Promise.resolve(Response.json({
+          data: [{
+            id: 'in_strict_ref',
+            customer: 'cus_strict_1',
+            customer_email: 'strict@example.test',
+            parent: { subscription_details: { subscription: 'sub_strict_1' } },
+            status: 'paid',
+            amount_paid: 500,
+            currency: 'usd',
+            period_start: start,
+            period_end: end,
+            lines: { data: [{ pricing: { price_details: { price: PRICE_ID } }, period: { start, end } }] },
+          }],
+          has_more: false,
+        }));
+      }
+      if (p === '/v1/payment_intents/pi_strict_ref') {
+        return Promise.resolve(Response.json({ id: 'pi_strict_ref', latest_charge: 'ch_strict_ref' }));
+      }
+      if (p === '/v1/charges/ch_strict_ref') {
+        return Promise.resolve(Response.json({
+          id: 'ch_strict_ref', payment_intent: 'pi_strict_ref', amount: 500, amount_refunded: 500, refunded: true,
+        }));
+      }
+      return Promise.resolve(Response.json({ error: { message: `unexpected ${p}` } }, { status: 404 }));
+    });
+
+    const realStripe = createStripeClient('sk_test_strict', strictFetch as unknown as typeof fetch);
+    const service = new MembershipService({
+      model: musicMembershipModel,
+      getConfig: () => ({
+        stripeSecretKey: 'sk_test_strict',
+        stripeWebhookSecret: WEBHOOK_SECRET,
+        membershipPriceId: PRICE_ID,
+        portalUrl: PORTAL_URL,
+        returnOrigins: [ALLOWED_ORIGIN],
+      }),
+      getStripeClient: () => realStripe,
+      now: () => new Date('2026-01-15T12:00:00.000Z'),
+    });
+
+    // 1. Refund arrives BEFORE invoice.paid (no charge.invoice) -> resolves cleanly via payment_intent without sending payment[type]=charge!
+    const refFirst = await service.processStripeWebhookEvent({
+      id: 'evt_strict_ref_first',
+      type: 'charge.refunded',
+      created: start + 100,
+      data: {
+        object: {
+          id: 'ch_strict_ref',
+          payment_intent: 'pi_strict_ref',
+          amount: 500,
+          amount_refunded: 500,
+          refunded: true,
+        },
+      },
+    });
+    expect(refFirst).toEqual({ handled: true, outcome: 'reconciled', subscriptionId: 'sub_strict_1' });
+
+    // 2. Unrelated charge with NO payment_intent and NO invoice -> cleanly ignored without any invalid Stripe call!
+    const unrelatedNoPi = await service.processStripeWebhookEvent({
+      id: 'evt_strict_unrelated_ch',
+      type: 'charge.refunded',
+      created: start + 200,
+      data: { object: { id: 'ch_unrelated_no_pi', amount: 1000, amount_refunded: 1000, refunded: true } },
+    });
+    expect(unrelatedNoPi).toEqual({ handled: false, outcome: 'ignored' });
+  });
+
+  it('requires positive verifiedEmail === true, fails closed on missing/malformed return origins, and refreshes stale local conflicts', async () => {
+    const h = makeTestHarness(new Date('2026-01-15T12:00:00.000Z'));
+    const listCustomersSpy = vi.spyOn(h.stripe, 'listCustomersByEmail');
+
+    // 1. Missing, null, and false verifiedEmail MUST all return 401 and perform ZERO Stripe customer lookups!
+    const unverifiedUsers = [
+      await userModel.create({ email: 'missing-ver@example.test', name: 'Missing Ver', userType: 'User' }),
+      await userModel.create({ email: 'null-ver@example.test', name: 'Null Ver', userType: 'User', verifiedEmail: null }),
+      await userModel.create({ email: 'false-ver@example.test', name: 'False Ver', userType: 'User', verifiedEmail: false }),
+    ];
+    try {
+      for (const u of unverifiedUsers) {
+        const tok = authUtils.createJWT({ _id: String(u._id) });
+        const res = await request(h.testApp)
+          .post('/supporter/membership/checkout')
+          .set('Authorization', `Bearer ${tok}`)
+          .send({
+            idempotencyKey: 'attempt_unver_check',
+            successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+            cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+          });
+        expect(res.status).toBe(401);
+      }
+      expect(listCustomersSpy).not.toHaveBeenCalled();
+    } finally {
+      await userModel.Schema.deleteMany({
+        email: { $in: ['missing-ver@example.test', 'null-ver@example.test', 'false-ver@example.test'] },
+      });
+    }
+
+    // 2. Production config reader + default SupporterController NEVER fall back to mixed AllowUrl CORS list!
+    const origAllowUrl = process.env.AllowUrl;
+    const origReturnOrigins = process.env.STRIPE_SUPPORTER_RETURN_ORIGINS;
+    const origKey = process.env.STRIPE_SECRET_KEY;
+    const origPrice = process.env.STRIPE_SUPPORTER_PRICE_ID;
+    const origWebhook = process.env.STRIPE_WEBHOOK_SECRET;
+    try {
+      process.env.AllowUrl = JSON.stringify({
+        urls: ['https://jammusic.example', 'https://timshermanmusic.com', 'https://collegelutheran.org', 'https://preview.pages.dev'],
+      });
+      process.env.STRIPE_SECRET_KEY = 'sk_test_prod_cfg';
+      process.env.STRIPE_SUPPORTER_PRICE_ID = PRICE_ID;
+      process.env.STRIPE_WEBHOOK_SECRET = WEBHOOK_SECRET;
+
+      delete process.env.STRIPE_SUPPORTER_RETURN_ORIGINS;
+      expect(readSupporterConfig().returnOrigins).toEqual([]);
+
+      const prodApp = express();
+      prodApp.use(express.json());
+      prodApp.use('/supporter', createSupporterRouter(new SupporterController()));
+      const unsetRes = await request(prodApp)
+        .post('/supporter/membership/checkout')
+        .send({
+          idempotencyKey: 'prod_unset_origins',
+          successUrl: 'https://timshermanmusic.com/ok',
+          cancelUrl: 'https://timshermanmusic.com/cancel',
+        });
+      expect(unsetRes.status).toBe(503);
+
+      process.env.STRIPE_SUPPORTER_RETURN_ORIGINS = '[malformed-json';
+      expect(readSupporterConfig().returnOrigins).toEqual([]);
+      const badJsonRes = await request(prodApp)
+        .post('/supporter/membership/checkout')
+        .send({
+          idempotencyKey: 'prod_malformed_origins',
+          successUrl: 'https://jammusic.example/ok',
+          cancelUrl: 'https://jammusic.example/cancel',
+        });
+      expect(badJsonRes.status).toBe(503);
+
+      process.env.STRIPE_SUPPORTER_RETURN_ORIGINS = 'https://jammusic.example,https://preview.pages.dev';
+      expect(readSupporterConfig().returnOrigins).toEqual(['https://jammusic.example']);
+    } finally {
+      if (origAllowUrl === undefined) delete process.env.AllowUrl; else process.env.AllowUrl = origAllowUrl;
+      if (origReturnOrigins === undefined) delete process.env.STRIPE_SUPPORTER_RETURN_ORIGINS; else process.env.STRIPE_SUPPORTER_RETURN_ORIGINS = origReturnOrigins;
+      if (origKey === undefined) delete process.env.STRIPE_SECRET_KEY; else process.env.STRIPE_SECRET_KEY = origKey;
+      if (origPrice === undefined) delete process.env.STRIPE_SUPPORTER_PRICE_ID; else process.env.STRIPE_SUPPORTER_PRICE_ID = origPrice;
+      if (origWebhook === undefined) delete process.env.STRIPE_WEBHOOK_SECRET; else process.env.STRIPE_WEBHOOK_SECRET = origWebhook;
+    }
+
+    // 3. Stale local conflicts refresh live against Stripe before refusing checkout!
+    // Case A: local `incomplete` vs live Stripe `incomplete_expired` -> refreshes and allows checkout (201)
+    await musicMembershipModel.create({
+      stripeSubscriptionId: 'sub_stale_inc',
+      stripeCustomerId: 'cus_stale_1',
+      email: 'supporter@example.test',
+      priceId: PRICE_ID,
+      status: 'incomplete',
+    });
+    h.stripe.customers.push({ id: 'cus_stale_1', email: 'supporter@example.test', created: 100 });
+    h.stripe.subscriptions.set('sub_stale_inc', makeSubscription({
+      id: 'sub_stale_inc',
+      customer: 'cus_stale_1',
+      status: 'incomplete_expired',
+    }));
+    const rejoinAfterExpired = await request(h.testApp)
+      .post('/supporter/membership/checkout')
+      .set('Authorization', `Bearer ${supporterToken}`)
+      .send({
+        idempotencyKey: 'rejoin_after_incomplete_expired',
+        successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+        cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+      });
+    expect(rejoinAfterExpired.status).toBe(201);
+    expect((await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_stale_inc' }).lean().exec())?.status).toBe('incomplete_expired');
+
+    // Case B: local `active` vs live Stripe `canceled` (no covering invoice) -> refreshes and allows checkout (201)
+    await musicMembershipModel.create({
+      stripeSubscriptionId: 'sub_stale_act',
+      stripeCustomerId: 'cus_stale_1',
+      email: 'supporter@example.test',
+      priceId: PRICE_ID,
+      status: 'active',
+    });
+    h.stripe.subscriptions.set('sub_stale_act', makeSubscription({
+      id: 'sub_stale_act',
+      customer: 'cus_stale_1',
+      status: 'canceled',
+      ended_at: Math.floor(new Date('2026-01-10T00:00:00.000Z').getTime() / 1000),
+    }));
+    const rejoinAfterCanceled = await request(h.testApp)
+      .post('/supporter/membership/checkout')
+      .set('Authorization', `Bearer ${supporterToken}`)
+      .send({
+        idempotencyKey: 'rejoin_after_canceled',
+        successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+        cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+      });
+    expect(rejoinAfterCanceled.status).toBe(201);
+    expect((await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_stale_act' }).lean().exec())?.status).toBe('canceled');
+
+    // Case C: local `past_due` vs live Stripe `past_due` -> STILL blocked with 409!
+    await musicMembershipModel.create({
+      stripeSubscriptionId: 'sub_live_past_due',
+      stripeCustomerId: 'cus_stale_1',
+      email: 'supporter@example.test',
+      priceId: PRICE_ID,
+      status: 'past_due',
+    });
+    h.stripe.subscriptions.set('sub_live_past_due', makeSubscription({
+      id: 'sub_live_past_due',
+      customer: 'cus_stale_1',
+      status: 'past_due',
+    }));
+    const blockedPastDue = await request(h.testApp)
+      .post('/supporter/membership/checkout')
+      .set('Authorization', `Bearer ${supporterToken}`)
+      .send({
+        idempotencyKey: 'blocked_live_past_due',
+        successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+        cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+      });
+    expect(blockedPastDue.status).toBe(409);
+
+    // 4. Forged attemptToken returns 400; another caller's attemptToken returns 403
+    expect((await request(h.testApp)
+      .post('/supporter/membership/checkout')
+      .send({
+        attemptToken: 'v1.a.00000000000000000000000000000000.9999999999.0000000000000000000000000000000000000000000000000000000000000000',
+        successUrl: `${ALLOWED_ORIGIN}/ok`,
+        cancelUrl: `${ALLOWED_ORIGIN}/cancel`,
+      })).status).toBe(400);
+
+    const anonAttempt = await request(h.testApp).post('/supporter/membership/attempt').send({});
+    expect((await request(h.testApp)
+      .post('/supporter/membership/checkout')
+      .set('Authorization', `Bearer ${formerToken}`)
+      .send({
+        attemptToken: anonAttempt.body.attemptToken,
+        successUrl: `${ALLOWED_ORIGIN}/ok`,
+        cancelUrl: `${ALLOWED_ORIGIN}/cancel`,
+      })).status).toBe(403);
+  });
+
+  it('protects concurrent status against paused invoice lookups, reconciles same-second ties, and preserves newer customer email on reconcile', async () => {
+    const h = makeTestHarness(new Date('2026-02-05T12:00:00.000Z'));
+    const m1Start = Math.floor(new Date('2026-01-01T00:00:00.000Z').getTime() / 1000);
+    const m1End = Math.floor(new Date('2026-02-01T00:00:00.000Z').getTime() / 1000);
+    const failTs = m1End + 60;
+
+    h.stripe.customers.push({ id: 'cus_conc_1', email: 'old-email@example.test' });
+    h.stripe.subscriptions.set('sub_conc_1', makeSubscription({
+      id: 'sub_conc_1',
+      customer: 'cus_conc_1',
+      status: 'active',
+    }));
+
+    // 1. Pause listInvoicePaymentsByInvoice during invoice.paid, commit a newer invoice.payment_failed, then resume!
+    let releasePause!: () => void;
+    const pausedPromise = new Promise<void>((resolve) => { releasePause = resolve; });
+    let enteredPause!: () => void;
+    const reachedPause = new Promise<void>((resolve) => { enteredPause = resolve; });
+
+    vi.spyOn(h.stripe, 'listInvoicePaymentsByInvoice').mockImplementationOnce(async () => {
+      enteredPause();
+      await pausedPromise;
+      return [];
+    });
+
+    const paidPromise = h.service.processStripeWebhookEvent({
+      id: 'evt_conc_paid',
+      type: 'invoice.paid',
+      created: m1Start + 10,
+      data: {
+        object: makeInvoice({
+          id: 'in_conc_m1',
+          subscription: 'sub_conc_1',
+          customer: 'cus_conc_1',
+          customer_email: 'old-email@example.test',
+          period_start: m1Start,
+          period_end: m1End,
+          lines: { data: [{ price: { id: PRICE_ID }, period: { start: m1Start, end: m1End } }] },
+        }) as unknown as Record<string, unknown>,
+      },
+    });
+
+    await reachedPause;
+    // Commit newer payment failure while invoice.paid is paused, and update live Stripe sub to past_due
+    h.stripe.subscriptions.set('sub_conc_1', makeSubscription({
+      id: 'sub_conc_1',
+      customer: 'cus_conc_1',
+      status: 'past_due',
+    }));
+    await h.service.processStripeWebhookEvent({
+      id: 'evt_conc_fail',
+      type: 'invoice.payment_failed',
+      created: failTs,
+      data: {
+        object: makeInvoice({
+          id: 'in_conc_m2_fail',
+          subscription: 'sub_conc_1',
+          customer: 'cus_conc_1',
+          customer_email: 'old-email@example.test',
+          status: 'open',
+          amount_paid: 0,
+        }) as unknown as Record<string, unknown>,
+      },
+    });
+
+    releasePause();
+    await paidPromise;
+
+    const afterPause = await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_conc_1' }).lean().exec();
+    expect(afterPause?.status).toBe('past_due');
+    expect(afterPause?.paymentFailedAt).not.toBeNull();
+    expect(afterPause?.lastFailureInvoiceId).toBe('in_conc_m2_fail');
+    expect(afterPause?.confirmedInvoices.map((i) => i.invoiceId)).toEqual(['in_conc_m1']);
+
+    // 2. Same-second subscription update tie reconciles against live Stripe (stays past_due)
+    const tieSubRes = await h.postWebhook({
+      id: 'evt_conc_sub_tie',
+      type: 'customer.subscription.updated',
+      created: failTs,
+      data: {
+        object: makeSubscription({
+          id: 'sub_conc_1',
+          customer: 'cus_conc_1',
+          status: 'active',
+        }) as unknown as Record<string, unknown>,
+      },
+    });
+    expect(tieSubRes.status).toBe(200);
+    expect(tieSubRes.body.outcome).toBe('reconciled');
+    expect((await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_conc_1' }).lean().exec())?.status).toBe('past_due');
+
+    // 3. Email change via customer.updated followed by admin reconciliation against older invoice preserves new email!
+    h.stripe.customers[0].email = 'new-email@example.test';
+    await h.postWebhook({
+      id: 'evt_conc_email_change',
+      type: 'customer.updated',
+      created: failTs + 100,
+      data: { object: { id: 'cus_conc_1', email: 'new-email@example.test' } },
+    });
+    h.stripe.invoicesBySub.set('sub_conc_1', [
+      makeInvoice({
+        id: 'in_conc_m1',
+        subscription: 'sub_conc_1',
+        customer: 'cus_conc_1',
+        customer_email: 'old-email@example.test', // frozen historical email on finalized invoice
+        charge: 'ch_conc_m1',
+        period_start: m1Start,
+        period_end: m1End,
+        lines: { data: [{ price: { id: PRICE_ID }, period: { start: m1Start, end: m1End } }] },
+      }),
+    ]);
+    h.stripe.charges.set('ch_conc_m1', { id: 'ch_conc_m1', amount: 500, amount_refunded: 0, refunded: false });
+
+    const recRes = await request(h.testApp)
+      .post('/admin/supporter/memberships/sub_conc_1/reconcile')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(recRes.status).toBe(200);
+    expect(recRes.body.membership.email).toBe('new-email@example.test');
+    expect((await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_conc_1' }).lean().exec())?.email).toBe('new-email@example.test');
   });
 });

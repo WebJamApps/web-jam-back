@@ -7977,6 +7977,50 @@
         }
       }
     },
+    "/supporter/membership/attempt": {
+      "post": {
+        "tags": [
+          "supporters"
+        ],
+        "operationId": "createSupporterCheckoutAttempt",
+        "summary": "Issue a server-signed, caller-bound checkout attempt token",
+        "description": "Public or authenticated. Issues a short-lived HMAC-signed attemptToken (and matching HttpOnly cookie) bound to the caller so retries reuse one Stripe Checkout Session while independent visitors receive distinct sessions.",
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Server-issued checkout attempt token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterAttemptResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          },
+          "503": {
+            "description": "Membership checkout is not configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/supporter/membership/checkout": {
       "post": {
         "tags": [
@@ -7984,7 +8028,7 @@
         ],
         "operationId": "createSupporterCheckout",
         "summary": "Start monthly supporter checkout",
-        "description": "Public or authenticated. Creates a Stripe Checkout Session for the single fixed monthly membership price (STRIPE_SUPPORTER_PRICE_ID, quantity 1) using a required signup idempotencyKey and explicit artist-site return URLs. Customer lookup, overlapping/recoverable subscription detection (409), and prior membership customer reuse run only when a verified bearer token proves ownership of the email; unverified requests never bind an existing Stripe customer or disclose membership status.",
+        "description": "Public or authenticated. Creates a Stripe Checkout Session for the single fixed monthly membership price (STRIPE_SUPPORTER_PRICE_ID, quantity 1) using a server-issued caller-bound attemptToken (from POST /supporter/membership/attempt or HttpOnly cookie) and explicit artist-site return URLs configured in STRIPE_SUPPORTER_RETURN_ORIGINS. Customer lookup, stale-conflict refresh against Stripe, overlapping/recoverable subscription detection (409), and prior membership customer reuse run only when a positively verified bearer token proves ownership of the email.",
         "security": [
           {},
           {
@@ -12870,18 +12914,34 @@
           "paused"
         ]
       },
+      "SupporterAttemptResponse": {
+        "type": "object",
+        "required": [
+          "attemptToken",
+          "expiresAt"
+        ],
+        "properties": {
+          "attemptToken": {
+            "type": "string",
+            "description": "Server-signed, caller-bound attempt identifier for safe checkout retries."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "SupporterCheckoutInput": {
         "type": "object",
         "required": [
           "successUrl",
-          "cancelUrl",
-          "idempotencyKey"
+          "cancelUrl"
         ],
         "properties": {
           "email": {
             "type": "string",
             "format": "email",
-            "description": "Optional supporter email (used only to prefill Checkout on unverified calls; must match the signed-in account when authenticated)."
+            "description": "Optional supporter email (used only to prefill Checkout on unverified calls; must match the positively verified signed-in account when authenticated)."
           },
           "successUrl": {
             "type": "string",
@@ -12893,12 +12953,16 @@
             "format": "uri",
             "description": "Explicit artist-site return URL if Stripe Checkout is canceled."
           },
+          "attemptToken": {
+            "type": "string",
+            "description": "Server-issued caller-bound attempt token returned by POST /supporter/membership/attempt or a prior checkout response."
+          },
           "idempotencyKey": {
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
             "pattern": "^[A-Za-z0-9._:-]{1,128}$",
-            "description": "Required stable signup attempt identifier sent to Stripe as Idempotency-Key."
+            "description": "Optional client retry key combined with the server-issued caller binding (required only if no attemptToken or signed cookie is supplied)."
           }
         }
       },
@@ -12906,7 +12970,8 @@
         "type": "object",
         "required": [
           "sessionId",
-          "url"
+          "url",
+          "attemptToken"
         ],
         "properties": {
           "sessionId": {
@@ -12915,6 +12980,10 @@
           "url": {
             "type": "string",
             "format": "uri"
+          },
+          "attemptToken": {
+            "type": "string",
+            "description": "Server-issued caller-bound attempt token for idempotent retries."
           }
         }
       },

@@ -168,7 +168,7 @@ describe('supporter stripe-client', () => {
         // Invoice payments by invoice page 1 & page 2
         .mockResolvedValueOnce(Response.json({ data: [{ id: 'inpay_1', invoice: 'in_p2' }], has_more: true }))
         .mockResolvedValueOnce(Response.json({ data: [{ id: 'inpay_2', invoice: 'in_p2' }], has_more: false }))
-        // Invoice payments by payment_intent + charge
+        // Invoice payments by payment_intent + payment_record (only Stripe-supported types)
         .mockResolvedValueOnce(Response.json({ data: [{ id: 'inpay_1', invoice: 'in_p2' }], has_more: false }))
         .mockResolvedValueOnce(Response.json({ data: [{ id: 'inpay_1', invoice: 'in_p2' }, { id: 'inpay_3', invoice: 'in_p3' }], has_more: false }));
 
@@ -177,16 +177,23 @@ describe('supporter stripe-client', () => {
       const subs = await client.listSubscriptionsByCustomer('cus_p2');
       const invoices = await client.listInvoicesBySubscription('sub_p2');
       const byInv = await client.listInvoicePaymentsByInvoice('in_p2');
-      const byPay = await client.listInvoicePaymentsByPayment({ paymentIntentId: 'pi_1', chargeId: 'ch_1' });
+      const byPay = await client.listInvoicePaymentsByPayment({ paymentIntentId: 'pi_1', paymentRecordId: 'pr_1' });
+      const byEmpty = await client.listInvoicePaymentsByPayment({});
 
       expect(customers.map((c) => c.id)).toEqual(['cus_p1', 'cus_p2']);
       expect(subs.map((s) => s.id)).toEqual(['sub_p1', 'sub_p2']);
       expect(invoices.map((i) => i.id)).toEqual(['in_p1', 'in_p2']);
       expect(byInv.map((p) => p.id)).toEqual(['inpay_1', 'inpay_2']);
       expect(byPay.map((p) => p.id)).toEqual(['inpay_1', 'inpay_3']);
+      expect(byEmpty).toEqual([]);
       expect(String(fetchMock.mock.calls[1][0])).toContain('starting_after=cus_p1');
       expect(String(fetchMock.mock.calls[3][0])).toContain('starting_after=sub_p1');
       expect(String(fetchMock.mock.calls[5][0])).toContain('starting_after=in_p1');
+      // Verify ONLY supported payment[type] filters are ever sent to Stripe
+      const paymentFilterUrls = fetchMock.mock.calls
+        .map(([url]) => new URL(String(url)))
+        .filter((u) => u.pathname === '/v1/invoice_payments' && u.searchParams.has('payment[type]'));
+      expect(paymentFilterUrls.map((u) => u.searchParams.get('payment[type]'))).toEqual(['payment_intent', 'payment_record']);
     });
 
     it('retrieves customers, payment intents, subscriptions, invoices, charges and fails closed on API or cursor errors', async () => {

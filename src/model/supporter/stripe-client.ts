@@ -202,7 +202,7 @@ export interface StripeCheckoutSessionResult {
 
 export interface InvoicePaymentQuery {
   paymentIntentId?: string | null;
-  chargeId?: string | null;
+  paymentRecordId?: string | null;
 }
 
 export interface StripeMembershipClient {
@@ -438,6 +438,8 @@ export function createStripeClient(
         }
       };
 
+      // Stripe's /v1/invoice_payments list endpoint supports only payment[type]=payment_intent
+      // and payment[type]=payment_record; never query payment[type]=charge.
       if (query.paymentIntentId) {
         const byPi = await paginateStripeList<StripeInvoicePayment>(
           trimmedKey,
@@ -448,15 +450,15 @@ export function createStripeClient(
         );
         pushUnique(byPi);
       }
-      if (query.chargeId) {
-        const byCharge = await paginateStripeList<StripeInvoicePayment>(
+      if (query.paymentRecordId) {
+        const byRecord = await paginateStripeList<StripeInvoicePayment>(
           trimmedKey,
           fetchImpl,
           timeoutMs,
           '/invoice_payments',
-          { 'payment[type]': 'charge', 'payment[charge]': query.chargeId },
+          { 'payment[type]': 'payment_record', 'payment[payment_record]': query.paymentRecordId },
         );
-        pushUnique(byCharge);
+        pushUnique(byRecord);
       }
       return results;
     },

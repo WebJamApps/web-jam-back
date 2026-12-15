@@ -2,7 +2,6 @@ import type { Request, Response } from 'express';
 import { isObjectIdOrHexString } from 'mongoose';
 import authUtils from '#src/auth/authUtils.js';
 import userModel from '#src/model/user/user-schema.js';
-import { readStaticOrigins } from '#src/lib/cors.js';
 import { reportFailure } from '#src/lib/private-errors.js';
 import { normalizeEmail } from './membership-rules.js';
 import {
@@ -18,7 +17,7 @@ import {
 } from './stripe-client.js';
 
 const SUBSCRIPTION_ID_RE = /^sub_[A-Za-z0-9_]{4,120}$/;
-const PAGES_DEV_HOST_RE = /(?:^|\.)pages\.dev$/i;
+const ATTEMPT_COOKIE_NAME = 'webjam_supporter_attempt';
 
 function isValidStripeEvent(value: unknown): value is StripeEvent {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -32,25 +31,38 @@ function isValidStripeEvent(value: unknown): value is StripeEvent {
   return typeof obj === 'object' && obj !== null && !Array.isArray(obj);
 }
 
-// Restrict fallback static origins to explicit artist-site entries only,
-// never wildcard Cloudflare Pages hosts.
-function readExplicitArtistOrigins(): string[] {
-  const explicit: string[] = [];
-  for (const raw of readStaticOrigins()) {
-    try {
-      const parsed = new URL(raw);
-      if (PAGES_DEV_HOST_RE.test(parsed.hostname)) continue;
-      explicit.push(parsed.origin);
-    } catch {
-      // Ignore malformed env entries
+function readCookieValue(req: Request, name: string): string | null {
+  const raw = req.headers.cookie;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      const value = part.slice(idx + 1).trim();
+      return value || null;
     }
   }
-  return explicit;
+  return null;
+}
+
+function setAttemptCookie(res: Response, attemptToken: string): void {
+  const parts = [
+    `${ATTEMPT_COOKIE_NAME}=${attemptToken}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/supporter/membership/checkout',
+    'Max-Age=3600',
+  ];
+  if (process.env.NODE_ENV === 'production') {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 type VerifiedCallerOutcome =
   | { status: 'anonymous' }
-  | { status: 'verified'; email: string }
+  | { status: 'verified'; userId: string; email: string }
   | { status: 'unauthorized' }
   | { status: 'storage_error' };
 
@@ -62,23 +74,25 @@ async function resolveVerifiedCallerEmail(req: Request): Promise<VerifiedCallerO
   if (!sub || !isObjectIdOrHexString(sub)) {
     return { status: 'unauthorized' };
   }
-  let user: { email?: string; verifiedEmail?: boolean } | null;
+  let user: { email?: string; verifiedEmail?: boolean | null } | null;
   try {
     user = await userModel.findById(sub).select('email verifiedEmail').lean().exec() as {
       email?: string;
-      verifiedEmail?: boolean;
+      verifiedEmail?: boolean | null;
     } | null;
   } catch {
     return { status: 'storage_error' };
   }
-  if (!user || user.verifiedEmail === false) {
+  // Require explicit positive email verification (`verifiedEmail === true`);
+  // missing, null, or false values must never qualify for customer reuse.
+  if (!user || user.verifiedEmail !== true) {
     return { status: 'unauthorized' };
   }
   const email = normalizeEmail(user.email);
   if (!email) {
     return { status: 'unauthorized' };
   }
-  return { status: 'verified', email };
+  return { status: 'verified', userId: sub, email };
 }
 
 export interface SupporterControllerDeps {
@@ -100,8 +114,35 @@ export class SupporterController {
   constructor(deps: SupporterControllerDeps = {}) {
     this.service = deps.service ?? new MembershipService();
     this.getConfig = deps.getConfig ?? (() => readSupporterConfig());
-    this.getAllowedOrigins = deps.getAllowedOrigins ?? (() => readExplicitArtistOrigins());
+    // Fail closed when STRIPE_SUPPORTER_RETURN_ORIGINS is missing or malformed;
+    // never inherit unrelated tenant origins from the shared CORS AllowUrl list.
+    this.getAllowedOrigins = deps.getAllowedOrigins ?? (() => []);
     this.nowFn = deps.now ?? (() => new Date());
+  }
+
+  async createAttempt(req: Request, res: Response): Promise<void> {
+    const caller = await resolveVerifiedCallerEmail(req);
+    if (caller.status === 'unauthorized') {
+      reportFailure('authentication', 'invalid');
+      res.status(401).json({ message: 'Authentication failed' });
+      return;
+    }
+    if (caller.status === 'storage_error') {
+      reportFailure('authentication', 'storage');
+      res.status(500).json({ message: 'Authentication failed' });
+      return;
+    }
+
+    const issued = this.service.issueCheckoutAttemptToken(caller.status === 'verified' ? caller.userId : null);
+    if (!issued.ok) {
+      res.status(503).json({ message: issued.message });
+      return;
+    }
+    setAttemptCookie(res, issued.attemptToken);
+    res.status(201).json({
+      attemptToken: issued.attemptToken,
+      expiresAt: issued.expiresAt,
+    });
   }
 
   async createCheckout(req: Request, res: Response): Promise<void> {
@@ -123,9 +164,12 @@ export class SupporterController {
         {
           email: body.email,
           verifiedEmail: caller.status === 'verified' ? caller.email : null,
+          callerUserId: caller.status === 'verified' ? caller.userId : null,
           successUrl: body.successUrl,
           cancelUrl: body.cancelUrl,
           idempotencyKey: body.idempotencyKey,
+          attemptToken: body.attemptToken,
+          cookieAttemptToken: readCookieValue(req, ATTEMPT_COOKIE_NAME),
         },
         this.getAllowedOrigins(),
       );
@@ -149,9 +193,11 @@ export class SupporterController {
         });
         return;
       }
+      setAttemptCookie(res, result.attemptToken);
       res.status(201).json({
         sessionId: result.sessionId,
         url: result.url,
+        attemptToken: result.attemptToken,
       });
     } catch (err) {
       const category = err instanceof StripeApiError ? 'delivery' : 'storage';
@@ -219,7 +265,8 @@ export class SupporterController {
     } catch (err) {
       const category = err instanceof StripeApiError ? 'delivery' : 'storage';
       reportFailure('supporter-webhook', category);
-      res.status(500).json({ message: 'Unable to reconcile membership event' });
+      const status = err instanceof StripeApiError && err.status === 503 ? 503 : 500;
+      res.status(status).json({ message: 'Unable to reconcile membership event' });
     }
   }
 
