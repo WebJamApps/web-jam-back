@@ -26,7 +26,8 @@ describe('Artist scoping', () => {
       name: 'josh', email: 'super@example.com', userType: allowedRole, privileges: ['gig:create'],
     }) as unknown as { _id: { toString(): string } };
     const tim = await userModel.create({
-      name: 'tim', email: 'tim@example.com', userType: allowedRole, artist: 'tim', privileges: ['gig:create', 'gig:edit', 'gig:delete'],
+      name: 'tim', email: 'tim@example.com', userType: allowedRole, artist: 'tim',
+      privileges: ['gig:create', 'gig:edit', 'gig:delete', 'gig:announce'],
     }) as unknown as { _id: { toString(): string } };
     superUser = { _id: su._id.toString() };
     timAdmin = { _id: tim._id.toString() };
@@ -99,6 +100,34 @@ describe('Artist scoping', () => {
     r = await request(app).delete(`/gig/${g._id}`).set({ origin: allowedUrl }).set('Authorization', auth(timAdmin._id));
     expect(r.status).toBe(403);
     expect(await GigModel.findById(String(g._id))).not.toBeNull();
+  });
+
+  it('scoped admin can read their own gig and book by id, but cannot read or announce another artist record (403)', async () => {
+    const ownGig = await GigModel.create({ venue: 'Tim Stage', artist: 'tim' });
+    const otherGig = await GigModel.create({ venue: 'JaM Only' });
+    const ownBook = await BookModel.create({ title: 'Tim Bio', type: 'bio', artist: 'tim' });
+    const otherBook = await BookModel.create({ title: 'JaM Bio', type: 'bio' });
+
+    r = await request(app).get(`/gig/${ownGig._id}`).set({ origin: allowedUrl }).set('Authorization', auth(timAdmin._id));
+    expect(r.status).toBe(200);
+    expect(r.body.venue).toBe('Tim Stage');
+
+    r = await request(app).get(`/gig/${otherGig._id}`).set({ origin: allowedUrl }).set('Authorization', auth(timAdmin._id));
+    expect(r.status).toBe(403);
+
+    r = await request(app).get(`/book/${ownBook._id}`).set({ origin: allowedUrl }).set('Authorization', auth(timAdmin._id));
+    expect(r.status).toBe(200);
+    expect(r.body.title).toBe('Tim Bio');
+
+    r = await request(app).get(`/book/${otherBook._id}`).set({ origin: allowedUrl }).set('Authorization', auth(timAdmin._id));
+    expect(r.status).toBe(403);
+
+    r = await request(app).get('/gig/not-an-object-id').set({ origin: allowedUrl }).set('Authorization', auth(timAdmin._id));
+    expect(r.status).toBe(400);
+
+    r = await request(app).post(`/gig/${otherGig._id}/announce`).set({ origin: allowedUrl })
+      .set('Authorization', auth(timAdmin._id)).send({ caption: 'Cross-tenant attempt' });
+    expect(r.status).toBe(403);
   });
 
   it('scoped admin can delete their own record', async () => {

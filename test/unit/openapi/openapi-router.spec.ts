@@ -189,6 +189,31 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
   });
 
   describe('OpenAPI Specification Content Verification', () => {
+    it('documents SC2RS artist tenancy, verified booking routing, and song ownerArtist separation', () => {
+      const { paths, components } = JSON.parse(fs.readFileSync(resolveOpenApiPath(), 'utf8'));
+      for (const route of ['/sc2rs/public/bands', '/sc2rs/public/bands/{slug}', '/sc2rs/public/bands/{slug}/catalog']) {
+        expect(paths[route].get.security).toEqual([]);
+      }
+      for (const [route, methods] of [
+        ['/sc2rs/bands', ['get', 'post']],
+        ['/sc2rs/bands/{id}', ['get', 'put']],
+        ['/sc2rs/bands/{id}/booking-destination', ['get']],
+      ] as const) {
+        for (const method of methods) {
+          expect(paths[route][method].security).toEqual([{ bearerAuth: [] }]);
+        }
+      }
+      expect(components.schemas.Sc2rsBandPublic.properties).not.toHaveProperty('bookingRouting');
+      expect(components.schemas.Sc2rsBandPublic.properties).not.toHaveProperty('ownerUserIds');
+      expect(components.schemas.Sc2rsBandPublic.properties).not.toHaveProperty('privateNotes');
+      expect(components.schemas.Sc2rsBandCreate.required).toEqual(['slug']);
+      expect(components.schemas.Sc2rsBandUpdate.required).toEqual(['version']);
+      expect(components.schemas.SongPublic.properties).toHaveProperty('ownerArtist');
+      expect(components.schemas.SongPublic.properties).toHaveProperty('artist');
+      expect(components.schemas.Song.properties).toHaveProperty('ownerArtist');
+      expect(paths['/song'].get.parameters.map((p: { name: string }) => p.name)).toContain('ownerArtist');
+    });
+
     it('separates owner-only OHAF submissions and revisions from the approved listing contract', () => {
       const { paths, components } = JSON.parse(fs.readFileSync(resolveOpenApiPath(), 'utf8'));
       const requests = paths['/ohaf/requests'];

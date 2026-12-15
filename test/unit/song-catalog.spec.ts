@@ -54,7 +54,7 @@ describe('Song catalog public boundary', () => {
 
   it('returns only the explicit public fields, even for fully populated rights and unknown future fields', async () => {
     vi.spyOn(facade, 'find').mockResolvedValue([{
-      _id: 'fixture-id', title: 'Fictional Song', artist: 'Fictional Performer', category: 'original',
+      _id: 'fixture-id', title: 'Fictional Song', artist: 'Fictional Performer', ownerArtist: 'jammusic', category: 'original',
       composer: 'Legacy display text', album: 'Fictional Release', year: 2026,
       url: 'https://example.invalid/song', image: 'https://example.invalid/image', orderBy: 1,
       ...rights, futurePrivateField: 'must stay private',
@@ -72,7 +72,10 @@ describe('Song catalog public boundary', () => {
       title: 'Fictional Song', bmiWorkNumber: 'probe', '$where': 'probe',
       'generativeAi.status': 'used', 'recordings.performers.name': 'probe', 'splitSheets.version': '1',
     });
-    expect(find).toHaveBeenCalledWith({ title: 'Fictional Song' });
+    expect(find).toHaveBeenCalledWith({
+      title: 'Fictional Song',
+      $or: [{ ownerArtist: { $exists: false } }, { ownerArtist: null }, { ownerArtist: 'jammusic' }],
+    });
   });
 
   it('returns a generic read error without leaking database/rights details', async () => {

@@ -1,5 +1,5 @@
 import {
-  DEFAULT_ARTIST, normalizeArtist, artistListFilter, artistGrantForEmail,
+  DEFAULT_ARTIST, isArtistSlug, normalizeArtist, artistOwnershipFilter, artistListFilter, artistGrantForEmail,
 } from '#src/lib/artist.js';
 
 describe('lib/artist', () => {
@@ -8,6 +8,31 @@ describe('lib/artist', () => {
 
   it('exposes the default artist', () => {
     expect(DEFAULT_ARTIST).toBe('jammusic');
+  });
+
+  it('validates canonical artist slugs strictly', () => {
+    expect(isArtistSlug('tim')).toBe(true);
+    expect(isArtistSlug('jammusic')).toBe(true);
+    expect(isArtistSlug('river-road-trio')).toBe(true);
+    expect(isArtistSlug('a')).toBe(false);
+    expect(isArtistSlug('River Road')).toBe(false);
+    expect(isArtistSlug('Tim')).toBe(false);
+    expect(isArtistSlug('-leading')).toBe(false);
+    expect(isArtistSlug('trailing-')).toBe(false);
+    expect(isArtistSlug('double--hyphen')).toBe(false);
+    expect(isArtistSlug('x'.repeat(65))).toBe(false);
+    expect(isArtistSlug(null)).toBe(false);
+  });
+
+  it('artistOwnershipFilter builds exact filters for custom ownership fields such as ownerArtist', () => {
+    expect(artistOwnershipFilter('tim', 'ownerArtist')).toEqual({ ownerArtist: 'tim' });
+    expect(artistOwnershipFilter('river-road', 'ownerArtist')).toEqual({ ownerArtist: 'river-road' });
+    expect(artistOwnershipFilter(undefined, 'ownerArtist')).toEqual({
+      $or: [{ ownerArtist: { $exists: false } }, { ownerArtist: null }, { ownerArtist: 'jammusic' }],
+    });
+    expect(artistOwnershipFilter('jammusic', 'ownerArtist')).toEqual({
+      $or: [{ ownerArtist: { $exists: false } }, { ownerArtist: null }, { ownerArtist: 'jammusic' }],
+    });
   });
 
   it('normalizeArtist falls back to the default for blank/non-string', () => {
