@@ -8057,7 +8057,7 @@
             }
           },
           "400": {
-            "description": "Missing or invalid idempotencyKey, redirect URL origin, or email address.",
+            "description": "Missing or invalid attemptToken (required for anonymous checkout), idempotencyKey, redirect URL origin, or email address.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8070,7 +8070,7 @@
             "$ref": "#/components/responses/NotLoggedIn"
           },
           "403": {
-            "description": "Provided email does not match the signed-in account.",
+            "description": "Provided email or attemptToken does not match the signed-in account.",
             "content": {
               "application/json": {
                 "schema": {
@@ -12955,14 +12955,14 @@
           },
           "attemptToken": {
             "type": "string",
-            "description": "Server-issued caller-bound attempt token returned by POST /supporter/membership/attempt or a prior checkout response."
+            "description": "Server-issued caller-bound attempt token returned by POST /supporter/membership/attempt (or supplied via the webjam_supporter_attempt cookie). Required for anonymous checkout; optional for verified signed-in callers supplying a stable idempotencyKey."
           },
           "idempotencyKey": {
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
             "pattern": "^[A-Za-z0-9._:-]{1,128}$",
-            "description": "Optional client retry key combined with the server-issued caller binding (required only if no attemptToken or signed cookie is supplied)."
+            "description": "Optional client retry key. For verified signed-in callers without an explicit body attemptToken, binds retries stably to the signed-in account even when the returned cookie is echoed back."
           }
         }
       },

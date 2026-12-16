@@ -356,48 +356,54 @@ describe('Supporter monthly membership (database-backed)', () => {
 
     h.stripe.subscriptions.set('sub_fixture_1', makeSubscription({ id: 'sub_fixture_1', status: 'active' }));
 
-    // 1. Server-issued attempt token reuses ONE session on retry, while two independent visitors get DIFFERENT sessions
-    const missingKey = await request(h.testApp)
+    // 1. Anonymous checkout requires a server-issued attemptToken; simultaneous first submissions reuse ONE session,
+    // while two independent visitors get DIFFERENT sessions, and verified cookie-preserving retries keep ONE key!
+    const missingToken = await request(h.testApp)
       .post('/supporter/membership/checkout')
       .send({
+        idempotencyKey: 'attempt_anon_no_token',
         successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
         cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
       });
-    expect(missingKey.status).toBe(400);
+    expect(missingToken.status).toBe(400);
 
-    const attemptRes = await request(h.testApp).post('/supporter/membership/attempt').send({});
-    expect(attemptRes.status).toBe(201);
-    const visitorOneToken = String(attemptRes.body.attemptToken);
+    const attemptRes1 = await request(h.testApp).post('/supporter/membership/attempt').send({});
+    expect(attemptRes1.status).toBe(201);
+    const visitorOneToken = String(attemptRes1.body.attemptToken);
 
-    const firstCheckout = await request(h.testApp)
-      .post('/supporter/membership/checkout')
-      .send({
-        attemptToken: visitorOneToken,
-        idempotencyKey: 'attempt_anon_1',
-        successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
-        cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
-      });
+    const [firstCheckout, dupCheckout] = await Promise.all([
+      request(h.testApp)
+        .post('/supporter/membership/checkout')
+        .send({
+          attemptToken: visitorOneToken,
+          idempotencyKey: 'attempt_anon_1',
+          successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+          cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+        }),
+      request(h.testApp)
+        .post('/supporter/membership/checkout')
+        .send({
+          attemptToken: visitorOneToken,
+          idempotencyKey: 'attempt_anon_1',
+          successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+          cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+        }),
+    ]);
     expect(firstCheckout.status).toBe(201);
-    expect(firstCheckout.body).not.toHaveProperty('reusedCustomer');
-
-    const dupCheckout = await request(h.testApp)
-      .post('/supporter/membership/checkout')
-      .send({
-        attemptToken: visitorOneToken,
-        idempotencyKey: 'attempt_anon_1',
-        successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
-        cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
-      });
     expect(dupCheckout.status).toBe(201);
+    expect(firstCheckout.body).not.toHaveProperty('reusedCustomer');
     expect(dupCheckout.body.sessionId).toBe(firstCheckout.body.sessionId);
     expect(h.stripe.checkoutCalls[0].idempotencyKey).toBe(h.stripe.checkoutCalls[1].idempotencyKey);
     expect(h.stripe.checkoutCalls[0].customerId).toBeUndefined();
     expect(h.stripe.checkoutCalls[0].priceId).toBe(PRICE_ID);
 
-    // An independent anonymous visitor sending the exact same client key & URLs gets a DISTINCT session!
+    // An independent anonymous visitor with their own attemptToken sending the exact same client key & URLs gets a DISTINCT session!
+    const attemptRes2 = await request(h.testApp).post('/supporter/membership/attempt').send({});
+    expect(attemptRes2.status).toBe(201);
     const visitorTwoCheckout = await request(h.testApp)
       .post('/supporter/membership/checkout')
       .send({
+        attemptToken: String(attemptRes2.body.attemptToken),
         idempotencyKey: 'attempt_anon_1',
         successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
         cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
@@ -405,6 +411,32 @@ describe('Supporter monthly membership (database-backed)', () => {
     expect(visitorTwoCheckout.status).toBe(201);
     expect(visitorTwoCheckout.body.sessionId).not.toBe(firstCheckout.body.sessionId);
     expect(h.stripe.checkoutCalls[2].idempotencyKey).not.toBe(h.stripe.checkoutCalls[0].idempotencyKey);
+
+    // Verified caller starting with a client idempotencyKey keeps the EXACT SAME Stripe key when echoing the returned Set-Cookie!
+    const authFirst = await request(h.testApp)
+      .post('/supporter/membership/checkout')
+      .set('Authorization', `Bearer ${formerToken}`)
+      .send({
+        idempotencyKey: 'auth_cookie_retry_key',
+        successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+        cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+      });
+    expect(authFirst.status).toBe(201);
+    const setCookieHeader = authFirst.headers['set-cookie'];
+    const cookiePair = String(Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader).split(';')[0];
+    const authRetry = await request(h.testApp)
+      .post('/supporter/membership/checkout')
+      .set('Authorization', `Bearer ${formerToken}`)
+      .set('Cookie', cookiePair)
+      .send({
+        idempotencyKey: 'auth_cookie_retry_key',
+        successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+        cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+      });
+    expect(authRetry.status).toBe(201);
+    expect(authRetry.body.sessionId).toBe(authFirst.body.sessionId);
+    expect(h.stripe.checkoutCalls[h.stripe.checkoutCalls.length - 1].idempotencyKey)
+      .toBe(h.stripe.checkoutCalls[h.stripe.checkoutCalls.length - 2].idempotencyKey);
 
     // 2. Checkout return alone grants NO paid period
     const checkoutEvt: StripeEvent = {
@@ -465,10 +497,12 @@ describe('Supporter monthly membership (database-backed)', () => {
     expect(rSameInvoice.body.outcome).toBe('duplicate-invoice');
 
     // Unverified request supplying the active member's email MUST NOT bind a customer or learn membership status!
+    const probeAttempt = await request(h.testApp).post('/supporter/membership/attempt').send({});
     const unverifiedProbe = await request(h.testApp)
       .post('/supporter/membership/checkout')
       .send({
         email: 'supporter@example.test',
+        attemptToken: String(probeAttempt.body.attemptToken),
         idempotencyKey: 'probe_unverified_1',
         successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
         cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
@@ -1316,10 +1350,12 @@ describe('Supporter monthly membership (database-backed)', () => {
 
     // Unconfigured portal & checkout -> 503; Stripe outage -> 502
     h.setStripeEnabled(true);
+    const outageAttempt = await request(h.testApp).post('/supporter/membership/attempt').send({});
     vi.spyOn(h.stripe, 'createCheckoutSession').mockRejectedValueOnce(new StripeApiError(502, 'Stripe outage'));
     expect((await request(h.testApp)
       .post('/supporter/membership/checkout')
       .send({
+        attemptToken: String(outageAttempt.body.attemptToken),
         idempotencyKey: 'attempt_outage',
         successUrl: `${ALLOWED_ORIGIN}/ok`,
         cancelUrl: `${ALLOWED_ORIGIN}/cancel`,
@@ -1571,6 +1607,7 @@ describe('Supporter monthly membership (database-backed)', () => {
 
     const checkout = await service.startMembershipCheckout({
       verifiedEmail: 'delayed@example.test',
+      callerUserId: '507f1f77bcf86cd799439011',
       idempotencyKey: 'attempt_paged_conflict',
       successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
       cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
@@ -1993,5 +2030,338 @@ describe('Supporter monthly membership (database-backed)', () => {
     expect(recRes.status).toBe(200);
     expect(recRes.body.membership.email).toBe('new-email@example.test');
     expect((await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_conc_1' }).lean().exec())?.email).toBe('new-email@example.test');
+  });
+
+  it('requires explicit USD currency on webhooks and reconciliation, and checks live price and email before blocking signup', async () => {
+    const h = makeTestHarness(new Date('2026-01-15T12:00:00.000Z'));
+    const start = Math.floor(new Date('2026-01-01T00:00:00.000Z').getTime() / 1000);
+    const end = Math.floor(new Date('2026-02-01T00:00:00.000Z').getTime() / 1000);
+
+    // 1. EUR and missing-currency invoices are rejected on BOTH webhook AND reconciliation!
+    h.stripe.customers.push({ id: 'cus_fx_1', email: 'fx@example.test' });
+    h.stripe.subscriptions.set('sub_fx_1', makeSubscription({ id: 'sub_fx_1', customer: 'cus_fx_1', status: 'active' }));
+    const eurInvoice = makeInvoice({
+      id: 'in_fx_eur',
+      subscription: 'sub_fx_1',
+      customer: 'cus_fx_1',
+      customer_email: 'fx@example.test',
+      currency: 'eur',
+      period_start: start,
+      period_end: end,
+    });
+    const noCurInvoice = makeInvoice({
+      id: 'in_fx_none',
+      subscription: 'sub_fx_1',
+      customer: 'cus_fx_1',
+      customer_email: 'fx@example.test',
+      currency: undefined,
+      period_start: start,
+      period_end: end,
+    });
+    expect((await h.postWebhook({
+      id: 'evt_fx_eur',
+      type: 'invoice.paid',
+      created: start + 10,
+      data: { object: eurInvoice as unknown as Record<string, unknown> },
+    })).body.outcome).toBe('ignored');
+    expect((await h.postWebhook({
+      id: 'evt_fx_none',
+      type: 'invoice.paid',
+      created: start + 11,
+      data: { object: noCurInvoice as unknown as Record<string, unknown> },
+    })).body.outcome).toBe('ignored');
+
+    h.stripe.invoicesBySub.set('sub_fx_1', [eurInvoice, noCurInvoice]);
+    const fxRec = await request(h.testApp)
+      .post('/admin/supporter/memberships/sub_fx_1/reconcile')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(fxRec.status).toBe(200);
+    expect(fxRec.body.membership).toMatchObject({
+      confirmedInvoiceCount: 0,
+      isCurrentMember: false,
+    });
+
+    // 2. Stale local email match whose live Stripe subscription has a DIFFERENT price OR moved to a DIFFERENT email must NOT block signup!
+    await musicMembershipModel.create({
+      stripeSubscriptionId: 'sub_diff_price',
+      stripeCustomerId: 'cus_diff_price',
+      email: 'supporter@example.test',
+      priceId: PRICE_ID,
+      status: 'active',
+    });
+    h.stripe.customers.push({ id: 'cus_diff_price', email: 'supporter@example.test', created: 50 });
+    h.stripe.subscriptions.set('sub_diff_price', makeSubscription({
+      id: 'sub_diff_price',
+      customer: 'cus_diff_price',
+      status: 'active',
+      items: { data: [{ price: { id: OTHER_PRICE_ID }, current_period_start: start, current_period_end: end }] },
+    }));
+
+    await musicMembershipModel.create({
+      stripeSubscriptionId: 'sub_moved_email',
+      stripeCustomerId: 'cus_moved_email',
+      email: 'supporter@example.test',
+      priceId: PRICE_ID,
+      status: 'active',
+    });
+    h.stripe.customers.push({ id: 'cus_moved_email', email: 'moved-away@example.test', created: 60 });
+    h.stripe.subscriptions.set('sub_moved_email', makeSubscription({
+      id: 'sub_moved_email',
+      customer: 'cus_moved_email',
+      status: 'active',
+    }));
+
+    const allowedSignup = await request(h.testApp)
+      .post('/supporter/membership/checkout')
+      .set('Authorization', `Bearer ${supporterToken}`)
+      .send({
+        idempotencyKey: 'allow_after_price_and_email_drift',
+        successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+        cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+      });
+    expect(allowedSignup.status).toBe(201);
+    expect((await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_moved_email' }).lean().exec())?.email)
+      .toBe('moved-away@example.test');
+  });
+
+  it('covers first subscription lookup pause, in-flight customer edits during reconciliation, and same-second failures with and without API client', async () => {
+    const h = makeTestHarness(new Date('2026-02-05T12:00:00.000Z'));
+    const m1Start = Math.floor(new Date('2026-01-01T00:00:00.000Z').getTime() / 1000);
+    const m1End = Math.floor(new Date('2026-02-01T00:00:00.000Z').getTime() / 1000);
+    const failTs = m1End + 60;
+
+    // 1. Pause during the FIRST retrieveSubscription call inside handleInvoicePaid while a newer failure commits!
+    h.stripe.customers.push({ id: 'cus_first_pause', email: 'first-pause@example.test' });
+    h.stripe.subscriptions.set('sub_first_pause', makeSubscription({
+      id: 'sub_first_pause',
+      customer: 'cus_first_pause',
+      status: 'active',
+    }));
+
+    let releaseFirstSub!: () => void;
+    const pauseFirstSub = new Promise<void>((resolve) => { releaseFirstSub = resolve; });
+    let enteredFirstSub!: () => void;
+    const reachedFirstSub = new Promise<void>((resolve) => { enteredFirstSub = resolve; });
+
+    const origRetrieveSub = h.stripe.retrieveSubscription.bind(h.stripe);
+    vi.spyOn(h.stripe, 'retrieveSubscription').mockImplementationOnce(async (id: string) => {
+      const staleActive = await origRetrieveSub(id);
+      enteredFirstSub();
+      await pauseFirstSub;
+      return staleActive;
+    });
+
+    const paidFirstPromise = h.service.processStripeWebhookEvent({
+      id: 'evt_first_pause_paid',
+      type: 'invoice.paid',
+      created: m1Start + 10,
+      data: {
+        object: makeInvoice({
+          id: 'in_first_pause_m1',
+          subscription: 'sub_first_pause',
+          customer: 'cus_first_pause',
+          customer_email: 'first-pause@example.test',
+          period_start: m1Start,
+          period_end: m1End,
+          lines: { data: [{ price: { id: PRICE_ID }, period: { start: m1Start, end: m1End } }] },
+        }) as unknown as Record<string, unknown>,
+      },
+    });
+
+    await reachedFirstSub;
+    h.stripe.subscriptions.set('sub_first_pause', makeSubscription({
+      id: 'sub_first_pause',
+      customer: 'cus_first_pause',
+      status: 'past_due',
+    }));
+    await h.service.processStripeWebhookEvent({
+      id: 'evt_first_pause_fail',
+      type: 'invoice.payment_failed',
+      created: failTs,
+      data: {
+        object: makeInvoice({
+          id: 'in_first_pause_m2_fail',
+          subscription: 'sub_first_pause',
+          customer: 'cus_first_pause',
+          customer_email: 'first-pause@example.test',
+          status: 'open',
+          amount_paid: 0,
+        }) as unknown as Record<string, unknown>,
+      },
+    });
+
+    releaseFirstSub();
+    await paidFirstPromise;
+
+    const afterFirstPause = await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_first_pause' }).lean().exec();
+    expect(afterFirstPause?.status).toBe('past_due');
+    expect(afterFirstPause?.paymentFailedAt).not.toBeNull();
+    expect(afterFirstPause?.lastFailureInvoiceId).toBe('in_first_pause_m2_fail');
+
+    // 2. Customer edit while reconciliation is in flight (paused during listInvoicesBySubscription) is preserved!
+    h.stripe.customers.push({
+      id: 'cus_inflight_1',
+      email: 'before-edit@example.test',
+      invoice_settings: { default_payment_method: 'pm_before' },
+    });
+    h.stripe.subscriptions.set('sub_inflight_1', makeSubscription({
+      id: 'sub_inflight_1',
+      customer: 'cus_inflight_1',
+      status: 'active',
+      default_payment_method: null,
+    }));
+    h.stripe.invoicesBySub.set('sub_inflight_1', [
+      makeInvoice({
+        id: 'in_inflight_m1',
+        subscription: 'sub_inflight_1',
+        customer: 'cus_inflight_1',
+        customer_email: 'before-edit@example.test',
+        charge: 'ch_inflight_m1',
+        period_start: m1Start,
+        period_end: m1End,
+        lines: { data: [{ price: { id: PRICE_ID }, period: { start: m1Start, end: m1End } }] },
+      }),
+    ]);
+    h.stripe.charges.set('ch_inflight_m1', { id: 'ch_inflight_m1', amount: 500, amount_refunded: 0, refunded: false });
+    await musicMembershipModel.create({
+      stripeSubscriptionId: 'sub_inflight_1',
+      stripeCustomerId: 'cus_inflight_1',
+      email: 'before-edit@example.test',
+      priceId: PRICE_ID,
+      status: 'active',
+      defaultPaymentMethodId: 'pm_before',
+    });
+
+    let releaseInvList!: () => void;
+    const pauseInvList = new Promise<void>((resolve) => { releaseInvList = resolve; });
+    let enteredInvList!: () => void;
+    const reachedInvList = new Promise<void>((resolve) => { enteredInvList = resolve; });
+
+    const origListInv = h.stripe.listInvoicesBySubscription.bind(h.stripe);
+    vi.spyOn(h.stripe, 'listInvoicesBySubscription').mockImplementationOnce(async (id: string) => {
+      enteredInvList();
+      await pauseInvList;
+      return origListInv(id);
+    });
+
+    const reconcilePromise = h.service.reconcileSubscription('sub_inflight_1');
+    await reachedInvList;
+
+    // Customer updates email and removes default payment method while reconciliation is in flight!
+    const custIdx = h.stripe.customers.findIndex((c) => c.id === 'cus_inflight_1');
+    h.stripe.customers[custIdx] = {
+      id: 'cus_inflight_1',
+      email: 'after-edit@example.test',
+      invoice_settings: { default_payment_method: null },
+    };
+    await h.service.processStripeWebhookEvent({
+      id: 'evt_inflight_cust_edit',
+      type: 'customer.updated',
+      created: failTs + 50,
+      data: {
+        object: {
+          id: 'cus_inflight_1',
+          email: 'after-edit@example.test',
+          invoice_settings: { default_payment_method: null },
+        },
+      },
+    });
+
+    releaseInvList();
+    await reconcilePromise;
+
+    const afterInflight = await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_inflight_1' }).lean().exec();
+    expect(afterInflight?.email).toBe('after-edit@example.test');
+    expect(afterInflight?.defaultPaymentMethodId).toBeNull();
+
+    // 3. Same-second failures in BOTH delivery orders, WITH and WITHOUT the Stripe API client!
+    const tieTs = failTs + 200;
+    // Order A: invoice.paid first, then SAME-SECOND invoice.payment_failed
+    h.stripe.customers.push({ id: 'cus_tie_a', email: 'tie-a@example.test' });
+    h.stripe.subscriptions.set('sub_tie_a', makeSubscription({ id: 'sub_tie_a', customer: 'cus_tie_a', status: 'active' }));
+    await h.postWebhook({
+      id: 'evt_tie_a_paid',
+      type: 'invoice.paid',
+      created: tieTs,
+      data: {
+        object: makeInvoice({
+          id: 'in_tie_a_m1',
+          subscription: 'sub_tie_a',
+          customer: 'cus_tie_a',
+          customer_email: 'tie-a@example.test',
+          period_start: m1Start,
+          period_end: m1End,
+          lines: { data: [{ price: { id: PRICE_ID }, period: { start: m1Start, end: m1End } }] },
+        }) as unknown as Record<string, unknown>,
+      },
+    });
+
+    // Without Stripe client: tied failure MUST return retryable 503 and NOT consume evt_tie_a_fail!
+    h.setStripeEnabled(false);
+    const tieFailEvent: StripeEvent = {
+      id: 'evt_tie_a_fail',
+      type: 'invoice.payment_failed',
+      created: tieTs,
+      data: {
+        object: makeInvoice({
+          id: 'in_tie_a_m2_fail',
+          subscription: 'sub_tie_a',
+          customer: 'cus_tie_a',
+          customer_email: 'tie-a@example.test',
+          status: 'open',
+          amount_paid: 0,
+        }) as unknown as Record<string, unknown>,
+      },
+    };
+    const tieOfflineRes = await h.postWebhook(tieFailEvent);
+    expect(tieOfflineRes.status).toBe(503);
+
+    // Recover Stripe client with live past_due subscription and replay evt_tie_a_fail -> retains BOTH failure fields!
+    h.setStripeEnabled(true);
+    h.stripe.subscriptions.set('sub_tie_a', makeSubscription({ id: 'sub_tie_a', customer: 'cus_tie_a', status: 'past_due' }));
+    const tieRecoveredRes = await h.postWebhook(tieFailEvent);
+    expect(tieRecoveredRes.status).toBe(200);
+    expect(tieRecoveredRes.body.outcome).toBe('reconciled');
+    const afterTieA = await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_tie_a' }).lean().exec();
+    expect(afterTieA?.status).toBe('past_due');
+    expect(afterTieA?.paymentFailedAt).not.toBeNull();
+    expect(afterTieA?.lastFailureInvoiceId).toBe('in_tie_a_m2_fail');
+
+    // Order B: invoice.payment_failed first, then SAME-SECOND customer.subscription.updated (offline 503 -> replay preserves failure!)
+    h.stripe.customers.push({ id: 'cus_tie_b', email: 'tie-b@example.test' });
+    h.stripe.subscriptions.set('sub_tie_b', makeSubscription({ id: 'sub_tie_b', customer: 'cus_tie_b', status: 'past_due' }));
+    await h.postWebhook({
+      id: 'evt_tie_b_fail',
+      type: 'invoice.payment_failed',
+      created: tieTs,
+      data: {
+        object: makeInvoice({
+          id: 'in_tie_b_fail',
+          subscription: 'sub_tie_b',
+          customer: 'cus_tie_b',
+          customer_email: 'tie-b@example.test',
+          status: 'open',
+          amount_paid: 0,
+        }) as unknown as Record<string, unknown>,
+      },
+    });
+    h.setStripeEnabled(false);
+    const tieSubEvent: StripeEvent = {
+      id: 'evt_tie_b_sub',
+      type: 'customer.subscription.updated',
+      created: tieTs,
+      data: {
+        object: makeSubscription({ id: 'sub_tie_b', customer: 'cus_tie_b', status: 'active' }) as unknown as Record<string, unknown>,
+      },
+    };
+    expect((await h.postWebhook(tieSubEvent)).status).toBe(503);
+    h.setStripeEnabled(true);
+    const tieBRec = await h.postWebhook(tieSubEvent);
+    expect(tieBRec.status).toBe(200);
+    expect(tieBRec.body.outcome).toBe('reconciled');
+    const afterTieB = await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_tie_b' }).lean().exec();
+    expect(afterTieB?.status).toBe('past_due');
+    expect(afterTieB?.paymentFailedAt).not.toBeNull();
+    expect(afterTieB?.lastFailureInvoiceId).toBe('in_tie_b_fail');
   });
 });
