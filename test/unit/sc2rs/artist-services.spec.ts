@@ -22,10 +22,12 @@ const removedOwner = new Types.ObjectId();
 const multiOwner = new Types.ObjectId();
 const capOnlyEditor = new Types.ObjectId();
 const legacyDuoEditor = new Types.ObjectId();
+const clcAdmin = new Types.ObjectId();
+const gigAnnouncer = new Types.ObjectId();
 const outsider = new Types.ObjectId();
 const testUserIds = [
   devUser, jamAdmin, timAdmin, riverOwner, trioOwner, removedOwner,
-  multiOwner, capOnlyEditor, legacyDuoEditor, outsider,
+  multiOwner, capOnlyEditor, legacyDuoEditor, clcAdmin, gigAnnouncer, outsider,
 ];
 const testSlugs = ['jammusic-sc2rs-test', 'tim-sc2rs-test', 'river-road', 'river-road-trio'];
 const testUrl = (name: string) => `https://example.invalid/sc2rs-test/${name}-${new Types.ObjectId().toString()}`;
@@ -179,7 +181,7 @@ beforeAll(async () => {
     { _id: jamAdmin, name: 'Duo Admin', email: `sc2rs-jam-${jamAdmin}@example.invalid`, userType: 'JaM-admin' },
     {
       _id: timAdmin, name: 'Tim Admin', email: `sc2rs-tim-${timAdmin}@example.invalid`,
-      userType: 'tim-admin', artist: 'tim-sc2rs-test',
+      userType: 'tim-sc2rs-test-admin', artist: 'tim-sc2rs-test',
     },
     { _id: riverOwner, name: 'River Owner', email: `sc2rs-river-${riverOwner}@example.invalid`, userType: bandOwnerRole },
     { _id: trioOwner, name: 'Trio Owner', email: `sc2rs-trio-${trioOwner}@example.invalid`, userType: bandOwnerRole },
@@ -192,6 +194,14 @@ beforeAll(async () => {
     {
       _id: legacyDuoEditor, name: 'Legacy Duo Editor', email: `sc2rs-legacy-${legacyDuoEditor}@example.invalid`,
       artist: 'jammusic', privileges: ['gig:create', 'gig:edit', 'gig:delete'],
+    },
+    {
+      _id: clcAdmin, name: 'Church Admin', email: `sc2rs-clc-${clcAdmin}@example.invalid`,
+      userType: 'clc-admin',
+    },
+    {
+      _id: gigAnnouncer, name: 'Gig Only Announcer', email: `sc2rs-announcer-${gigAnnouncer}@example.invalid`,
+      artist: 'jammusic', privileges: ['gig:announce'],
     },
     { _id: outsider, name: 'Outsider', email: `sc2rs-out-${outsider}@example.invalid`, userType: 'User' },
   ]);
@@ -897,5 +907,122 @@ describe('Song catalog ownership separated from performance and guest credits', 
     expect(routingRes.status).toBe(200);
     expect(validateAgainstOpenApiSchema(routingRes.body, 'Sc2rsBookingDestinationStatus', schemas)).toEqual([]);
     expect(validateAgainstOpenApiSchema({ ...routingRes.body, unexpected: true }, 'Sc2rsBookingDestinationStatus', schemas).length).toBeGreaterThan(0);
+  });
+
+  it('preserves restricted AUTH_ROLES for church admin and gig-only announcer while allowing band owners and explicit artist admins', async () => {
+    await provision(riverBand);
+    await provision({
+      slug: 'tim-sc2rs-test',
+      displayName: 'Tim Sherman Music',
+      domains: ['tim-sc2rs-test.example'],
+      ownerUserIds: [],
+    });
+
+    const jamSong = await Song.create({
+      title: 'SC2RS-TEST Duo Private Rights',
+      artist: 'Josh & Maria Sherman',
+      ownerArtist: 'jammusic',
+      category: 'original',
+      url: testUrl('duo-rights'),
+      writers: [{ name: 'Confidential Writer', contribution: 'both', share: 100 }],
+      splitSheets: [{ version: '1', document: 'PRIVATE-SPLIT-SHEET' }],
+    });
+    const jamBook = await Book.create({
+      title: 'SC2RS-TEST Duo Bio',
+      type: 'bio',
+      artist: 'jammusic',
+      comments: 'Original duo bio',
+    });
+    const riverBook = await Book.create({
+      title: 'SC2RS-TEST River Bio Restricted',
+      type: 'bio',
+      artist: 'river-road',
+      comments: 'Initial river bio',
+    });
+    const jamSongId = String(jamSong._id);
+    const jamBookId = String(jamBook._id);
+    const riverBookId = String(riverBook._id);
+
+    const originalAuthRoles = process.env.AUTH_ROLES;
+    process.env.AUTH_ROLES = JSON.stringify({
+      song: ['Developer', 'JaM-admin'],
+      book: ['Developer', 'JaM-admin'],
+    });
+    try {
+      // Actual band owner (userType: 'User', not in AUTH_ROLES) can manage their own songs and books.
+      const ownSong = await api.post('/song').set(login(riverOwner)).send({
+        title: 'SC2RS-TEST River Restricted Song',
+        artist: 'River Road',
+        category: 'original',
+        url: testUrl('river-restricted'),
+        writers: [{ name: 'River Writer', contribution: 'both', share: 100 }],
+      });
+      expect(ownSong.status).toBe(201);
+      expect(ownSong.body.ownerArtist).toBe('river-road');
+      const ownSongId = String(ownSong.body._id);
+      expect((await api.get(`/song/${ownSongId}`).set(login(riverOwner))).status).toBe(200);
+      expect((await api.put(`/song/${ownSongId}`).set(login(riverOwner)).send({ title: 'SC2RS-TEST River Restricted Edited' })).status).toBe(200);
+      expect((await api.put('/book/one').query({ type: 'bio' }).set(login(riverOwner)).send({ comments: 'River owner bio edit' })).status).toBe(200);
+      expect((await api.get(`/book/${riverBookId}`).set(login(riverOwner))).status).toBe(200);
+      expect((await api.delete(`/song/${ownSongId}`).set(login(riverOwner))).status).toBe(200);
+
+      // Explicit artist-admin (`tim-sc2rs-test-admin` + artist `tim-sc2rs-test`) can manage their own catalog, not jammusic.
+      const timSong = await api.post('/song').set(login(timAdmin)).send({
+        title: 'SC2RS-TEST Tim Restricted Song',
+        artist: 'Tim Sherman',
+        category: 'original',
+        url: testUrl('tim-restricted'),
+      });
+      expect(timSong.status).toBe(201);
+      expect(timSong.body.ownerArtist).toBe('tim-sc2rs-test');
+      expect((await api.get(`/song/${jamSongId}`).set(login(timAdmin))).status).toBe(403);
+      expect((await api.delete(`/song/${String(timSong.body._id)}`).set(login(timAdmin))).status).toBe(200);
+
+      // Church admin (clc-admin, excluded from AUTH_ROLES.song and AUTH_ROLES.book) and gig-only announcer
+      // (artist: 'jammusic', privileges: ['gig:announce'], no admin role) cannot read or mutate the duo's private catalog or books.
+      for (const actor of [clcAdmin, gigAnnouncer, legacyDuoEditor]) {
+        expect((await api.get(`/song/${jamSongId}`).set(login(actor))).status).toBe(403);
+        expect((await api.post('/song').set(login(actor)).send({
+          title: 'SC2RS-TEST Unauthorized Song', artist: 'Nobody', category: 'original', url: testUrl('unauth'),
+        })).status).toBe(403);
+        expect((await api.put(`/song/${jamSongId}`).set(login(actor)).send({ title: 'SC2RS-TEST Hijacked' })).status).toBe(403);
+        expect((await api.delete(`/song/${jamSongId}`).set(login(actor))).status).toBe(403);
+
+        expect((await api.get(`/book/${jamBookId}`).set(login(actor))).status).toBe(403);
+        expect((await api.post('/book').set(login(actor)).send({
+          title: 'SC2RS-TEST Unauthorized Book', type: 'bio',
+        })).status).toBe(403);
+        expect((await api.put(`/book/${jamBookId}`).set(login(actor)).send({ comments: 'Hijacked' })).status).toBe(403);
+        expect((await api.put('/book/one').query({ type: 'bio' }).set(login(actor)).send({ comments: 'Hijacked' })).status).toBe(403);
+        expect((await api.delete(`/book/${jamBookId}`).set(login(actor))).status).toBe(403);
+      }
+
+      // Duo's song and book remain intact after all denied attempts.
+      const intactSong = await Song.findById(jamSongId).lean();
+      expect(intactSong?.title).toBe('SC2RS-TEST Duo Private Rights');
+      expect((await Book.findById(jamBookId).lean())?.comments).toBe('Original duo bio');
+
+      // When AUTH_ROLES.book explicitly includes clc-admin while AUTH_ROLES.song still excludes it,
+      // clc-admin can manage legacy /book records (not river-road's), and remains blocked on /song.
+      process.env.AUTH_ROLES = JSON.stringify({
+        song: ['Developer', 'JaM-admin'],
+        book: ['Developer', 'JaM-admin', 'clc-admin'],
+      });
+      expect((await api.get(`/book/${jamBookId}`).set(login(clcAdmin))).status).toBe(200);
+      expect((await api.get(`/book/${riverBookId}`).set(login(clcAdmin))).status).toBe(403);
+      expect((await api.get(`/song/${jamSongId}`).set(login(clcAdmin))).status).toBe(403);
+      expect((await api.delete(`/song/${jamSongId}`).set(login(clcAdmin))).status).toBe(403);
+
+      // Even when AUTH_ROLES is empty/unconfigured, clc-admin and gig-only announcer stay blocked on /song,
+      // and gig-only announcer stays blocked on /book.
+      process.env.AUTH_ROLES = '{}';
+      expect((await api.get(`/song/${jamSongId}`).set(login(clcAdmin))).status).toBe(403);
+      expect((await api.get(`/song/${jamSongId}`).set(login(gigAnnouncer))).status).toBe(403);
+      expect((await api.get(`/book/${jamBookId}`).set(login(gigAnnouncer))).status).toBe(403);
+      expect((await api.put('/book/one').query({ type: 'bio' }).set(login(gigAnnouncer)).send({ comments: 'Unauth' })).status).toBe(403);
+    } finally {
+      if (originalAuthRoles === undefined) delete process.env.AUTH_ROLES;
+      else process.env.AUTH_ROLES = originalAuthRoles;
+    }
   });
 });

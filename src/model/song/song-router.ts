@@ -5,12 +5,13 @@ import routeUtils from '../../lib/routeUtils.js';
 
 const router = express.Router();
 
-// Private song routes enforce deleted-account rejection (401) and per-artist
-// ownership (403) inside ArtistController so SC2RS band owners and artist-scoped
-// admins can manage their own catalog without needing legacy AUTH_ROLES entries.
+// Private song routes defer AUTH_ROLES evaluation to SongController (ArtistController),
+// which enforces deleted-account rejection (401), configured AUTH_ROLES.song for legacy
+// grants, and per-artist ownership (403) — limiting any AUTH_ROLES exception strictly to
+// verified SC2RS band ownership or an explicit `<slug>-admin` artist-admin grant.
 const artistAuth: typeof authUtils = {
   ...authUtils,
-  ensureAuthenticated: (req: AuthRequest) => authUtils.ensureAuthenticated(req, { skipRoleCheck: true }),
+  ensureAuthenticated: (req: AuthRequest) => authUtils.ensureAuthenticated(req, { deferRoleCheck: true }),
 };
 
 routeUtils.setRoot(router, controller, artistAuth);

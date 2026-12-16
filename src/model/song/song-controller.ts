@@ -14,6 +14,8 @@ const PUBLIC_SONG_FILTERS = new Set(['title', 'artist', 'composer', 'category', 
 class SongController extends ArtistController {
   protected override ownerField = 'ownerArtist';
 
+  protected override authRouteKey = 'song';
+
   protected override readFailure(res: Response): Response { // eslint-disable-line class-methods-use-this
     return res.status(500).json({ message: 'Unable to read songs' });
   }

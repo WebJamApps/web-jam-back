@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
 import { Request, Response } from 'express';
 import Controller from './controller.js';
-import type { AuthRequest } from '../auth/authUtils.js';
+import authUtils, { type AuthRequest } from '../auth/authUtils.js';
 import Bands from '../model/sc2rs/band-schema.js';
 import {
   DEFAULT_ARTIST,
@@ -29,7 +29,7 @@ export type ArtistAccess =
   | { unrestricted: true }
   | { unrestricted: false; artists: Set<string> };
 
-const LEGACY_DEFAULT_ROLES = new Set(['JaM-admin', 'clc-admin', 'web-jam-llm']);
+const LEGACY_DEFAULT_ROLES: ReadonlySet<string> = new Set(['JaM-admin', 'web-jam-llm']);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function isSpecifiedValue(hasField: boolean, rawValue: unknown): boolean {
@@ -98,30 +98,44 @@ class ArtistController extends Controller {
   // Field storing the owning artist/site slug (`artist` on gigs/books, `ownerArtist` on songs).
   protected ownerField = 'artist';
 
+  // When set (e.g. 'song', 'book'), private CRUD enforces AUTH_ROLES[authRouteKey]
+  // for legacy/role-based grants and limits any exception strictly to verified SC2RS
+  // band ownership (`Bands.ownerUserIds`) or an explicit `<slug>-admin` grant.
+  // GigController leaves this null because it runs its own capability/role authorize() gate.
+  protected authRouteKey: string | null = null;
+
+  // Legacy default-artist roles permitted to access DEFAULT_ARTIST when no userArtist
+  // is set (and, when authRouteKey is set, only when also allowed by AUTH_ROLES).
+  protected legacyDefaultRoles: ReadonlySet<string> = LEGACY_DEFAULT_ROLES;
+
   // Resolve the caller's authorized artist set.
   // - Deleted/missing accounts (`userType === 'none'`) receive no artist grants.
-  // - Only platform operators (`Developer` without an explicit `userArtist` slug)
-  //   receive unrestricted cross-tenant access.
-  // - All other authenticated accounts are scoped to the union of their explicit
-  //   `userArtist` slug, their SC2RS band `ownerUserIds` grants, and explicit
-  //   legacy default-artist roles (`JaM-admin`, `clc-admin`, `web-jam-llm`),
-  //   independent of band count.
-  // - Any account with no resolved artist grant gets an empty set and is refused (403).
-  async resolveArtistAccess(req: AuthRequest): Promise<ArtistAccess> { // eslint-disable-line class-methods-use-this
+  // - Unrestricted cross-tenant access is reserved strictly for slugless platform
+  //   `Developer` operators who also satisfy any configured AUTH_ROLES route gate.
+  // - Verified SC2RS band ownership (`Bands.ownerUserIds`) grants access to ONLY
+  //   those owned band slugs, independent of legacy AUTH_ROLES.
+  // - Account-level `userArtist` assignment: when `authRouteKey` is enforced (songs/books),
+  //   artist scope alone (e.g. a gig-only announcer) does NOT confer resource permission;
+  //   access requires either an explicit `<slug>-admin` grant or a route-authorized admin role.
+  // - Slugless legacy default-artist grants require satisfying AUTH_ROLES[authRouteKey]
+  //   when configured (or `this.legacyDefaultRoles` when unconfigured).
+  async resolveArtistAccess(req: AuthRequest): Promise<ArtistAccess> {
     if (req.userType === 'none') {
       return { unrestricted: false, artists: new Set<string>() };
     }
 
     const rawArtist = typeof req.userArtist === 'string' ? req.userArtist.trim() : '';
-    if (req.userType === 'Developer' && !rawArtist) {
+    const canonicalUserArtist = rawArtist ? parseOwnerArtist(rawArtist) : null;
+    const enforceRouteRole = this.authRouteKey !== null;
+    const roleCheck = enforceRouteRole
+      ? authUtils.checkRouteRole(req, this.authRouteKey!)
+      : { configured: false, allowed: true };
+
+    if (req.userType === 'Developer' && !rawArtist && roleCheck.allowed) {
       return { unrestricted: true };
     }
 
     const artists = new Set<string>();
-    if (rawArtist) {
-      const canonical = parseOwnerArtist(rawArtist);
-      if (canonical) artists.add(canonical);
-    }
 
     if (typeof req.user === 'string' && mongoose.isObjectIdOrHexString(req.user)) {
       const ownedBands = await Bands.find({ ownerUserIds: new mongoose.Types.ObjectId(req.user) })
@@ -136,9 +150,23 @@ class ArtistController extends Controller {
       }
     }
 
+    const hasLegacyDefaultRole = typeof req.userType === 'string' && this.legacyDefaultRoles.has(req.userType);
+    const hasConfiguredOrLegacyAdminRole = roleCheck.configured
+      ? roleCheck.allowed
+      : (req.userType === 'Developer' || hasLegacyDefaultRole);
+
+    if (canonicalUserArtist) {
+      const isExplicitArtistAdmin = req.userType === `${canonicalUserArtist}-admin`;
+      if (!enforceRouteRole || isExplicitArtistAdmin || hasConfiguredOrLegacyAdminRole) {
+        artists.add(canonicalUserArtist);
+      }
+    }
+
     if (!rawArtist) {
-      const hasLegacyRole = typeof req.userType === 'string' && LEGACY_DEFAULT_ROLES.has(req.userType);
-      if (hasLegacyRole) {
+      const legacyDefaultAllowed = enforceRouteRole && roleCheck.configured
+        ? roleCheck.allowed
+        : hasLegacyDefaultRole;
+      if (legacyDefaultAllowed) {
         artists.add(DEFAULT_ARTIST);
       }
     }
@@ -179,8 +207,8 @@ class ArtistController extends Controller {
       return this.readFailure(res, e as Error);
     }
     if (access.unrestricted) return super.findById(req, res);
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ message: 'Find id is invalid' });
     if (access.artists.size === 0) return res.status(403).json({ message: 'not authorized for this artist' });
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ message: 'Find id is invalid' });
     let existing: AnyDoc | null;
     try {
       existing = await this.model.findOne({
@@ -202,14 +230,17 @@ class ArtistController extends Controller {
     if ((req as AuthRequest).userType === 'none') {
       return res.status(401).json({ message: 'Authentication failed' });
     }
-    const sanitized = sanitizeFlatObject(req.body, true);
-    if (!sanitized.ok) return res.status(400).json({ message: sanitized.message });
-    const doc = sanitized.data;
-
     let access: ArtistAccess;
     try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
       return res.status(500).json({ message: (e as Error).message });
     }
+    if (!access.unrestricted && access.artists.size === 0) {
+      return res.status(403).json({ message: 'not authorized for this artist' });
+    }
+
+    const sanitized = sanitizeFlatObject(req.body, true);
+    if (!sanitized.ok) return res.status(400).json({ message: sanitized.message });
+    const doc = sanitized.data;
 
     const hasOwner = Object.prototype.hasOwnProperty.call(doc, this.ownerField);
     const rawOwner = doc[this.ownerField];
@@ -220,8 +251,6 @@ class ArtistController extends Controller {
 
     if (access.unrestricted) {
       doc[this.ownerField] = parsedOwner ?? DEFAULT_ARTIST;
-    } else if (access.artists.size === 0) {
-      return res.status(403).json({ message: 'not authorized for this artist' });
     } else if (access.artists.size === 1) {
       const [soleArtist] = access.artists;
       doc[this.ownerField] = soleArtist;
@@ -246,6 +275,13 @@ class ArtistController extends Controller {
     if ((req as AuthRequest).userType === 'none') {
       return res.status(401).json({ message: 'Authentication failed' });
     }
+    let access: ArtistAccess;
+    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
+      return res.status(500).json({ message: (e as Error).message });
+    }
+    if (!access.unrestricted && access.artists.size === 0) {
+      return res.status(403).json({ message: 'not authorized for this artist' });
+    }
     if (!req.params.id || !mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ message: 'Update id is invalid' });
     }
@@ -260,11 +296,6 @@ class ArtistController extends Controller {
       return res.status(400).json({ message: 'Name is required' });
     }
 
-    let access: ArtistAccess;
-    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
-    }
-
     const hasOwner = Object.prototype.hasOwnProperty.call(doc, this.ownerField);
     if (hasOwner) {
       const parsedOwner = parseOwnerArtist(doc[this.ownerField]);
@@ -273,7 +304,6 @@ class ArtistController extends Controller {
     }
 
     if (!access.unrestricted) {
-      if (access.artists.size === 0) return res.status(403).json({ message: 'not authorized for this artist' });
       if (hasOwner && !access.artists.has(doc[this.ownerField] as string)) {
         return res.status(403).json({ message: 'not authorized for this artist' });
       }
@@ -306,15 +336,17 @@ class ArtistController extends Controller {
     if ((req as AuthRequest).userType === 'none') {
       return res.status(401).json({ message: 'Authentication failed' });
     }
-    if (!req.params.id || !mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(400).json({ message: 'id is invalid' });
-    }
     let access: ArtistAccess;
     try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
       return res.status(500).json({ message: (e as Error).message });
     }
+    if (!access.unrestricted && access.artists.size === 0) {
+      return res.status(403).json({ message: 'not authorized for this artist' });
+    }
+    if (!req.params.id || !mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'id is invalid' });
+    }
     if (!access.unrestricted) {
-      if (access.artists.size === 0) return res.status(403).json({ message: 'not authorized for this artist' });
       let deleted: AnyDoc | null;
       try {
         deleted = await this.model.findOneAndDelete!({
@@ -336,6 +368,13 @@ class ArtistController extends Controller {
     if ((req as AuthRequest).userType === 'none') {
       return res.status(401).json({ message: 'Authentication failed' });
     }
+    let access: ArtistAccess;
+    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
+      return res.status(500).json({ message: (e as Error).message });
+    }
+    if (!access.unrestricted && access.artists.size === 0) {
+      return res.status(403).json({ message: 'not authorized for this artist' });
+    }
     const sanitizedBody = sanitizeFlatObject(req.body, true);
     if (!sanitizedBody.ok) return res.status(400).json({ message: sanitizedBody.message });
     const sanitizedQuery = sanitizeFlatObject(req.query || {}, false);
@@ -343,11 +382,6 @@ class ArtistController extends Controller {
 
     const doc = sanitizedBody.data;
     const reqQuery = sanitizedQuery.data;
-
-    let access: ArtistAccess;
-    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
-    }
 
     const hasQueryOwner = Object.prototype.hasOwnProperty.call(reqQuery, this.ownerField);
     const { [this.ownerField]: rawQueryOwner, ...restQuery } = reqQuery;

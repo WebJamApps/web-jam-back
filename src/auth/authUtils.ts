@@ -33,11 +33,18 @@ interface JwtPayload {
   exp?: number;
 }
 
-const authRoles = JSON.parse(process.env.AUTH_ROLES || /* istanbul ignore next */'{}') as Record<string, string[]>;
-
 export class AuthLookupError extends Error {}
 
-const findUserById = async (req: AuthRequest, skipRoleCheck = false): Promise<void> => {
+const checkRouteRole = (req: AuthRequest, routeOverride?: string): { configured: boolean; allowed: boolean } => {
+  const authRoles = JSON.parse(process.env.AUTH_ROLES || /* istanbul ignore next */'{}') as Record<string, string[]>;
+  const route = routeOverride || (req.baseUrl || '').split('/')[1] || '';
+  // eslint-disable-next-line security/detect-object-injection
+  const rolesArr: string[] = Array.isArray(authRoles[route]) ? authRoles[route] : /* istanbul ignore next */[];
+  if (!rolesArr.length) return { configured: false, allowed: true };
+  return { configured: true, allowed: rolesArr.indexOf(req.userType ?? '') !== -1 };
+};
+
+const findUserById = async (req: AuthRequest, deferRoleCheck = false): Promise<void> => {
   let myUser: UserDoc | null;
   try { myUser = await userModel.findById(req.user || '').lean().exec() as UserDoc | null; } catch (err) {
     const e = err as Error;
@@ -46,11 +53,9 @@ const findUserById = async (req: AuthRequest, skipRoleCheck = false): Promise<vo
   req.userType = myUser ? myUser.userType : 'none';
   req.userArtist = myUser ? myUser.artist : undefined;
   req.userPrivileges = Array.isArray(myUser?.privileges) ? myUser.privileges : undefined;
-  if (skipRoleCheck) return;
-  const route = req.baseUrl.split('/')[1] || '';
-  // eslint-disable-next-line security/detect-object-injection
-  const rolesArr: string[] = authRoles[route] || /* istanbul ignore next */[];
-  if (rolesArr.length && rolesArr.indexOf(req.userType ?? '') === -1) {
+  if (deferRoleCheck) return;
+  const { configured, allowed } = checkRouteRole(req);
+  if (configured && !allowed) {
     throw new Error('The user does not have the permission');
   }
 };
@@ -97,14 +102,14 @@ const extractSub = (req: { headers: { authorization?: string | string[]; Authori
   }
 };
 
-const ensureAuthenticated = (req: AuthRequest, options?: { skipRoleCheck?: boolean }): Promise<void> => {
+const ensureAuthenticated = (req: AuthRequest, options?: { deferRoleCheck?: boolean }): Promise<void> => {
   if (!req.headers.authorization && !req.headers.Authorization) {
     throw new Error('The request does not have an Authorization header');
   }
   const token = extractToken(req);
   const payload = jwt.decode(token, process.env.HashString || /* istanbul ignore next */'') as JwtPayload;
   req.user = payload.sub;
-  return findUserById(req, Boolean(options?.skipRoleCheck));
+  return findUserById(req, Boolean(options?.deferRoleCheck));
 };
 
 const checkEmailSyntax = async (req: EmailCheckRequest): Promise<boolean> => {
@@ -115,5 +120,5 @@ const checkEmailSyntax = async (req: EmailCheckRequest): Promise<boolean> => {
 };
 
 export default {
-  checkEmailSyntax, ensureAuthenticated, createJWT, createServiceJWT, findUserById, extractToken, extractSub,
+  checkEmailSyntax, checkRouteRole, ensureAuthenticated, createJWT, createServiceJWT, findUserById, extractToken, extractSub,
 };

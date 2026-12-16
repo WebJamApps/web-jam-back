@@ -52,7 +52,7 @@ function ownerFilter(req: AuthRequest): Record<string, unknown> | null {
   const branches: Record<string, unknown>[] = [];
   if (isObjectIdOrHexString(req.user)) branches.push({ ownerUserIds: new Types.ObjectId(req.user) });
   const scoped = typeof req.userArtist === 'string' ? req.userArtist.trim().toLowerCase() : '';
-  if (isArtistSlug(scoped)) branches.push({ slug: scoped });
+  if (isArtistSlug(scoped) && req.userType === `${scoped}-admin`) branches.push({ slug: scoped });
   if (branches.length === 0) return null;
   return branches.length === 1 ? branches[0] : { $or: branches };
 }

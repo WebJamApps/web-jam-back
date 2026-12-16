@@ -5,12 +5,13 @@ import routeUtils from '../../lib/routeUtils.js';
 
 const router = express.Router();
 
-// ArtistController-guarded book/bio CRUD routes enforce deleted-account rejection (401)
-// and per-artist ownership (403) so SC2RS band owners can edit their own bios without
-// requiring legacy AUTH_ROLES.book entries.
+// ArtistController-guarded book/bio CRUD routes defer AUTH_ROLES evaluation to
+// BookController (ArtistController), which enforces deleted-account rejection (401),
+// configured AUTH_ROLES.book for legacy grants, and per-artist ownership (403) —
+// limiting any exception to verified SC2RS band ownership or `<slug>-admin` grants.
 const artistAuth: typeof authUtils = {
   ...authUtils,
-  ensureAuthenticated: (req: AuthRequest) => authUtils.ensureAuthenticated(req, { skipRoleCheck: true }),
+  ensureAuthenticated: (req: AuthRequest) => authUtils.ensureAuthenticated(req, { deferRoleCheck: true }),
 };
 
 routeUtils.setRoot(router, controller, artistAuth);
