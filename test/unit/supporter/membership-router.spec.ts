@@ -191,6 +191,18 @@ function repriced(sub: StripeSubscription): StripeSubscription {
   return { ...sub, items: { data: [{ ...item, price: { id: OTHER_PRICE_ID } }] } };
 }
 
+// The two ways a refresh loses the membership match: Stripe answers 404, or the
+// subscription has moved to another price.
+const LOSE_MATCH: [string, (stripe: FakeStripeClient, subId: string) => void][] = [
+  ['deleted', (stripe, subId) => { stripe.subscriptions.delete(subId); }],
+  ['repriced', (stripe, subId) => { stripe.subscriptions.set(subId, repriced(stripe.subscriptions.get(subId)!)); }],
+];
+
+// Stands in for a concurrent write that lands while a reconciliation is paused.
+function advanceDocVersion(subId: string) {
+  return musicMembershipModel.updateOne({ stripeSubscriptionId: subId }, { $inc: { docVersion: 1 } }).exec();
+}
+
 type PausableStripeMethod =
   | 'retrieveSubscription'
   | 'listSubscriptionsByCustomer'
@@ -2550,11 +2562,7 @@ describe('Supporter monthly membership (database-backed)', () => {
   });
 
   it('grants no paid period when a refresh finds the subscription deleted or moved off the membership price', async () => {
-    const changes: [string, (h: ReturnType<typeof makeTestHarness>, subId: string) => void][] = [
-      ['deleted', (h, subId) => { h.stripe.subscriptions.delete(subId); }],
-      ['repriced', (h, subId) => { h.stripe.subscriptions.set(subId, repriced(h.stripe.subscriptions.get(subId)!)); }],
-    ];
-    for (const [label, changeStripe] of changes) {
+    for (const [label, loseMatch] of LOSE_MATCH) {
       const h = makeTestHarness();
       const paidSub = `sub_lost_paid_${label}`;
       const reconciledSub = `sub_lost_reconcile_${label}`;
@@ -2579,10 +2587,6 @@ describe('Supporter monthly membership (database-backed)', () => {
           status: 'active',
         });
       }
-      const advanceVersion = (subId: string) => musicMembershipModel.updateOne(
-        { stripeSubscriptionId: subId },
-        { $inc: { docVersion: 1 } },
-      ).exec();
       const expectNoPaidPeriod = async (subId: string) => {
         const doc = await musicMembershipModel.findOne({ stripeSubscriptionId: subId }).lean().exec();
         expect(doc?.confirmedInvoices ?? []).toHaveLength(0);
@@ -2601,8 +2605,8 @@ describe('Supporter monthly membership (database-backed)', () => {
       // eslint-disable-next-line no-await-in-loop
       await paidPause.reached;
       // eslint-disable-next-line no-await-in-loop
-      await advanceVersion(paidSub);
-      changeStripe(h, paidSub);
+      await advanceDocVersion(paidSub);
+      loseMatch(h.stripe, paidSub);
       paidPause.release();
       // eslint-disable-next-line no-await-in-loop
       expect(await paidPromise).toEqual({ handled: false, outcome: 'ignored' });
@@ -2616,8 +2620,8 @@ describe('Supporter monthly membership (database-backed)', () => {
       // eslint-disable-next-line no-await-in-loop
       await reconcilePause.reached;
       // eslint-disable-next-line no-await-in-loop
-      await advanceVersion(reconciledSub);
-      changeStripe(h, reconciledSub);
+      await advanceDocVersion(reconciledSub);
+      loseMatch(h.stripe, reconciledSub);
       reconcilePause.release();
       // eslint-disable-next-line no-await-in-loop
       expect(await reconcilePromise).toEqual({ matched: false, membership: null });
@@ -2783,5 +2787,117 @@ describe('Supporter monthly membership (database-backed)', () => {
     expect(await failureFields('sub_late_unrecorded')).toEqual({ failedAt: null, invoiceId: null });
     expect((await deliverFailure('sub_late_unrecorded', 'in_late_current', baseTs + 250)).outcome).toBe('reconciled');
     expect(await failureFields('sub_late_unrecorded')).toEqual({ failedAt: (baseTs + 250) * 1000, invoiceId: 'in_late_current' });
+  });
+
+  it('keeps refunds read from charges on stored invoices when a refresh loses the subscription match', async () => {
+    for (const [label, loseMatch] of LOSE_MATCH) {
+      const h = makeTestHarness();
+      const subId = `sub_refund_lost_${label}`;
+      const customerId = `cus_${subId}`;
+      const listedInvoice = (invoiceId: string) => makeInvoice({
+        id: invoiceId,
+        subscription: subId,
+        customer: customerId,
+        charge: `ch_${invoiceId}`,
+        payment_intent: null,
+      });
+      const storedId = `in_${subId}_stored`;
+      const newId = `in_${subId}_new`;
+      h.stripe.customers.push({ id: customerId, email: 'refund-lost@example.test' });
+      h.stripe.subscriptions.set(subId, makeSubscription({ id: subId, customer: customerId, status: 'active' }));
+      h.stripe.invoicesBySub.set(subId, [listedInvoice(storedId)]);
+      h.stripe.charges.set(`ch_${storedId}`, { id: `ch_${storedId}`, amount: 500, amount_refunded: 0, refunded: false });
+
+      // A first reconciliation stores the invoice that covers today.
+      // eslint-disable-next-line no-await-in-loop
+      expect((await h.service.reconcileSubscription(subId)).matched).toBe(true);
+      // eslint-disable-next-line no-await-in-loop
+      const before = await musicMembershipModel.findOne({ stripeSubscriptionId: subId }).lean().exec();
+      expect(hasCurrentPaidMembership(before!, h.getNow())).toBe(true);
+
+      // Its charge is then fully refunded and Stripe lists a second paid invoice, while the
+      // next reconciliation's refresh finds the subscription deleted or moved off the price.
+      h.stripe.charges.set(`ch_${storedId}`, { id: `ch_${storedId}`, amount: 500, amount_refunded: 500, refunded: true });
+      h.stripe.invoicesBySub.set(subId, [listedInvoice(storedId), listedInvoice(newId)]);
+      h.stripe.charges.set(`ch_${newId}`, { id: `ch_${newId}`, amount: 500, amount_refunded: 0, refunded: false });
+      const pause = pauseAfterRead(h.stripe, 'listInvoicesBySubscription');
+      const reconcilePromise = h.service.reconcileSubscription(subId);
+      // eslint-disable-next-line no-await-in-loop
+      await pause.reached;
+      // eslint-disable-next-line no-await-in-loop
+      await advanceDocVersion(subId);
+      loseMatch(h.stripe, subId);
+      pause.release();
+      // eslint-disable-next-line no-await-in-loop
+      expect(await reconcilePromise).toEqual({ matched: false, membership: null });
+
+      // eslint-disable-next-line no-await-in-loop
+      const after = await musicMembershipModel.findOne({ stripeSubscriptionId: subId }).lean().exec();
+      expect(after?.confirmedInvoices.map((inv) => inv.invoiceId), `${label}: only the stored invoice`).toEqual([storedId]);
+      expect(after?.confirmedInvoices[0]).toMatchObject({ refundedAmount: 500, fullyRefunded: true });
+      expect(hasCurrentPaidMembership(after!, h.getNow()), `${label}: not eligible`).toBe(false);
+    }
+  });
+
+  it('refreshes again before deciding a signup when the customer listing disagrees with the first loop', async () => {
+    // Each case starts with the first loop's refresh finding the subscription moved off the
+    // membership price; `beforeCustomerLoop` then sets what the customer loop sees.
+    const cases: [string, (h: ReturnType<typeof makeTestHarness>, subId: string, onPrice: StripeSubscription) => void, number][] = [
+      // A stale listing still shows the membership price, but a fresh read does not: signup proceeds.
+      ['stale listing', (h, _subId, onPrice) => {
+        vi.spyOn(h.stripe, 'listSubscriptionsByCustomer').mockImplementationOnce(() => Promise.resolve([onPrice]));
+      }, 201],
+      // The subscription is back on the membership price and active: the fresh read confirms it.
+      ['back on the price', (h, subId, onPrice) => {
+        const listCustomers = h.stripe.listCustomersByEmail.bind(h.stripe);
+        vi.spyOn(h.stripe, 'listCustomersByEmail').mockImplementationOnce((email: string) => {
+          h.stripe.subscriptions.set(subId, onPrice);
+          return listCustomers(email);
+        });
+      }, 409],
+    ];
+    for (const [label, beforeCustomerLoop, expectedStatus] of cases) {
+      const h = makeTestHarness();
+      const subId = `sub_disagree_${label.replace(/ /g, '_')}`;
+      const customerId = `cus_${subId}`;
+      const onPrice = makeSubscription({ id: subId, customer: customerId, status: 'active' });
+      h.stripe.customers.push({ id: customerId, email: 'former@example.test' });
+      h.stripe.subscriptions.set(subId, onPrice);
+      // eslint-disable-next-line no-await-in-loop
+      await musicMembershipModel.create({
+        stripeSubscriptionId: subId,
+        stripeCustomerId: customerId,
+        email: 'former@example.test',
+        priceId: PRICE_ID,
+        status: 'active',
+      });
+
+      const firstRead = pauseAfterRead(h.stripe, 'retrieveSubscription');
+      beforeCustomerLoop(h, subId, onPrice);
+      const signup = Promise.resolve(request(h.testApp)
+        .post('/supporter/membership/checkout')
+        .set('Authorization', `Bearer ${formerToken}`)
+        .send({
+          idempotencyKey: `disagree_${label.replace(/ /g, '_')}`,
+          successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+          cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+        }));
+      // eslint-disable-next-line no-await-in-loop
+      await firstRead.reached;
+      h.stripe.subscriptions.set(subId, repriced(onPrice));
+      firstRead.release();
+
+      // eslint-disable-next-line no-await-in-loop
+      const res = await signup;
+      expect(res.status, `${label}: signup status`).toBe(expectedStatus);
+      if (expectedStatus === 409) {
+        expect(h.stripe.checkoutCalls, `${label}: no session`).toHaveLength(0);
+      } else {
+        // A customer whose subscription is off the membership price is not a prior member.
+        expect(h.stripe.checkoutCalls[0], `${label}: no reuse`).toMatchObject({ customerId: undefined, customerEmail: 'former@example.test' });
+      }
+      // eslint-disable-next-line no-await-in-loop
+      await musicMembershipModel.deleteMany({});
+    }
   });
 });

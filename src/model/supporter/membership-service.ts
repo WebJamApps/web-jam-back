@@ -734,8 +734,8 @@ export class MembershipService {
         manageUrl,
       };
       // Status of the refreshed subscription each first-loop reconciliation trusted, or
-      // null when the refresh found it deleted or off the membership price, so the
-      // customer loop decides on the same state that reconciliation wrote.
+      // null when the refresh found it deleted or off the membership price. The customer
+      // loop reuses it only while its own listing agrees.
       const refreshedStatusBySubId = new Map<string, MembershipStatus | null>();
       const localDocs = await this.model.find({ email: verifiedEmail }).lean().exec() as MusicMembershipRecord[];
       for (const localDoc of localDocs) {
@@ -776,10 +776,14 @@ export class MembershipService {
         for (const sub of subs) {
           if (!matchesMembershipPrice(extractSubscriptionPriceIds(sub), config.membershipPriceId)) continue;
           let refreshedStatus: MembershipStatus | null;
-          if (refreshedStatusBySubId.has(sub.id)) {
-            refreshedStatus = refreshedStatusBySubId.get(sub.id) ?? null;
-            if (refreshedStatus && isOverlappingSubscriptionStatus(refreshedStatus)) return alreadyActive;
+          const firstLoopStatus = refreshedStatusBySubId.get(sub.id);
+          if (firstLoopStatus !== undefined && firstLoopStatus === normalizeMembershipStatus(sub.status)) {
+            // The first loop's refresh and this listing agree on price and status.
+            refreshedStatus = firstLoopStatus;
+            if (isOverlappingSubscriptionStatus(refreshedStatus)) return alreadyActive;
           } else {
+            // Not yet reconciled, or the listing disagrees with the first loop's refresh
+            // (another status, or back on the membership price): refresh again and decide.
             // eslint-disable-next-line no-await-in-loop
             const reconciled = await this.reconcileSubscriptionRecord(sub, {
               fallbackEmail: verifiedEmail,
@@ -1503,12 +1507,13 @@ export class MembershipService {
       }
 
       let mergedInvoices = [...(doc.confirmedInvoices ?? [])];
-      // Invoices listed for a subscription that a refresh found deleted or off the
-      // membership price grant no paid period; a refund still reaches stored invoices.
-      if (activeSub) {
-        for (const inv of confirmedInvoices) {
-          mergedInvoices = mergeConfirmedInvoice(mergedInvoices, inv).invoices;
-        }
+      // A subscription that a refresh found deleted or off the membership price gains no
+      // new paid invoice, but invoices already stored still take the refunds read from
+      // their charges: merging an existing invoice never extends its paid period.
+      const storedInvoiceIds = new Set(mergedInvoices.map((inv) => inv.invoiceId));
+      for (const inv of confirmedInvoices) {
+        if (!activeSub && !storedInvoiceIds.has(inv.invoiceId)) continue;
+        mergedInvoices = mergeConfirmedInvoice(mergedInvoices, inv).invoices;
       }
       if (opts.refundedCharge) {
         mergedInvoices = applyChargeRefundToInvoices(
