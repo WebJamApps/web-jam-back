@@ -1348,6 +1348,10 @@ export class MembershipService {
 
     // Sample local version & customer event baseline BEFORE external lookups so
     // concurrent subscription or customer updates during reconciliation trigger a refresh.
+    // A caller that passes no baseline fetched `sub` (and any `liveCustomer`) before this
+    // sample, so an event committed during that fetch is already inside the baseline:
+    // refresh both inside the versioned write before trusting them.
+    const inputsPredateBaseline = opts.preExistingVersion === undefined;
     let snapshotVersion: number | null;
     let snapshotCustomerEventCreated: number;
     if (opts.preExistingVersion !== undefined) {
@@ -1445,7 +1449,7 @@ export class MembershipService {
         : (currentVersion !== snapshotVersion || customerAdvanced);
 
       let customerRefreshed = false;
-      if (attempt > 0 || racedBeforeWrite) {
+      if (attempt > 0 || racedBeforeWrite || inputsPredateBaseline) {
         try {
           const refreshedSub = await client.retrieveSubscription(sub.id);
           activeSub = matchesMembershipPrice(extractSubscriptionPriceIds(refreshedSub), config.membershipPriceId)

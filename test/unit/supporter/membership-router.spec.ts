@@ -2364,4 +2364,108 @@ describe('Supporter monthly membership (database-backed)', () => {
     expect(afterTieB?.paymentFailedAt).not.toBeNull();
     expect(afterTieB?.lastFailureInvoiceId).toBe('in_tie_b_fail');
   });
+
+  it('refreshes subscription state the signup check fetched before a newer payment failure committed', async () => {
+    const h = makeTestHarness(new Date('2026-02-05T12:00:00.000Z'));
+    const failTs = Math.floor(new Date('2026-02-01T00:01:00.000Z').getTime() / 1000);
+    const deliverFailure = (subscriptionId: string, customerId: string, suffix: string) => h.postWebhook({
+      id: `evt_signup_race_fail_${suffix}`,
+      type: 'invoice.payment_failed',
+      created: failTs,
+      data: {
+        object: makeInvoice({
+          id: `in_signup_race_fail_${suffix}`,
+          subscription: subscriptionId,
+          customer: customerId,
+          status: 'open',
+          amount_paid: 0,
+        }) as unknown as Record<string, unknown>,
+      },
+    });
+    const startSignup = (token: string, idempotencyKey: string) => Promise.resolve(request(h.testApp)
+      .post('/supporter/membership/checkout')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        idempotencyKey,
+        successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+        cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+      }));
+    // Holds the next call to `method` after it has read Stripe's state, which then goes stale.
+    const pauseAfterRead = (method: 'retrieveSubscription' | 'listSubscriptionsByCustomer') => {
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      let markReached!: () => void;
+      const reached = new Promise<void>((resolve) => { markReached = resolve; });
+      const original = (h.stripe[method] as (id: string) => Promise<unknown>).bind(h.stripe);
+      vi.spyOn(h.stripe, method).mockImplementationOnce((async (id: string) => {
+        const staleResult = await original(id);
+        markReached();
+        await released;
+        return staleResult;
+      }) as never);
+      return { reached, release };
+    };
+    const expectFailureKept = async (subscriptionId: string, suffix: string) => {
+      const doc = await musicMembershipModel.findOne({ stripeSubscriptionId: subscriptionId }).lean().exec();
+      expect(doc?.status).toBe('past_due');
+      expect(doc?.paymentFailedAt).not.toBeNull();
+      expect(doc?.lastFailureInvoiceId).toBe(`in_signup_race_fail_${suffix}`);
+    };
+
+    // 1. A local record under the verified email sends the check through its first loop, which
+    // reads the subscription before reconciliation records its version baseline.
+    h.stripe.customers.push({ id: 'cus_signup_race_local', email: 'former@example.test' });
+    h.stripe.subscriptions.set('sub_signup_race_local', makeSubscription({
+      id: 'sub_signup_race_local',
+      customer: 'cus_signup_race_local',
+      status: 'active',
+    }));
+    await musicMembershipModel.create({
+      stripeSubscriptionId: 'sub_signup_race_local',
+      stripeCustomerId: 'cus_signup_race_local',
+      email: 'former@example.test',
+      priceId: PRICE_ID,
+      status: 'active',
+    });
+    const localPause = pauseAfterRead('retrieveSubscription');
+    const localSignup = startSignup(formerToken, 'signup_race_local');
+    await localPause.reached;
+    h.stripe.subscriptions.set('sub_signup_race_local', makeSubscription({
+      id: 'sub_signup_race_local',
+      customer: 'cus_signup_race_local',
+      status: 'past_due',
+    }));
+    expect((await deliverFailure('sub_signup_race_local', 'cus_signup_race_local', 'local')).status).toBe(200);
+    localPause.release();
+    expect((await localSignup).status).toBe(409);
+    await expectFailureKept('sub_signup_race_local', 'local');
+
+    // 2. A record kept under an older address is reached only through the Stripe customer list,
+    // whose subscriptions are listed before reconciliation records its baseline.
+    h.stripe.customers.push({ id: 'cus_signup_race_list', email: 'unrelated@example.test' });
+    h.stripe.subscriptions.set('sub_signup_race_list', makeSubscription({
+      id: 'sub_signup_race_list',
+      customer: 'cus_signup_race_list',
+      status: 'active',
+    }));
+    await musicMembershipModel.create({
+      stripeSubscriptionId: 'sub_signup_race_list',
+      stripeCustomerId: 'cus_signup_race_list',
+      email: 'older-address@example.test',
+      priceId: PRICE_ID,
+      status: 'active',
+    });
+    const listPause = pauseAfterRead('listSubscriptionsByCustomer');
+    const listSignup = startSignup(unrelatedToken, 'signup_race_list');
+    await listPause.reached;
+    h.stripe.subscriptions.set('sub_signup_race_list', makeSubscription({
+      id: 'sub_signup_race_list',
+      customer: 'cus_signup_race_list',
+      status: 'past_due',
+    }));
+    expect((await deliverFailure('sub_signup_race_list', 'cus_signup_race_list', 'list')).status).toBe(200);
+    listPause.release();
+    expect((await listSignup).status).toBe(409);
+    await expectFailureKept('sub_signup_race_list', 'list');
+  });
 });
