@@ -31,6 +31,7 @@ import {
   type StripePaymentIntent,
   type StripeSubscription,
 } from '#src/model/supporter/stripe-client.js';
+import { hasCurrentPaidMembership } from '#src/model/supporter/membership-rules.js';
 import request from '../../helpers/api.js';
 
 const WEBHOOK_SECRET = 'whsec_fixture_membership_router_secret';
@@ -183,6 +184,34 @@ function makeInvoice(overrides: Partial<StripeInvoice> = {}): StripeInvoice {
     },
     ...overrides,
   };
+}
+
+function repriced(sub: StripeSubscription): StripeSubscription {
+  const item = sub.items?.data?.[0];
+  return { ...sub, items: { data: [{ ...item, price: { id: OTHER_PRICE_ID } }] } };
+}
+
+type PausableStripeMethod =
+  | 'retrieveSubscription'
+  | 'listSubscriptionsByCustomer'
+  | 'listCustomersByEmail'
+  | 'listInvoicesBySubscription';
+
+// Holds the next call to `method` after it has read the fake's state, which the test then
+// changes, so the caller carries on with what has become a stale read.
+function pauseAfterRead(stripe: FakeStripeClient, method: PausableStripeMethod) {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let markReached!: () => void;
+  const reached = new Promise<void>((resolve) => { markReached = resolve; });
+  const original = (stripe[method] as (arg: string) => Promise<unknown>).bind(stripe);
+  vi.spyOn(stripe, method).mockImplementationOnce((async (arg: string) => {
+    const staleResult = await original(arg);
+    markReached();
+    await released;
+    return staleResult;
+  }) as never);
+  return { reached, release };
 }
 
 function makeTestHarness(initialNow = new Date('2026-01-15T12:00:00.000Z')) {
@@ -1585,6 +1614,16 @@ describe('Supporter monthly membership (database-backed)', () => {
       if (p === '/v1/invoice_payments') {
         return Promise.resolve(Response.json({ data: [], has_more: false }, { status: 200 }));
       }
+      // Reconciliation refreshes the listed subscription and its customer before trusting them.
+      if (p === '/v1/subscriptions/sub_page_2_match') {
+        return Promise.resolve(Response.json(
+          makeSubscription({ id: 'sub_page_2_match', customer: 'cus_paged_1', status: 'active' }),
+          { status: 200 },
+        ));
+      }
+      if (p === '/v1/customers/cus_paged_1') {
+        return Promise.resolve(Response.json({ id: 'cus_paged_1', email: 'delayed@example.test', created: 100 }, { status: 200 }));
+      }
       if (p === '/v1/charges/ch_page_2') {
         return Promise.resolve(Response.json({ id: 'ch_page_2', amount: 500, amount_refunded: 0, refunded: false }, { status: 200 }));
       }
@@ -2390,21 +2429,6 @@ describe('Supporter monthly membership (database-backed)', () => {
         successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
         cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
       }));
-    // Holds the next call to `method` after it has read Stripe's state, which then goes stale.
-    const pauseAfterRead = (method: 'retrieveSubscription' | 'listSubscriptionsByCustomer') => {
-      let release!: () => void;
-      const released = new Promise<void>((resolve) => { release = resolve; });
-      let markReached!: () => void;
-      const reached = new Promise<void>((resolve) => { markReached = resolve; });
-      const original = (h.stripe[method] as (id: string) => Promise<unknown>).bind(h.stripe);
-      vi.spyOn(h.stripe, method).mockImplementationOnce((async (id: string) => {
-        const staleResult = await original(id);
-        markReached();
-        await released;
-        return staleResult;
-      }) as never);
-      return { reached, release };
-    };
     const expectFailureKept = async (subscriptionId: string, suffix: string) => {
       const doc = await musicMembershipModel.findOne({ stripeSubscriptionId: subscriptionId }).lean().exec();
       expect(doc?.status).toBe('past_due');
@@ -2427,7 +2451,7 @@ describe('Supporter monthly membership (database-backed)', () => {
       priceId: PRICE_ID,
       status: 'active',
     });
-    const localPause = pauseAfterRead('retrieveSubscription');
+    const localPause = pauseAfterRead(h.stripe, 'retrieveSubscription');
     const localSignup = startSignup(formerToken, 'signup_race_local');
     await localPause.reached;
     h.stripe.subscriptions.set('sub_signup_race_local', makeSubscription({
@@ -2455,7 +2479,7 @@ describe('Supporter monthly membership (database-backed)', () => {
       priceId: PRICE_ID,
       status: 'active',
     });
-    const listPause = pauseAfterRead('listSubscriptionsByCustomer');
+    const listPause = pauseAfterRead(h.stripe, 'listSubscriptionsByCustomer');
     const listSignup = startSignup(unrelatedToken, 'signup_race_list');
     await listPause.reached;
     h.stripe.subscriptions.set('sub_signup_race_list', makeSubscription({
@@ -2467,5 +2491,297 @@ describe('Supporter monthly membership (database-backed)', () => {
     listPause.release();
     expect((await listSignup).status).toBe(409);
     await expectFailureKept('sub_signup_race_list', 'list');
+  });
+
+  it('reuses a prior membership customer only while Stripe still holds the verified email on it', async () => {
+    const h = makeTestHarness();
+    // Promise.resolve sends the request now, so a test can wait for it to reach a pause.
+    const signup = (idempotencyKey: string) => Promise.resolve(request(h.testApp)
+      .post('/supporter/membership/checkout')
+      .set('Authorization', `Bearer ${formerToken}`)
+      .send({
+        idempotencyKey,
+        successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+        cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+      }));
+    const addPriorCustomer = (customerId: string) => {
+      h.stripe.customers.push({ id: customerId, email: 'former@example.test' });
+      h.stripe.subscriptions.set(`sub_${customerId}`, makeSubscription({
+        id: `sub_${customerId}`,
+        customer: customerId,
+        status: 'canceled',
+        canceled_at: Math.floor(new Date('2026-01-05T00:00:00.000Z').getTime() / 1000),
+        ended_at: Math.floor(new Date('2026-01-05T00:00:00.000Z').getTime() / 1000),
+      }));
+    };
+    const replaceCustomer = (customer: StripeCustomer) => {
+      h.stripe.customers[h.stripe.customers.findIndex((c) => c.id === customer.id)] = customer;
+    };
+    const lastCheckout = () => h.stripe.checkoutCalls[h.stripe.checkoutCalls.length - 1];
+
+    // 1. The customer moves to another address after the listing: reconciliation saves the new
+    // address, and checkout must not prefill that customer for the old one.
+    addPriorCustomer('cus_reuse_moved');
+    const movedPause = pauseAfterRead(h.stripe, 'listCustomersByEmail');
+    const movedSignup = signup('reuse_moved');
+    await movedPause.reached;
+    replaceCustomer({ id: 'cus_reuse_moved', email: 'moved-away@example.test' });
+    movedPause.release();
+    expect((await movedSignup).status).toBe(201);
+    expect(lastCheckout()).toMatchObject({ customerId: undefined, customerEmail: 'former@example.test' });
+    const movedDoc = await musicMembershipModel.findOne({ stripeSubscriptionId: 'sub_cus_reuse_moved' }).lean().exec();
+    expect(movedDoc?.email).toBe('moved-away@example.test');
+
+    // 2. A customer deleted after the listing is never reused, even though the record keeps the
+    // verified address as its fallback.
+    addPriorCustomer('cus_reuse_deleted');
+    const deletedPause = pauseAfterRead(h.stripe, 'listCustomersByEmail');
+    const deletedSignup = signup('reuse_deleted');
+    await deletedPause.reached;
+    replaceCustomer({ id: 'cus_reuse_deleted', deleted: true });
+    deletedPause.release();
+    expect((await deletedSignup).status).toBe(201);
+    expect(lastCheckout()).toMatchObject({ customerId: undefined, customerEmail: 'former@example.test' });
+
+    // 3. A customer that still holds the verified address is reused.
+    addPriorCustomer('cus_reuse_kept');
+    expect((await signup('reuse_kept')).status).toBe(201);
+    expect(lastCheckout()).toMatchObject({ customerId: 'cus_reuse_kept', customerEmail: undefined });
+  });
+
+  it('grants no paid period when a refresh finds the subscription deleted or moved off the membership price', async () => {
+    const changes: [string, (h: ReturnType<typeof makeTestHarness>, subId: string) => void][] = [
+      ['deleted', (h, subId) => { h.stripe.subscriptions.delete(subId); }],
+      ['repriced', (h, subId) => { h.stripe.subscriptions.set(subId, repriced(h.stripe.subscriptions.get(subId)!)); }],
+    ];
+    for (const [label, changeStripe] of changes) {
+      const h = makeTestHarness();
+      const paidSub = `sub_lost_paid_${label}`;
+      const reconciledSub = `sub_lost_reconcile_${label}`;
+      for (const subId of [paidSub, reconciledSub]) {
+        const customerId = `cus_${subId}`;
+        h.stripe.customers.push({ id: customerId, email: 'lost-match@example.test' });
+        h.stripe.subscriptions.set(subId, makeSubscription({ id: subId, customer: customerId, status: 'active' }));
+        h.stripe.invoicesBySub.set(subId, [makeInvoice({
+          id: `in_${subId}`,
+          subscription: subId,
+          customer: customerId,
+          charge: `ch_${subId}`,
+          payment_intent: null,
+        })]);
+        h.stripe.charges.set(`ch_${subId}`, { id: `ch_${subId}`, amount: 500, amount_refunded: 0, refunded: false });
+        // eslint-disable-next-line no-await-in-loop
+        await musicMembershipModel.create({
+          stripeSubscriptionId: subId,
+          stripeCustomerId: customerId,
+          email: 'lost-match@example.test',
+          priceId: PRICE_ID,
+          status: 'active',
+        });
+      }
+      const advanceVersion = (subId: string) => musicMembershipModel.updateOne(
+        { stripeSubscriptionId: subId },
+        { $inc: { docVersion: 1 } },
+      ).exec();
+      const expectNoPaidPeriod = async (subId: string) => {
+        const doc = await musicMembershipModel.findOne({ stripeSubscriptionId: subId }).lean().exec();
+        expect(doc?.confirmedInvoices ?? []).toHaveLength(0);
+        expect(hasCurrentPaidMembership(doc!, h.getNow())).toBe(false);
+        return doc;
+      };
+
+      // 1. invoice.paid: the version moves during the first lookup, so the refresh decides.
+      const paidPause = pauseAfterRead(h.stripe, 'retrieveSubscription');
+      const paidPromise = h.service.processStripeWebhookEvent({
+        id: `evt_lost_paid_${label}`,
+        type: 'invoice.paid',
+        created: Math.floor(new Date('2026-01-01T00:00:05.000Z').getTime() / 1000),
+        data: { object: h.stripe.invoicesBySub.get(paidSub)![0] as unknown as Record<string, unknown> },
+      });
+      // eslint-disable-next-line no-await-in-loop
+      await paidPause.reached;
+      // eslint-disable-next-line no-await-in-loop
+      await advanceVersion(paidSub);
+      changeStripe(h, paidSub);
+      paidPause.release();
+      // eslint-disable-next-line no-await-in-loop
+      expect(await paidPromise).toEqual({ handled: false, outcome: 'ignored' });
+      // eslint-disable-next-line no-await-in-loop
+      const paidDoc = await expectNoPaidPeriod(paidSub);
+      expect(paidDoc?.processedEventIds).not.toContain(`evt_lost_paid_${label}`);
+
+      // 2. Reconciliation: the version moves while invoices are listed, so the refresh decides.
+      const reconcilePause = pauseAfterRead(h.stripe, 'listInvoicesBySubscription');
+      const reconcilePromise = h.service.reconcileSubscription(reconciledSub);
+      // eslint-disable-next-line no-await-in-loop
+      await reconcilePause.reached;
+      // eslint-disable-next-line no-await-in-loop
+      await advanceVersion(reconciledSub);
+      changeStripe(h, reconciledSub);
+      reconcilePause.release();
+      // eslint-disable-next-line no-await-in-loop
+      expect(await reconcilePromise).toEqual({ matched: false, membership: null });
+      // eslint-disable-next-line no-await-in-loop
+      await expectNoPaidPeriod(reconciledSub);
+      // eslint-disable-next-line no-await-in-loop
+      await musicMembershipModel.deleteMany({});
+    }
+  });
+
+  it('decides signup conflicts on the subscription that reconciliation refreshed, in both loops', async () => {
+    const canceledAt = Math.floor(new Date('2026-01-05T00:00:00.000Z').getTime() / 1000);
+    const changes: [string, (sub: StripeSubscription) => StripeSubscription, string | null][] = [
+      ['canceled', (sub) => ({ ...sub, status: 'canceled', canceled_at: canceledAt, ended_at: canceledAt }), 'canceled'],
+      ['repriced', repriced, null],
+    ];
+    const loops: [string, string, string, 'retrieveSubscription' | 'listSubscriptionsByCustomer'][] = [
+      // The first loop reaches the record through its verified email.
+      ['local', 'former@example.test', formerToken, 'retrieveSubscription'],
+      // The customer loop reaches a record kept under an older address.
+      ['list', 'older-address@example.test', unrelatedToken, 'listSubscriptionsByCustomer'],
+    ];
+    for (const [loop, docEmail, token, pausedMethod] of loops) {
+      for (const [label, change, expectedReuse] of changes) {
+        const h = makeTestHarness();
+        const subId = `sub_refreshed_${loop}_${label}`;
+        const customerId = `cus_refreshed_${loop}_${label}`;
+        const customerEmail = loop === 'local' ? 'former@example.test' : 'unrelated@example.test';
+        h.stripe.customers.push({ id: customerId, email: customerEmail });
+        h.stripe.subscriptions.set(subId, makeSubscription({ id: subId, customer: customerId, status: 'active' }));
+        // eslint-disable-next-line no-await-in-loop
+        await musicMembershipModel.create({
+          stripeSubscriptionId: subId,
+          stripeCustomerId: customerId,
+          email: docEmail,
+          priceId: PRICE_ID,
+          status: 'active',
+        });
+
+        const pause = pauseAfterRead(h.stripe, pausedMethod);
+        const signup = request(h.testApp)
+          .post('/supporter/membership/checkout')
+          .set('Authorization', `Bearer ${token}`)
+          .send({
+            idempotencyKey: `refreshed_${loop}_${label}`,
+            successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+            cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+          });
+        const signupDone = Promise.resolve(signup);
+        // eslint-disable-next-line no-await-in-loop
+        await pause.reached;
+        h.stripe.subscriptions.set(subId, change(h.stripe.subscriptions.get(subId)!));
+        pause.release();
+
+        // eslint-disable-next-line no-await-in-loop
+        const res = await signupDone;
+        expect(res.status, `${loop} loop, ${label} on refresh`).toBe(201);
+        // Only a customer whose subscription is still on the membership price counts as a prior member.
+        expect(h.stripe.checkoutCalls[0].customerId ?? null).toBe(expectedReuse ? customerId : null);
+        if (expectedReuse) {
+          // eslint-disable-next-line no-await-in-loop
+          const doc = await musicMembershipModel.findOne({ stripeSubscriptionId: subId }).lean().exec();
+          expect(doc?.status).toBe(expectedReuse);
+        }
+        // eslint-disable-next-line no-await-in-loop
+        await musicMembershipModel.deleteMany({});
+      }
+    }
+  });
+
+  it('keeps one Stripe key for a verified attempt whether its token travels in the body or the cookie', async () => {
+    const h = makeTestHarness();
+    const checkout = (body: Record<string, unknown>, cookieToken?: string) => {
+      const req = request(h.testApp)
+        .post('/supporter/membership/checkout')
+        .set('Authorization', `Bearer ${formerToken}`);
+      if (cookieToken) req.set('Cookie', `webjam_supporter_attempt=${cookieToken}`);
+      return req.send({
+        ...body,
+        successUrl: `${ALLOWED_ORIGIN}/support?ok=1`,
+        cancelUrl: `${ALLOWED_ORIGIN}/support?cancel=1`,
+      });
+    };
+    const lastKey = () => h.stripe.checkoutCalls[h.stripe.checkoutCalls.length - 1].idempotencyKey;
+
+    const attemptRes = await request(h.testApp)
+      .post('/supporter/membership/attempt')
+      .set('Authorization', `Bearer ${formerToken}`)
+      .send({});
+    expect(attemptRes.status).toBe(201);
+    const preissued = String(attemptRes.body.attemptToken);
+
+    // 1. A preissued token with a client key: first in the body, then in the cookie.
+    expect((await checkout({ attemptToken: preissued, idempotencyKey: 'verified_transport_key' })).status).toBe(201);
+    const bodyKey = lastKey();
+    expect((await checkout({ idempotencyKey: 'verified_transport_key' }, preissued)).status).toBe(201);
+    expect(lastKey()).toBe(bodyKey);
+
+    // 2. A client key alone, then the same key with the returned token echoed in the body.
+    const keyOnly = await checkout({ idempotencyKey: 'verified_echo_key' });
+    expect(keyOnly.status).toBe(201);
+    const keyOnlyKey = lastKey();
+    expect(keyOnlyKey).not.toBe(bodyKey);
+    expect((await checkout({ attemptToken: String(keyOnly.body.attemptToken), idempotencyKey: 'verified_echo_key' })).status).toBe(201);
+    expect(lastKey()).toBe(keyOnlyKey);
+
+    // 3. A preissued token with no client key keeps its own key in either transport.
+    expect((await checkout({ attemptToken: preissued })).status).toBe(201);
+    const tokenOnlyKey = lastKey();
+    expect(tokenOnlyKey).not.toBe(bodyKey);
+    expect((await checkout({}, preissued)).status).toBe(201);
+    expect(lastKey()).toBe(tokenOnlyKey);
+  });
+
+  it('keeps the newest payment failure when an older one, or one for an earlier invoice, arrives late', async () => {
+    const h = makeTestHarness(new Date('2026-02-05T12:00:00.000Z'));
+    const baseTs = Math.floor(new Date('2026-02-01T00:01:00.000Z').getTime() / 1000);
+    const deliverFailure = (subId: string, invoiceId: string, created: number) => h.service.processStripeWebhookEvent({
+      id: `evt_${invoiceId}_${created}`,
+      type: 'invoice.payment_failed',
+      created,
+      data: {
+        object: makeInvoice({
+          id: invoiceId,
+          subscription: subId,
+          customer: `cus_${subId}`,
+          status: 'open',
+          amount_paid: 0,
+        }) as unknown as Record<string, unknown>,
+      },
+    });
+    const failureFields = async (subId: string) => {
+      const doc = await musicMembershipModel.findOne({ stripeSubscriptionId: subId }).lean().exec();
+      return { failedAt: doc?.paymentFailedAt ? new Date(doc.paymentFailedAt).getTime() : null, invoiceId: doc?.lastFailureInvoiceId ?? null };
+    };
+    const addPastDue = (subId: string, latestInvoice: string) => {
+      h.stripe.customers.push({ id: `cus_${subId}`, email: 'late-failure@example.test' });
+      h.stripe.subscriptions.set(subId, makeSubscription({
+        id: subId,
+        customer: `cus_${subId}`,
+        status: 'past_due',
+        latest_invoice: latestInvoice,
+      }));
+    };
+
+    // 1. The failure at +100 arrives first; the failure at +0 for an older invoice arrives late.
+    addPastDue('sub_late_older', 'in_late_newer');
+    expect((await deliverFailure('sub_late_older', 'in_late_newer', baseTs + 100)).outcome).toBe('applied');
+    expect((await deliverFailure('sub_late_older', 'in_late_older', baseTs)).outcome).toBe('reconciled');
+    expect(await failureFields('sub_late_older')).toEqual({ failedAt: (baseTs + 100) * 1000, invoiceId: 'in_late_newer' });
+
+    // 2. A later subscription update leaves the failure fields empty; a late failure for an invoice
+    // that is not Stripe's latest is not recorded, and one for the latest invoice is.
+    addPastDue('sub_late_unrecorded', 'in_late_current');
+    const subUpdate = await h.service.processStripeWebhookEvent({
+      id: 'evt_late_unrecorded_sub',
+      type: 'customer.subscription.updated',
+      created: baseTs + 300,
+      data: { object: h.stripe.subscriptions.get('sub_late_unrecorded') as unknown as Record<string, unknown> },
+    });
+    expect(subUpdate.outcome).toBe('applied');
+    expect((await deliverFailure('sub_late_unrecorded', 'in_late_previous', baseTs + 200)).outcome).toBe('reconciled');
+    expect(await failureFields('sub_late_unrecorded')).toEqual({ failedAt: null, invoiceId: null });
+    expect((await deliverFailure('sub_late_unrecorded', 'in_late_current', baseTs + 250)).outcome).toBe('reconciled');
+    expect(await failureFields('sub_late_unrecorded')).toEqual({ failedAt: (baseTs + 250) * 1000, invoiceId: 'in_late_current' });
   });
 });

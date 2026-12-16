@@ -170,6 +170,7 @@ export interface StripeCharge {
 
 export interface StripeCustomer {
   id: string;
+  deleted?: boolean | null;
   email?: string | null;
   created?: number | null;
   invoice_settings?: {

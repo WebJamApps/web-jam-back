@@ -12962,7 +12962,7 @@
             "minLength": 1,
             "maxLength": 128,
             "pattern": "^[A-Za-z0-9._:-]{1,128}$",
-            "description": "Optional client retry key. For verified signed-in callers without an explicit body attemptToken, binds retries stably to the signed-in account even when the returned cookie is echoed back."
+            "description": "Optional client retry key. For verified signed-in callers, binds retries stably to the signed-in account, so the same key keeps one Checkout Session whether the attemptToken arrives in the body, in the webjam_supporter_attempt cookie or not at all."
           }
         }
       },
