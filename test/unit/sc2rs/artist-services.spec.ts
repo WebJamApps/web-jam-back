@@ -715,14 +715,48 @@ describe('Song catalog ownership separated from performance and guest credits', 
       await User.deleteOne({ _id: deletedOwner });
       expect((await lookup(deletedOwner)).status).toBe(401);
 
-      // Library access ends with the role list, and a failed ownership lookup returns no books.
+      // Library access ends with the role list.
       vi.stubEnv('AUTH_ROLES', JSON.stringify({ book: ['Developer', 'JaM-admin'] }));
       expect((await lookup(clcAdmin)).status).toBe(403);
-      vi.spyOn(Bands, 'find').mockImplementationOnce(() => { throw new Error('bands lookup unavailable'); });
-      expect((await lookup(riverOwner)).status).toBe(500);
+
+      // A failed band or book query returns no books and none of the storage error.
+      const failures: [typeof Bands | typeof Book, Types.ObjectId][] = [[Bands, outsider], [Bands, riverOwner], [Book, riverOwner], [Book, devUser]];
+      for (const [model, caller] of failures) {
+        const find = vi.spyOn(model as typeof Book, 'find').mockImplementationOnce(() => { throw new Error('private-db-secret'); });
+        const failed = await lookup(caller);
+        expect(find).toHaveBeenCalled();
+        expect(failed.status).toBe(500);
+        expect(failed.body).toEqual({ message: 'Request failed' });
+        find.mockRestore();
+      }
     } finally {
       await User.deleteOne({ _id: deletedOwner });
     }
+  });
+
+  it.each([
+    ['get', '/song/:id', outsider],
+    ['post', '/song', outsider],
+    ['put', '/song/:id', outsider],
+    ['delete', '/song/:id', outsider],
+    ['get', '/book/:id', outsider],
+    ['post', '/book', outsider],
+    ['put', '/book/:id', outsider],
+    ['put', '/book/one', outsider],
+    ['delete', '/book/:id', outsider],
+    ['get', '/gig/:id', outsider],
+    ['post', '/gig', capOnlyEditor],
+    ['put', '/gig/:id', capOnlyEditor],
+    ['delete', '/gig/:id', capOnlyEditor],
+    ['post', '/gig/:id/announce', gigAnnouncer],
+  ] as const)('keeps the storage error out of %s %s when the ownership lookup fails', async (method, path, caller) => {
+    vi.stubEnv('AUTH_ROLES', JSON.stringify({ song: ['Developer', 'User'], book: ['Developer', 'User'] }));
+    const find = vi.spyOn(Bands, 'find').mockImplementation(() => { throw new Error('private-db-secret'); });
+    const send = api[method](path.replace(':id', () => new Types.ObjectId().toString())).set(login(caller));
+    const res = await (method === 'get' || method === 'delete' ? send : send.send({ caption: 'SC2RS-TEST Lookup' }));
+    expect(find).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ message: 'Request failed' });
   });
 
   it('returns legacy songs with a null or missing owner as jammusic, matching the OpenAPI song schemas', async () => {
@@ -852,6 +886,7 @@ describe('Song catalog ownership separated from performance and guest credits', 
     vi.spyOn(Bands, 'find').mockImplementationOnce(() => { throw new Error('bands lookup unavailable'); });
     const failedLookup = await api.put(`/song/${songId}`).set(login(riverOwner)).send({ title: 'SC2RS-TEST Should Fail' });
     expect(failedLookup.status).toBe(500);
+    expect(failedLookup.body).toEqual({ message: 'Request failed' });
   });
 
   it('denies deleted users immediately even when retained in Bands.ownerUserIds', async () => {

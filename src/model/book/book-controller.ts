@@ -29,8 +29,8 @@ class BookController extends ArtistController {
       }
       const ownerScope = access.unrestricted ? {} : authorizedOwnersFilter(access.artists, this.ownerField);
       return res.status(200).json(await this.model.find({ checkedOutBy: req.params.id, ...ownerScope }));
-    } catch (e) {
-      return this.readFailure(res, e as Error);
+    } catch {
+      return this.requestFailure(res);
     }
   }
 }

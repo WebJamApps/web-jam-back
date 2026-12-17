@@ -171,6 +171,12 @@ class ArtistController extends Controller {
     return { unrestricted: false, artists };
   }
 
+  // A failed ownership lookup comes before the caller is known to have any access,
+  // so the response never carries the storage error.
+  protected requestFailure(res: Response): Response { // eslint-disable-line class-methods-use-this
+    return res.status(500).json({ message: 'Request failed' });
+  }
+
   // Public list, scoped by the owner query param (`?artist=` or `?ownerArtist=`).
   async find(req: Request, res: Response): Promise<unknown> {
     const query = (req.query || {}) as AnyDoc;
@@ -200,9 +206,7 @@ class ArtistController extends Controller {
       return res.status(401).json({ message: 'Authentication failed' });
     }
     let access: ArtistAccess;
-    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
-      return this.readFailure(res, e as Error);
-    }
+    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch { return this.requestFailure(res); }
     if (access.unrestricted) return super.findById(req, res);
     if (access.artists.size === 0) return res.status(403).json({ message: 'not authorized for this artist' });
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ message: 'Find id is invalid' });
@@ -228,9 +232,7 @@ class ArtistController extends Controller {
       return res.status(401).json({ message: 'Authentication failed' });
     }
     let access: ArtistAccess;
-    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
-    }
+    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch { return this.requestFailure(res); }
     if (!access.unrestricted && access.artists.size === 0) {
       return res.status(403).json({ message: 'not authorized for this artist' });
     }
@@ -273,9 +275,7 @@ class ArtistController extends Controller {
       return res.status(401).json({ message: 'Authentication failed' });
     }
     let access: ArtistAccess;
-    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
-    }
+    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch { return this.requestFailure(res); }
     if (!access.unrestricted && access.artists.size === 0) {
       return res.status(403).json({ message: 'not authorized for this artist' });
     }
@@ -334,9 +334,7 @@ class ArtistController extends Controller {
       return res.status(401).json({ message: 'Authentication failed' });
     }
     let access: ArtistAccess;
-    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
-    }
+    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch { return this.requestFailure(res); }
     if (!access.unrestricted && access.artists.size === 0) {
       return res.status(403).json({ message: 'not authorized for this artist' });
     }
@@ -366,9 +364,7 @@ class ArtistController extends Controller {
       return res.status(401).json({ message: 'Authentication failed' });
     }
     let access: ArtistAccess;
-    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
-    }
+    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch { return this.requestFailure(res); }
     if (!access.unrestricted && access.artists.size === 0) {
       return res.status(403).json({ message: 'not authorized for this artist' });
     }

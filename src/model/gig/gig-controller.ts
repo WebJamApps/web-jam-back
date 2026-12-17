@@ -214,9 +214,7 @@ class GigController extends ArtistController {
       username ? [{ username, x: index === 0 ? 0.25 : 0.75, y: 0.85 }] : []
     ));
     let access: ArtistAccess;
-    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
-    }
+    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch { return this.requestFailure(res); }
     let gig: GigDoc | null;
     try { gig = await this.model.findById(req.params.id) as unknown as GigDoc | null; } catch (e) {
       return res.status(500).json({ message: (e as Error).message });
