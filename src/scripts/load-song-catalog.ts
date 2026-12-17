@@ -731,6 +731,22 @@ function computeSongChanges(existing: Doc, item: SongCatalogDoc): Record<string,
   return changes;
 }
 
+// A song link is unique across all artists, so one another artist already uses would stop
+// an apply partway. Refuse it while planning, so the dry run shows it and nothing is written.
+async function refuseLinksOfOtherArtists(store: CatalogStore, operations: PlanOperation[], targetOwner: string) {
+  const titlesByLink = new Map<string, string>();
+  for (const op of operations) {
+    const link = op.type === 'INSERT' ? op.item.url : op.changes?.url;
+    if (typeof link === 'string' && link) titlesByLink.set(link, op.title);
+  }
+  if (titlesByLink.size === 0) return;
+  const holders = await store.find({ url: { $in: [...titlesByLink.keys()] } }).toArray();
+  const taken = holders.filter((song) => titlesByLink.has(String(song.url)) && normalizeArtist(song.ownerArtist) !== targetOwner);
+  if (taken.length === 0) return;
+  const songs = taken.map((song) => `"${titlesByLink.get(String(song.url))}" (${String(song.url)})`).join(', ');
+  throw new Error(`Refusing import for "${targetOwner}": another artist's song already uses the link of ${songs}`);
+}
+
 export async function planCatalogSync(
   store: CatalogStore,
   catalog: SongCatalogDoc[],
@@ -777,6 +793,7 @@ export async function planCatalogSync(
     }
   }
 
+  await refuseLinksOfOtherArtists(store, operations, targetOwner);
   return operations;
 }
 

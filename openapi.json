@@ -3,7 +3,7 @@
   "info": {
     "title": "web-jam-back API",
     "version": "1.0.0",
-    "description": "The API specification of web-jam-back. Every authenticated route first runs the login check: the bearer token must be valid and name an existing user, and the user's role must pass the route's AUTH_ROLES entry when one is set; a failure there answers 401. The capability check follows. A caller whose user record carries a non-empty privileges list must hold one of the capabilities named in x-required-capabilities; a caller with an empty or absent list must have the role JaM-admin or Developer; anyone else is answered 403 and nothing is written. A caller tied to one artist (an artist slug on the account) may write only that artist's gigs, and is answered 403 otherwise.",
+    "description": "The API specification of web-jam-back. Every authenticated route first runs the login check: the bearer token must be valid and name an existing user, and the user's role must pass the route's AUTH_ROLES entry when one is set; a failure there answers 401. The private song and book routes differ: a caller with a valid login whose role, artist or band gives no access is answered 403. The capability check follows. A caller whose user record carries a non-empty privileges list must hold one of the capabilities named in x-required-capabilities; a caller with an empty or absent list must have the role JaM-admin or Developer; anyone else is answered 403 and nothing is written. A caller tied to one artist (an artist slug on the account) may write only that artist's gigs, and is answered 403 otherwise.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"

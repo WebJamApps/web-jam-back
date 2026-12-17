@@ -963,6 +963,41 @@ IPI: FAKE-IPI-000000000
         .rejects.toThrow('Invalid target ownerArtist slug');
     });
 
+    it.each([
+      ['a new song', []],
+      ['a saved song', [{ _id: 'tim-1', title: 'Shared Link', artist: 'Tim', ownerArtist: 'tim', category: 'original' }]],
+    ])('refuses to give %s a link another artist already uses, in the dry run and before any write', async (_case, ownSongs) => {
+      const link = 'https://example.invalid/shared-link.mp3';
+      const songs: Record<string, unknown>[] = [
+        ...ownSongs, { _id: 'duo-1', title: 'Duo Song', artist: 'Josh & Maria Sherman', category: 'original', url: link },
+      ];
+      const insertOne = vi.fn(() => Promise.resolve({ acknowledged: true }));
+      const updateOne = vi.fn(() => Promise.resolve({ acknowledged: true, matchedCount: 1 }));
+      const store: CatalogStore = {
+        find: (filter) => ({
+          toArray: () => Promise.resolve(songs.filter((song) => (filter.url
+            ? (filter.url as { $in: unknown[] }).$in.includes(song.url)
+            : song.ownerArtist === filter.ownerArtist))),
+        }),
+        findOne: () => Promise.resolve(null),
+        updateOne,
+        insertOne,
+        countDocuments: () => Promise.resolve(ownSongs.length),
+      };
+      const song = { artist: 'Tim', category: 'original' as const, writers: [], recordings: [] };
+      const catalog: SongCatalogDoc[] = [
+        { ...song, title: 'Unrelated First Song', url: 'https://example.invalid/first.mp3' },
+        { ...song, title: 'Shared Link', url: link },
+      ];
+      for (const apply of [false, true]) {
+        // eslint-disable-next-line no-await-in-loop
+        await expect(executeCatalogSync(store, catalog, apply, vi.fn(), 'tim'))
+          .rejects.toThrow(`another artist's song already uses the link of "Shared Link" (${link})`);
+      }
+      expect(insertOne).not.toHaveBeenCalled();
+      expect(updateOne).not.toHaveBeenCalled();
+    });
+
     it('rejects missing/empty --owner-artist CLI values and conflicting catalog item owners before writes', async () => {
       // Missing, trailing, empty, flag-like, invalid, or conflicting --owner-artist values fail closed.
       for (const badArgv of [
