@@ -46,6 +46,10 @@ class Facade {
   findByIdAndDelete(id: string): Promise<AnyDoc | null> {
     return this.Schema.findByIdAndDelete(id).lean().exec() as unknown as Promise<AnyDoc | null>;
   }
+
+  findOneAndDelete(conditions: QueryFilter<AnyDoc>): Promise<AnyDoc | null> {
+    return this.Schema.findOneAndDelete(conditions).lean().exec() as unknown as Promise<AnyDoc | null>;
+  }
 }
 
 export default Facade;

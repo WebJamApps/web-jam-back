@@ -13,6 +13,9 @@
 //   instead of inferring sole ownership from account membership.
 // - Source integrity: missing, empty, or unrecognized sources produce a clear refusal,
 //   with zero writes; baseline seeds must not masquerade as captured sources.
+// - Other artists' catalogs: the default source files are Josh's own, so any other
+//   --owner-artist must name all three source files, and every song needs a supplied
+//   performance credit. Nothing of the duo's is filled in for another site.
 // - Multi-source enrichment: matching recordings merge missing identifiers/URLs and
 //   detect conflicting identifiers rather than silently discarding later sources.
 // - Repeat imports: recordings keep their id, credits, agreements and evidence. A source
@@ -27,9 +30,19 @@ import fs from 'node:fs';
 import { config } from 'dotenv';
 import mongoose from 'mongoose';
 import { isMainModule } from '../lib/migration-cli.js';
+import {
+  DEFAULT_ARTIST,
+  artistOwnershipFilter,
+  isArtistSlug,
+  normalizeArtist,
+} from '../lib/artist.js';
 import { withRecordingIds } from '../model/song/recording-ids.js';
 
 type Doc = Record<string, unknown>;
+
+// Performance credit for the default catalog's BMI works that no release or archive
+// entry credits (songs not recorded yet). Never used for another artist's catalog.
+const DEFAULT_CATALOG_CREDIT = 'Josh Sherman';
 
 export interface CatalogStore {
   find(filter: Doc): { toArray(): Promise<Doc[]> };
@@ -59,6 +72,7 @@ export interface SongCatalogDoc {
   _id?: unknown;
   title: string;
   artist: string;
+  ownerArtist?: string;
   composer?: string;
   category: 'original' | 'pub' | 'mission';
   album?: string;
@@ -299,8 +313,8 @@ export function validateCdBabyReleases(releases: unknown, filePath: string): CdB
     if (
       !rel.release
       || typeof rel.release !== 'string'
-      || !rel.artist
       || typeof rel.artist !== 'string'
+      || !rel.artist.trim()
       || !Array.isArray(rel.tracks)
       || rel.tracks.length === 0
     ) {
@@ -324,8 +338,8 @@ export function validateArchiveSongs(songs: unknown, filePath: string): ArchiveS
     if (
       !song.title
       || typeof song.title !== 'string'
-      || !song.artist
       || typeof song.artist !== 'string'
+      || !song.artist.trim()
       || !song.category
       || !validCategories.has(song.category)
     ) {
@@ -484,7 +498,7 @@ export interface LoadSourcesOptions {
 
 function mergeCdBabyTrack(catalogMap: Map<string, SongCatalogDoc>, track: CdBabyRelease['tracks'][0], release: CdBabyRelease) {
   const key = normalizeTitle(track.title);
-  const performer = track.artist || release.artist;
+  const performer = track.artist?.trim() || release.artist;
   const recording: SongRecording = {
     release: release.release,
     artist: performer,
@@ -494,6 +508,7 @@ function mergeCdBabyTrack(catalogMap: Map<string, SongCatalogDoc>, track: CdBaby
 
   const existing = catalogMap.get(key);
   if (existing) {
+    existing.artist ||= performer;
     const match = findRecordingMatch(existing.recordings, recording, existing.title);
     if (match) {
       const { conflict } = enrichRecording(match, recording);
@@ -516,6 +531,7 @@ function mergeCdBabyTrack(catalogMap: Map<string, SongCatalogDoc>, track: CdBaby
 
 function backfillExistingSong(existing: SongCatalogDoc, song: ArchiveSongRecord, recording?: SongRecording) {
   existing.category = song.category;
+  existing.artist ||= song.artist;
   if (song.url) existing.url ||= song.url;
   if (song.album) existing.album ||= song.album;
   if (song.year) existing.year ||= song.year;
@@ -562,14 +578,52 @@ function mergeArchiveSong(catalogMap: Map<string, SongCatalogDoc>, song: Archive
   }
 }
 
-export function assembleCatalog(sources: LoadSourcesOptions): SongCatalogDoc[] {
+function resolveTargetOwner(ownerArtist?: string): string {
+  if (ownerArtist === undefined) return DEFAULT_ARTIST;
+  const canonical = typeof ownerArtist === 'string' ? ownerArtist.trim().toLowerCase() : '';
+  if (!canonical || !isArtistSlug(canonical)) {
+    throw new Error(`Invalid target ownerArtist slug "${String(ownerArtist)}"`);
+  }
+  return canonical;
+}
+
+function validateCatalogOwners(catalog: SongCatalogDoc[], targetOwner: string): void {
+  for (const item of catalog) {
+    if (item.ownerArtist === undefined) continue;
+    const itemOwner = typeof item.ownerArtist === 'string' ? item.ownerArtist.trim().toLowerCase() : '';
+    if (!itemOwner || !isArtistSlug(itemOwner)) {
+      throw new Error(`Invalid ownerArtist slug "${String(item.ownerArtist)}" on catalog item "${item.title}"`);
+    }
+    if (itemOwner !== targetOwner) {
+      throw new Error(
+        `Catalog item "${item.title}" ownerArtist "${itemOwner}" conflicts with target ownerArtist "${targetOwner}"`,
+      );
+    }
+  }
+}
+
+// BMI lists writers, not performers, so its works start without a performance credit
+// and take the one the releases or the archive supply.
+function creditPerformers(songs: SongCatalogDoc[], targetOwner: string): SongCatalogDoc[] {
+  const uncredited = songs.filter((song) => !song.artist);
+  if (uncredited.length > 0 && targetOwner !== DEFAULT_ARTIST) {
+    throw new Error(
+      `Refusing to run: no performance credit for ${uncredited.map((song) => `"${song.title}"`).join(', ')} `
+      + `in the "${targetOwner}" catalog. Name the performer in the CD Baby releases or music archive file.`,
+    );
+  }
+  return songs.map((song) => ({ ...song, artist: song.artist || DEFAULT_CATALOG_CREDIT, ownerArtist: targetOwner }));
+}
+
+export function assembleCatalog(sources: LoadSourcesOptions, ownerArtist?: string): SongCatalogDoc[] {
+  const targetOwner = resolveTargetOwner(ownerArtist);
   const catalogMap = new Map<string, SongCatalogDoc>();
 
   if (sources.bmiWorks) {
     for (const work of sources.bmiWorks) {
       catalogMap.set(normalizeTitle(work.title), {
         title: work.title,
-        artist: 'Josh Sherman',
+        artist: '',
         category: 'original',
         writers: [...work.writers],
         bmiWorkNumber: work.bmiWorkNumber,
@@ -592,7 +646,7 @@ export function assembleCatalog(sources: LoadSourcesOptions): SongCatalogDoc[] {
     }
   }
 
-  return Array.from(catalogMap.values());
+  return creditPerformers(Array.from(catalogMap.values()), targetOwner);
 }
 
 export function parseMongoUri(uri: string): { hosts: string[]; dbName: string } | null {
@@ -637,10 +691,11 @@ export interface PlanOperation {
   description: string;
 }
 
-function findMatchingDoc(existingDocs: Doc[], item: SongCatalogDoc): Doc | undefined {
+function findMatchingDoc(existingDocs: Doc[], item: SongCatalogDoc, targetOwner: string): Doc | undefined {
   const norm = normalizeTitle(item.title);
-  return existingDocs.find((d) => normalizeTitle(String(d.title || '')) === norm
-    || (typeof item.url === 'string' && Boolean(item.url) && d.url === item.url));
+  return existingDocs.find((d) => normalizeArtist(d.ownerArtist) === targetOwner
+    && (normalizeTitle(String(d.title || '')) === norm
+      || (typeof item.url === 'string' && Boolean(item.url) && d.url === item.url)));
 }
 
 function checkWriterChanges(existing: Doc, item: SongCatalogDoc): SongWriter[] | null {
@@ -676,44 +731,69 @@ function computeSongChanges(existing: Doc, item: SongCatalogDoc): Record<string,
   return changes;
 }
 
-export async function planCatalogSync(store: CatalogStore, catalog: SongCatalogDoc[]): Promise<PlanOperation[]> {
-  const existingDocs = await store.find({}).toArray();
+// A song link is unique across all artists, so one another artist already uses would stop
+// an apply partway. Refuse it while planning, so the dry run shows it and nothing is written.
+async function refuseLinksOfOtherArtists(store: CatalogStore, operations: PlanOperation[], targetOwner: string) {
+  const titlesByLink = new Map<string, string>();
+  for (const op of operations) {
+    const link = op.type === 'INSERT' ? op.item.url : op.changes?.url;
+    if (typeof link === 'string' && link) titlesByLink.set(link, op.title);
+  }
+  if (titlesByLink.size === 0) return;
+  const holders = await store.find({ url: { $in: [...titlesByLink.keys()] } }).toArray();
+  const taken = holders.filter((song) => titlesByLink.has(String(song.url)) && normalizeArtist(song.ownerArtist) !== targetOwner);
+  if (taken.length === 0) return;
+  const songs = taken.map((song) => `"${titlesByLink.get(String(song.url))}" (${String(song.url)})`).join(', ');
+  throw new Error(`Refusing import for "${targetOwner}": another artist's song already uses the link of ${songs}`);
+}
+
+export async function planCatalogSync(
+  store: CatalogStore,
+  catalog: SongCatalogDoc[],
+  ownerArtist?: string,
+): Promise<PlanOperation[]> {
+  const targetOwner = resolveTargetOwner(ownerArtist);
+  validateCatalogOwners(catalog, targetOwner);
+  const ownerFilter = artistOwnershipFilter(targetOwner, 'ownerArtist');
+  const existingDocs = await store.find(ownerFilter).toArray();
   const operations: PlanOperation[] = [];
 
   for (const item of catalog) {
-    const existing = findMatchingDoc(existingDocs, item);
+    const scopedItem: SongCatalogDoc = { ...item, ownerArtist: targetOwner };
+    const existing = findMatchingDoc(existingDocs, scopedItem, targetOwner);
     if (!existing) {
       operations.push({
         type: 'INSERT',
-        title: item.title,
-        item,
-        description: `Insert new song "${item.title}" (${item.category}) | BMI: ${item.bmiWorkNumber || 'none'}`
-          + ` | Writers: ${item.writers.length} | Recordings: ${item.recordings.length}`,
+        title: scopedItem.title,
+        item: scopedItem,
+        description: `Insert new song "${scopedItem.title}" (${scopedItem.category}) | BMI: ${scopedItem.bmiWorkNumber || 'none'}`
+          + ` | Writers: ${scopedItem.writers.length} | Recordings: ${scopedItem.recordings.length}`,
       });
       continue;
     }
 
-    const changes = computeSongChanges(existing, item);
+    const changes = computeSongChanges(existing, scopedItem);
     if (Object.keys(changes).length > 0) {
       operations.push({
         type: 'UPDATE',
-        title: item.title,
-        item,
+        title: scopedItem.title,
+        item: scopedItem,
         existingId: existing._id,
         changes,
-        description: `Update song "${item.title}" (${item.category}) | changes: ${Object.keys(changes).join(', ')}`,
+        description: `Update song "${scopedItem.title}" (${scopedItem.category}) | changes: ${Object.keys(changes).join(', ')}`,
       });
     } else {
       operations.push({
         type: 'UNCHANGED',
-        title: item.title,
-        item,
+        title: scopedItem.title,
+        item: scopedItem,
         existingId: existing._id,
-        description: `Unchanged song "${item.title}" (${item.category}) | in sync`,
+        description: `Unchanged song "${scopedItem.title}" (${scopedItem.category}) | in sync`,
       });
     }
   }
 
+  await refuseLinksOfOtherArtists(store, operations, targetOwner);
   return operations;
 }
 
@@ -721,12 +801,14 @@ async function applyMutations(
   store: CatalogStore,
   plannedInserts: PlanOperation[],
   plannedUpdates: PlanOperation[],
+  targetOwner: string,
+  ownerFilter: Doc,
 ): Promise<{ actualInserts: number; actualUpdates: number }> {
   let actualInserts = 0;
   let actualUpdates = 0;
 
   for (const op of plannedInserts) {
-    const payload: Doc = { ...op.item, recordings: withRecordingIds(op.item.recordings) };
+    const payload: Doc = { ...op.item, ownerArtist: targetOwner, recordings: withRecordingIds(op.item.recordings) };
     if (!payload.url) delete payload.url; // Sparse uniqueness for unrecorded songs
     // eslint-disable-next-line no-await-in-loop
     const insertRes = await store.insertOne(payload) as { acknowledged?: boolean; insertedId?: unknown } | undefined;
@@ -738,7 +820,7 @@ async function applyMutations(
 
   for (const op of plannedUpdates) {
     // eslint-disable-next-line no-await-in-loop
-    const updateRes = await store.updateOne({ _id: op.existingId }, { $set: op.changes! }) as {
+    const updateRes = await store.updateOne({ _id: op.existingId, ...ownerFilter }, { $set: op.changes! }) as {
       acknowledged?: boolean;
       matchedCount?: number;
       modifiedCount?: number;
@@ -786,8 +868,12 @@ export async function executeCatalogSync(
   catalog: SongCatalogDoc[],
   apply = false,
   log: (msg: string) => void = console.log,
+  ownerArtist?: string,
 ) {
-  const operations = await planCatalogSync(store, catalog);
+  const targetOwner = resolveTargetOwner(ownerArtist);
+  validateCatalogOwners(catalog, targetOwner);
+  const ownerFilter = artistOwnershipFilter(targetOwner, 'ownerArtist');
+  const operations = await planCatalogSync(store, catalog, targetOwner);
   const plannedInserts = operations.filter((op) => op.type === 'INSERT');
   const plannedUpdates = operations.filter((op) => op.type === 'UPDATE');
   const unchanged = operations.filter((op) => op.type === 'UNCHANGED');
@@ -812,9 +898,9 @@ export async function executeCatalogSync(
     };
   }
 
-  const startCount = await store.countDocuments({});
-  const { actualInserts, actualUpdates } = await applyMutations(store, plannedInserts, plannedUpdates);
-  const finalTotal = await store.countDocuments({});
+  const startCount = await store.countDocuments(ownerFilter);
+  const { actualInserts, actualUpdates } = await applyMutations(store, plannedInserts, plannedUpdates, targetOwner, ownerFilter);
+  const finalTotal = await store.countDocuments(ownerFilter);
 
   verifyApplyCounts(startCount, finalTotal, plannedInserts.length, actualInserts, plannedUpdates.length, actualUpdates);
 
@@ -838,6 +924,39 @@ export interface CliOptions {
   bmiFile?: string;
   cdBabyFile?: string;
   archiveFile?: string;
+  ownerArtist?: string;
+}
+
+function parseOwnerArtistFlag(argv: string[]): string | undefined {
+  let ownerArtist: string | undefined;
+  for (let i = 0; i < argv.length; i += 1) {
+    // eslint-disable-next-line security/detect-object-injection
+    const arg = argv[i];
+    let candidate: string | undefined;
+    if (arg === '--owner-artist') {
+      // eslint-disable-next-line security/detect-object-injection
+      const next = argv[i + 1];
+      if (next === undefined || !next.trim() || next.startsWith('-')) {
+        throw new Error('--owner-artist requires a non-empty artist slug value');
+      }
+      candidate = next;
+      i += 1;
+    } else if (arg.startsWith('--owner-artist=')) {
+      const val = arg.slice('--owner-artist='.length);
+      if (!val.trim()) {
+        throw new Error('--owner-artist requires a non-empty artist slug value');
+      }
+      candidate = val;
+    }
+    if (candidate !== undefined) {
+      const canonical = resolveTargetOwner(candidate);
+      if (ownerArtist !== undefined && ownerArtist !== canonical) {
+        throw new Error(`Conflicting --owner-artist flags: "${ownerArtist}" vs "${canonical}"`);
+      }
+      ownerArtist = canonical;
+    }
+  }
+  return ownerArtist;
 }
 
 export function parseCliArgs(argv: string[]): CliOptions {
@@ -855,6 +974,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
   if (cdBabyFile) opts.cdBabyFile = cdBabyFile;
   const archiveFile = getArg('--archive-file');
   if (archiveFile) opts.archiveFile = archiveFile;
+  const ownerArtist = parseOwnerArtistFlag(argv);
+  if (ownerArtist !== undefined) opts.ownerArtist = ownerArtist;
   return opts;
 }
 
@@ -869,7 +990,24 @@ function readRequiredSourceFile(filePath: string, label: string): string {
   return content;
 }
 
+// The default paths, and the environment settings that replace them, describe the
+// default artist's catalog. Filling even one of them in for another artist would
+// file the duo's songs under that artist, so each file has to be named.
+function requireNamedSources(opts: CliOptions): void {
+  const targetOwner = resolveTargetOwner(opts.ownerArtist);
+  if (targetOwner === DEFAULT_ARTIST) return;
+  const missing = [
+    ['--bmi-file', opts.bmiFile],
+    ['--cdbaby-file', opts.cdBabyFile],
+    ['--archive-file', opts.archiveFile],
+  ].filter(([, file]) => !file).map(([flag]) => flag);
+  if (missing.length > 0) {
+    throw new Error(`Refusing to run: importing for "${targetOwner}" needs its own source files. Missing ${missing.join(', ')}.`);
+  }
+}
+
 export function resolveSources(opts: CliOptions): LoadSourcesOptions {
+  requireNamedSources(opts);
   const defaultBmiPath = '/home/joshua/Dropbox/web-jam-llms/songwriting/account-look-up/bmi-works-2026-11-04.md';
   const bmiPath = opts.bmiFile || process.env.BMI_WORKS_FILE || defaultBmiPath;
   const bmiContent = readRequiredSourceFile(bmiPath, 'BMI works');
@@ -899,13 +1037,14 @@ export async function run(argv = process.argv.slice(2), uri = process.env.MONGO_
     );
   }
 
+  const targetOwner = resolveTargetOwner(opts.ownerArtist);
   const sources = resolveSources(opts);
-  const catalog = assembleCatalog(sources);
+  const catalog = assembleCatalog(sources, targetOwner);
 
   try {
     await mongoose.connect(uri, { autoIndex: false });
     const collection = mongoose.connection.collection('songs');
-    return await executeCatalogSync(collection as unknown as CatalogStore, catalog, opts.apply);
+    return await executeCatalogSync(collection as unknown as CatalogStore, catalog, opts.apply, console.log, targetOwner);
   } finally {
     await mongoose.disconnect();
   }

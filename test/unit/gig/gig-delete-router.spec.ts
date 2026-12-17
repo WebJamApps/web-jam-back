@@ -16,7 +16,9 @@ describe('DELETE /gig/:id capabilities', () => {
   beforeEach(async () => {
     await userModel.deleteMany({ email: 'gig-delete-caller@example.com' });
     await GigModel.deleteMany({ venue: 'Single-delete fixture' });
-    const caller = await userModel.create({ name: 'Delete caller', email: 'gig-delete-caller@example.com', privileges: ['gig:edit'] });
+    const caller = await userModel.create({
+      name: 'Delete caller', email: 'gig-delete-caller@example.com', artist: 'jammusic', privileges: ['gig:edit'],
+    });
     callerId = String(caller._id);
     const gig = await GigModel.create({ venue: 'Single-delete fixture' });
     gigId = String(gig._id);

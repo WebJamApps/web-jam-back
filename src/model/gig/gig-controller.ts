@@ -3,7 +3,9 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import mongoose from 'mongoose';
 import { Request, Response } from 'express';
-import ArtistController from '../../lib/artist-controller.js';
+import ArtistController, { DEFAULT_ARTIST, type ArtistAccess } from '../../lib/artist-controller.js';
+import { artistOwnershipFilter, normalizeArtist } from '../../lib/artist.js';
+import type { AuthRequest as BaseAuthRequest } from '../../auth/authUtils.js';
 import gigModel from './gig-facade.js';
 import { Icontroller } from '../../lib/routeUtils.js';
 import userModel from '../user/user-facade.js';
@@ -23,9 +25,9 @@ const GIG_EDIT_CAPS = ['gig:edit', 'tour:edit'];
 const GIG_DELETE_CAPS = ['gig:delete', 'tour:delete'];
 const NOT_CONFIGURED = 'Instagram announce is not configured';
 
-interface AuthedUser { userType?: string; privileges?: string[] }
-type AuthRequest = Request & { user?: string };
-type AuthIdRequest = Request<{ id: string }> & { user?: string };
+interface AuthedUser { userType?: string; artist?: string; privileges?: string[] }
+type AuthRequest = BaseAuthRequest;
+type AuthIdRequest = Request<{ id: string }> & Pick<BaseAuthRequest, 'user' | 'userType' | 'userArtist' | 'userPrivileges'>;
 type AuthzError = { status: number; message: string };
 type AuthzResult = AuthzError | null;
 
@@ -40,6 +42,7 @@ interface AnnounceBody {
 
 interface GigDoc {
   _id?: unknown;
+  artist?: string;
   announceImageUrl?: string;
   promoImageUrl?: string;
 }
@@ -119,6 +122,9 @@ class GigController extends ArtistController {
       return { status: 500, message: (e as Error).message };
     }
     if (!user) return { status: 401, message: 'user not found' };
+    if (req.userType === undefined && user.userType !== undefined) req.userType = user.userType;
+    if (req.userArtist === undefined && user.artist !== undefined) req.userArtist = user.artist;
+    if (req.userPrivileges === undefined && Array.isArray(user.privileges)) req.userPrivileges = user.privileges;
     return checkAccess(user, required);
   }
 
@@ -207,21 +213,41 @@ class GigController extends ArtistController {
     const tags: InstagramTag[] = usernames.flatMap((username: string, index: number) => (
       username ? [{ username, x: index === 0 ? 0.25 : 0.75, y: 0.85 }] : []
     ));
-    const key = getInstagramKey();
-    const page = announcementId ? getFacebookPage() : null;
-    if (!key && !page) return res.status(500).json({ message: NOT_CONFIGURED });
-
+    let access: ArtistAccess;
+    try { access = await this.resolveArtistAccess(req as AuthRequest); } catch { return this.requestFailure(res); }
     let gig: GigDoc | null;
     try { gig = await this.model.findById(req.params.id) as unknown as GigDoc | null; } catch (e) {
       return res.status(500).json({ message: (e as Error).message });
     }
-    if (!gig) return res.status(400).json({ message: 'nothing found with id provided' });
+    if (!gig) {
+      if (!access.unrestricted && access.artists.size === 0) {
+        return res.status(403).json({ message: 'not authorized for this artist' });
+      }
+      return res.status(400).json({ message: 'nothing found with id provided' });
+    }
+    const gigOwner = normalizeArtist(gig.artist);
+    if (!access.unrestricted && !access.artists.has(gigOwner)) {
+      return res.status(403).json({ message: 'not authorized for this artist' });
+    }
+    // Global Meta credentials belong exclusively to the default duo account.
+    // Refuse non-default artists before touching announceImageUrl or either publisher.
+    if (gigOwner !== DEFAULT_ARTIST) {
+      return res.status(500).json({ message: 'Social announce is not configured for this artist' });
+    }
+    const key = getInstagramKey();
+    const page = announcementId ? getFacebookPage() : null;
+    if (!key && !page) return res.status(500).json({ message: NOT_CONFIGURED });
 
+    const scopedFilter = { _id: req.params.id, ...artistOwnershipFilter(DEFAULT_ARTIST, this.ownerField) };
     const imageUrl = body.imageUrl || gig.promoImageUrl || `${selfBaseUrl(req)}/gig/promo-default.jpg`;
+    let savedGig: unknown;
     try {
-      await this.model.findByIdAndUpdate(req.params.id, { announceImageUrl: imageUrl });
+      savedGig = await this.model.findOneAndUpdate(scopedFilter, { announceImageUrl: imageUrl });
     } catch {
       return res.status(500).json({ message: 'Announce image could not be saved' });
+    }
+    if (!savedGig) {
+      return res.status(403).json({ message: 'not authorized for this artist' });
     }
     const captionText = htmlCaptionToText(body.caption);
     // A new address for every announcement, so Meta cannot post a copy it kept from
@@ -236,7 +262,7 @@ class GigController extends ArtistController {
       // A stamp failure must not invite a duplicate post by hiding publish success.
       const at = new Date();
       try {
-        await this.model.findByIdAndUpdate(req.params.id, {
+        await this.model.findOneAndUpdate(scopedFilter, {
           $set: { announcedAt: at }, $push: { announcements: { at, imageUrl } },
         });
       } catch { /* ignore */ }

@@ -3,7 +3,7 @@
   "info": {
     "title": "web-jam-back API",
     "version": "1.0.0",
-    "description": "The API specification of web-jam-back. Every authenticated route first runs the login check: the bearer token must be valid and name an existing user, and the user's role must pass the route's AUTH_ROLES entry when one is set; a failure there answers 401. The capability check follows. A caller whose user record carries a non-empty privileges list must hold one of the capabilities named in x-required-capabilities; a caller with an empty or absent list must have the role JaM-admin or Developer; anyone else is answered 403 and nothing is written. A caller tied to one artist (an artist slug on the account) may write only that artist's gigs, and is answered 403 otherwise.",
+    "description": "The API specification of web-jam-back. Every authenticated route first runs the login check: the bearer token must be valid and name an existing user, and the user's role must pass the route's AUTH_ROLES entry when one is set; a failure there answers 401. The private song and book routes differ: a caller with a valid login whose role, artist or band gives no access is answered 403. The capability check follows. A caller whose user record carries a non-empty privileges list must hold one of the capabilities named in x-required-capabilities; a caller with an empty or absent list must have the role JaM-admin or Developer; anyone else is answered 403 and nothing is written. A caller tied to one artist (an artist slug on the account) may write only that artist's gigs, and is answered 403 otherwise.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -16,6 +16,10 @@
     }
   ],
   "tags": [
+    {
+      "name": "sc2rs",
+      "description": "Street Corner to Rockstar managed artist sites and shared booking records. Public routes serve only approved public artist fields and site-owned catalogs; private routes enforce per-artist ownership and verified booking destination separation."
+    },
     {
       "name": "ohaf",
       "description": "Our Hands and Feet. Signed-in accounts own their submissions. Music privileges do not grant access to other people's requests."
@@ -103,6 +107,168 @@
   ],
   "security": [],
   "paths": {
+    "/sc2rs/public/bands": {
+      "get": {
+        "tags": ["sc2rs"],
+        "operationId": "listPublicSc2rsBands",
+        "summary": "List public managed artist site profiles",
+        "description": "Public. Matches exact canonical slug or domain only (never display names or substrings) and excludes owner accounts, booking destinations and private notes.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" }
+          },
+          {
+            "name": "domain",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "minLength": 4, "maxLength": 253 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Public managed artist profiles.",
+            "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Sc2rsBandPublic" } } } }
+          },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/sc2rs/public/bands/{slug}": {
+      "parameters": [{ "$ref": "#/components/parameters/Sc2rsBandSlug" }],
+      "get": {
+        "tags": ["sc2rs"],
+        "operationId": "getPublicSc2rsBand",
+        "summary": "Read one artist's public managed site profile by exact slug",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public artist site profile without private ownership or booking routing.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBandPublic" } } }
+          },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/sc2rs/public/bands/{slug}/catalog": {
+      "parameters": [{ "$ref": "#/components/parameters/Sc2rsBandSlug" }],
+      "get": {
+        "tags": ["sc2rs"],
+        "operationId": "listPublicSc2rsBandCatalog",
+        "summary": "List public songs owned by one managed artist site",
+        "description": "Public. Scoped strictly by Song.ownerArtist (separate from performance credits in Song.artist and guest performer credits).",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public songs owned by this artist's catalog.",
+            "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/SongPublic" } } } }
+          },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/sc2rs/bands": {
+      "get": {
+        "tags": ["sc2rs"],
+        "operationId": "listSc2rsBands",
+        "summary": "List private managed artist records accessible to the signed-in caller",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Developer sees all bands; artist owners and scoped artist admins see only their own bands.",
+            "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Sc2rsBandPrivate" } } } }
+          },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      },
+      "post": {
+        "tags": ["sc2rs"],
+        "operationId": "createSc2rsBand",
+        "summary": "Provision a managed artist record (Developer only)",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBandCreate" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "Provisioned artist record.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBandPrivate" } } }
+          },
+          "400": { "description": "Invalid artist payload or unexpected field." },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "403": { "description": "Only platform Developer accounts may provision bands." },
+          "409": { "description": "Slug or domain already belongs to another artist." },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/sc2rs/bands/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/Sc2rsBandId" }],
+      "get": {
+        "tags": ["sc2rs"],
+        "operationId": "getSc2rsBand",
+        "summary": "Read a private managed artist record",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Private artist record including booking routing status.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBandPrivate" } } }
+          },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      },
+      "put": {
+        "tags": ["sc2rs"],
+        "operationId": "updateSc2rsBand",
+        "summary": "Replace editable artist details with optimistic concurrency",
+        "description": "Send the current version and full editable artist details. Changing or clearing bookingEmail revokes prior verification. Only Developer accounts may change ownerUserIds, domains or bookingVerified.",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBandUpdate" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated artist record.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBandPrivate" } } }
+          },
+          "400": { "description": "Invalid artist update payload." },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "403": { "description": "Caller attempted to modify platform-controlled fields." },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "409": { "description": "Version changed concurrently or domain conflicts with another artist." },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/sc2rs/bands/{id}/booking-destination": {
+      "parameters": [{ "$ref": "#/components/parameters/Sc2rsBandId" }],
+      "get": {
+        "tags": ["sc2rs"],
+        "operationId": "getSc2rsBandBookingDestination",
+        "summary": "Check verified booking destination readiness for an artist",
+        "description": "Returns verified destination details when verified, or flags missing/unverified routing for Web Jam to resolve without falling back to the duo.",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Booking destination routing status.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBookingDestinationStatus" } } }
+          },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
     "/ohaf/requests": {
       "get": {
         "tags": ["ohaf"],
@@ -252,7 +418,7 @@
         ],
         "operationId": "createGig",
         "summary": "Create a gig",
-        "description": "The artist is stamped on the record: forced to the caller's artist when the caller is tied to one, otherwise taken from the body, defaulting to jammusic. Any _id in the body is ignored.",
+        "description": "The artist is stamped on the record: forced to the caller's artist when the caller is scoped to a single artist; callers authorized for multiple artists must explicitly select an authorized artist slug in the request body (400 if omitted or invalid, 403 if unauthorized); unrestricted Developer operators default to jammusic when omitted. Any _id in the body is ignored.",
         "security": [
           {
             "bearerAuth": []
@@ -279,6 +445,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Gig"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request payload, invalid artist slug, or missing artist when a multi-artist caller must select an owner.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
                 }
               }
             }
@@ -463,6 +639,9 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -1772,7 +1951,22 @@
         ],
         "operationId": "listSongs",
         "summary": "List public song display fields",
+        "description": "Public. Scoped by ownerArtist (defaulting to jammusic plus legacy ownerless songs), separate from performance credits in artist.",
         "security": [],
+        "parameters": [
+          {
+            "name": "ownerArtist",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "examples": [
+                "jammusic",
+                "tim"
+              ]
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful song response.",
@@ -1798,6 +1992,7 @@
         ],
         "operationId": "createSong",
         "summary": "Create a private song catalog record",
+        "description": "Catalog ownership is stored in ownerArtist separately from performance credits in artist. Single-artist callers are stamped with their authorized slug; callers authorized for multiple artists must explicitly select an authorized ownerArtist slug in the request body (400 if omitted or invalid, 403 if unauthorized); unrestricted Developer operators default to jammusic when omitted.",
         "security": [
           {
             "bearerAuth": []
@@ -1814,8 +2009,21 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid request payload, invalid ownerArtist slug, or missing ownerArtist when a multi-artist caller must select an owner.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -1872,6 +2080,9 @@
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
           },
+          "403": {
+            "description": "Artist-scoped admin targeted another artist's song."
+          },
           "500": {
             "$ref": "#/components/responses/ServerError"
           }
@@ -1904,6 +2115,9 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "description": "Artist-scoped admin targeted another artist's song or attempted to change ownerArtist."
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -1947,6 +2161,9 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "description": "Artist-scoped admin targeted another artist's song."
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -2587,7 +2804,7 @@
         ],
         "operationId": "createBook",
         "summary": "Create a book or content document",
-        "description": "Requires authentication. Creates a new book or content document. If caller is an artist-scoped admin, the record is stamped with their artist.",
+        "description": "Requires authentication. Creates a new book or content document. Single-artist callers are stamped with their authorized artist; callers authorized for multiple artists must explicitly select an authorized artist slug in the request body (400 if omitted or invalid, 403 if unauthorized); unrestricted Developer operators default to jammusic when omitted.",
         "security": [
           {
             "bearerAuth": []
@@ -2614,8 +2831,21 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid request payload, invalid artist slug, or missing artist when a multi-artist caller must select an owner.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -2684,7 +2914,7 @@
         ],
         "operationId": "updateBookOne",
         "summary": "Update a single book or content document by query",
-        "description": "Requires authentication. Scopes update to caller artist if artist-scoped admin.",
+        "description": "Requires authentication. Single-artist callers are scoped to their authorized artist. Callers authorized for multiple artists must unambiguously select one authorized artist via the query parameter or request body (400 if omitted or if query and body selectors conflict, 403 if unauthorized). Unrestricted Developer operators default to jammusic when no artist is selected.",
         "security": [
           {
             "bearerAuth": []
@@ -2732,7 +2962,7 @@
             }
           },
           "400": {
-            "description": "Invalid request or document not found.",
+            "description": "Invalid request, invalid or conflicting artist selector, missing artist for a multi-artist caller, or document not found.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2743,6 +2973,9 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -2796,6 +3029,9 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -2919,7 +3155,7 @@
         ],
         "operationId": "findCheckedOutBooks",
         "summary": "List books checked out by user id",
-        "description": "Requires authentication. Returns collection of books checked out by the user ID.",
+        "description": "Requires authentication. Returns the books checked out by the user ID, limited to artists the caller is authorized for. Unrestricted Developer operators see every artist's books.",
         "security": [
           {
             "bearerAuth": []
@@ -2941,6 +3177,12 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
           }
         }
       }
@@ -8388,6 +8630,14 @@
       }
     },
     "parameters": {
+      "Sc2rsBandId": {
+        "name": "id", "in": "path", "required": true,
+        "schema": { "type": "string", "pattern": "^[0-9a-fA-F]{24}$" }
+      },
+      "Sc2rsBandSlug": {
+        "name": "slug", "in": "path", "required": true,
+        "schema": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" }
+      },
       "OhafId": {
         "name": "id", "in": "path", "required": true,
         "schema": { "type": "string", "pattern": "^[0-9a-fA-F]{24}$" }
@@ -8503,6 +8753,102 @@
       }
     },
     "schemas": {
+      "Sc2rsBandServices": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "catalog": { "type": "boolean" },
+          "gigs": { "type": "boolean" },
+          "inquiries": { "type": "boolean" },
+          "mailingList": { "type": "boolean" },
+          "merchandise": { "type": "boolean" },
+          "supporters": { "type": "boolean" }
+        }
+      },
+      "Sc2rsBookingRoutingFields": {
+        "type": "object",
+        "required": ["status", "needsWebJamResolution"],
+        "properties": {
+          "status": { "enum": ["verified", "unverified", "unconfigured"] },
+          "email": { "type": "string", "format": "email", "maxLength": 254 },
+          "verifiedAt": { "type": "string", "format": "date-time" },
+          "needsWebJamResolution": { "type": "boolean" }
+        }
+      },
+      "Sc2rsBookingRouting": {
+        "$ref": "#/components/schemas/Sc2rsBookingRoutingFields",
+        "unevaluatedProperties": false
+      },
+      "Sc2rsBookingDestinationStatus": {
+        "$ref": "#/components/schemas/Sc2rsBookingRoutingFields",
+        "required": ["bandId", "slug"],
+        "properties": {
+          "bandId": { "type": "string" },
+          "slug": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" }
+        },
+        "unevaluatedProperties": false
+      },
+      "Sc2rsBandPublicFields": {
+        "type": "object",
+        "required": ["_id", "slug", "displayName", "domains", "genres", "services"],
+        "properties": {
+          "_id": { "type": "string" },
+          "slug": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+          "displayName": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 120 },
+          "domains": { "type": "array", "maxItems": 10, "items": { "type": "string", "minLength": 4, "maxLength": 253 } },
+          "bio": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 2000 },
+          "genres": { "type": "array", "maxItems": 10, "items": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 50 } },
+          "homeArea": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 120 },
+          "services": { "$ref": "#/components/schemas/Sc2rsBandServices" }
+        }
+      },
+      "Sc2rsBandPublic": {
+        "$ref": "#/components/schemas/Sc2rsBandPublicFields",
+        "unevaluatedProperties": false
+      },
+      "Sc2rsBandPrivate": {
+        "$ref": "#/components/schemas/Sc2rsBandPublicFields",
+        "required": ["ownerUserIds", "bookingRouting", "version"],
+        "properties": {
+          "ownerUserIds": { "type": "array", "items": { "type": "string", "pattern": "^[0-9a-fA-F]{24}$" } },
+          "bookingRouting": { "$ref": "#/components/schemas/Sc2rsBookingRouting" },
+          "privateNotes": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 2000 },
+          "version": { "type": "integer", "minimum": 1 }
+        },
+        "unevaluatedProperties": false
+      },
+      "Sc2rsBandEditableFields": {
+        "type": "object",
+        "required": ["displayName"],
+        "properties": {
+          "displayName": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 120 },
+          "domains": { "type": "array", "maxItems": 10, "items": { "type": "string", "minLength": 4, "maxLength": 253 } },
+          "ownerUserIds": { "type": "array", "maxItems": 20, "items": { "type": "string", "pattern": "^[0-9a-fA-F]{24}$" } },
+          "bio": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 2000 },
+          "genres": { "type": "array", "maxItems": 10, "items": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 50 } },
+          "homeArea": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 120 },
+          "services": { "$ref": "#/components/schemas/Sc2rsBandServices" },
+          "bookingEmail": { "type": ["string", "null"], "format": "email", "maxLength": 254 },
+          "bookingVerified": { "type": "boolean" },
+          "privateNotes": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 2000 }
+        }
+      },
+      "Sc2rsBandCreate": {
+        "$ref": "#/components/schemas/Sc2rsBandEditableFields",
+        "required": ["slug"],
+        "properties": {
+          "slug": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" }
+        },
+        "unevaluatedProperties": false
+      },
+      "Sc2rsBandUpdate": {
+        "$ref": "#/components/schemas/Sc2rsBandEditableFields",
+        "required": ["version"],
+        "properties": {
+          "version": { "type": "integer", "minimum": 1 }
+        },
+        "unevaluatedProperties": false
+      },
       "OhafListing": {
         "type": "object",
         "required": ["task", "generalArea", "timing", "volunteersNeeded"],
@@ -9405,7 +9751,7 @@
       },
       "SongPublic": {
         "type": "object",
-        "description": "Explicit public music-page fields. No rights or recording records are returned.",
+        "description": "Explicit public music-page fields. No rights or recording records are returned. ownerArtist holds site/catalog ownership separately from the display/performance credit in artist.",
         "properties": {
           "_id": {
             "type": "string"
@@ -9415,6 +9761,10 @@
           },
           "artist": {
             "type": "string"
+          },
+          "ownerArtist": {
+            "type": "string",
+            "description": "Owning artist/site tenant slug, separate from the performance credit in artist. Songs stored without an owner, or with a null one, are returned as jammusic."
           },
           "composer": {
             "type": "string"
@@ -9798,6 +10148,10 @@
           "artist": {
             "type": "string"
           },
+          "ownerArtist": {
+            "type": "string",
+            "description": "Owning artist/site tenant slug, separate from the performance credit in artist. Songs stored without an owner, or with a null one, are returned as jammusic."
+          },
           "composer": {
             "type": "string"
           },
@@ -9876,6 +10230,10 @@
           "artist": {
             "type": "string"
           },
+          "ownerArtist": {
+            "type": "string",
+            "description": "Owning artist/site tenant slug (defaults to jammusic; forced to caller's slug for artist-scoped admins)."
+          },
           "composer": {
             "type": "string"
           },
@@ -9949,6 +10307,10 @@
           },
           "artist": {
             "type": "string"
+          },
+          "ownerArtist": {
+            "type": "string",
+            "description": "Owning artist/site tenant slug (artist-scoped admins cannot change ownerArtist to another tenant)."
           },
           "composer": {
             "type": "string"

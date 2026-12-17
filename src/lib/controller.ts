@@ -14,6 +14,7 @@ interface Imodel {
   create: (input: AnyDoc) => Promise<AnyDoc>;
   findByIdAndUpdate: (id: string, update: UpdateQuery<AnyDoc>) => Promise<AnyDoc | null>;
   findByIdAndDelete: (id: string) => Promise<AnyDoc | null>;
+  findOneAndDelete?: (conditions: QueryFilter<AnyDoc>) => Promise<AnyDoc | null>;
   deleteMany: (query: QueryFilter<AnyDoc>) => Promise<unknown>;
 }
 const debug = Debug('web-jam-back:lib/controller');

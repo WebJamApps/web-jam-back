@@ -189,6 +189,52 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
   });
 
   describe('OpenAPI Specification Content Verification', () => {
+    it('documents SC2RS artist tenancy, verified booking routing, and song ownerArtist separation', () => {
+      const { paths, components } = JSON.parse(fs.readFileSync(resolveOpenApiPath(), 'utf8'));
+      for (const route of ['/sc2rs/public/bands', '/sc2rs/public/bands/{slug}', '/sc2rs/public/bands/{slug}/catalog']) {
+        expect(paths[route].get.security).toEqual([]);
+      }
+      for (const [route, methods] of [
+        ['/sc2rs/bands', ['get', 'post']],
+        ['/sc2rs/bands/{id}', ['get', 'put']],
+        ['/sc2rs/bands/{id}/booking-destination', ['get']],
+      ] as const) {
+        for (const method of methods) {
+          expect(paths[route][method].security).toEqual([{ bearerAuth: [] }]);
+        }
+      }
+      expect(components.schemas.Sc2rsBandPublicFields.properties).not.toHaveProperty('bookingRouting');
+      expect(components.schemas.Sc2rsBandPublicFields.properties).not.toHaveProperty('ownerUserIds');
+      expect(components.schemas.Sc2rsBandPublicFields.properties).not.toHaveProperty('privateNotes');
+      expect(components.schemas.Sc2rsBandPublicFields.additionalProperties).toBeUndefined();
+      expect(components.schemas.Sc2rsBookingRoutingFields.additionalProperties).toBeUndefined();
+      expect(components.schemas.Sc2rsBandPublic.$ref).toBe('#/components/schemas/Sc2rsBandPublicFields');
+      expect(components.schemas.Sc2rsBandPublic.unevaluatedProperties).toBe(false);
+      expect(components.schemas.Sc2rsBandPrivate.$ref).toBe('#/components/schemas/Sc2rsBandPublicFields');
+      expect(components.schemas.Sc2rsBandPrivate.unevaluatedProperties).toBe(false);
+      expect(components.schemas.Sc2rsBookingDestinationStatus.$ref).toBe('#/components/schemas/Sc2rsBookingRoutingFields');
+      expect(components.schemas.Sc2rsBookingDestinationStatus.unevaluatedProperties).toBe(false);
+      expect(components.schemas.Sc2rsBandCreate.required).toEqual(['slug']);
+      expect(components.schemas.Sc2rsBandUpdate.required).toEqual(['version']);
+      expect(components.schemas.SongPublic.properties).toHaveProperty('ownerArtist');
+      expect(components.schemas.SongPublic.properties).toHaveProperty('artist');
+      expect(components.schemas.Song.properties).toHaveProperty('ownerArtist');
+      expect(paths['/song'].get.parameters.map((p: { name: string }) => p.name)).toContain('ownerArtist');
+      expect(paths['/gig'].post.responses['400']).toBeDefined();
+      expect(paths['/gig'].post.description).toMatch(/multiple artists/i);
+      expect(paths['/song'].post.responses['400']).toBeDefined();
+      expect(paths['/song'].post.responses['403']).toBeDefined();
+      expect(paths['/song'].post.description).toMatch(/ownerArtist/);
+      expect(paths['/book'].post.responses['400']).toBeDefined();
+      expect(paths['/book'].post.responses['403']).toBeDefined();
+      expect(paths['/book'].post.description).toMatch(/multiple artists/i);
+      expect(paths['/book/one'].put.responses['400']).toBeDefined();
+      expect(paths['/book/one'].put.responses['403']).toBeDefined();
+      expect(paths['/book/one'].put.description).toMatch(/multiple artists/i);
+      expect(paths['/gig/{id}'].get.responses['403']).toBeDefined();
+      expect(paths['/book/{id}'].get.responses['403']).toBeDefined();
+    });
+
     it('separates owner-only OHAF submissions and revisions from the approved listing contract', () => {
       const { paths, components } = JSON.parse(fs.readFileSync(resolveOpenApiPath(), 'utf8'));
       const requests = paths['/ohaf/requests'];
@@ -364,8 +410,7 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
       expect(spec.paths['/book/{id}'].delete).toBeDefined();
       expect(spec.paths['/book/findcheckedout/{id}']).toBeDefined();
       expect(spec.paths['/book/findcheckedout/{id}'].get).toBeDefined();
-      expect(Object.keys(spec.paths['/book/findcheckedout/{id}'].get.responses).sort()).toEqual(['200', '401']);
-      expect(spec.paths['/book/findcheckedout/{id}'].get.responses['500']).toBeUndefined();
+      expect(Object.keys(spec.paths['/book/findcheckedout/{id}'].get.responses).sort()).toEqual(['200', '401', '403', '500']);
 
       // Song routes
       expect(spec.paths['/song']).toBeDefined();

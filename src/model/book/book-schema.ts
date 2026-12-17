@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { isArtistSlug } from '../../lib/artist.js';
 
 const options = {
   timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' },
@@ -27,7 +28,16 @@ const bookSchema = new Schema({
   // Artist/tenant slug (#885). Absent on all pre-#885 records (incl. every
   // CollegeLutheran doc), which read as the default (JaMmusic) artist. Slideshow
   // photos and per-artist bio/page-content docs (e.g. type:'bio') carry a slug.
-  artist: { type: String, required: false },
+  artist: {
+    type: String,
+    required: false,
+    trim: true,
+    lowercase: true,
+    validate: {
+      validator: (value?: string | null) => value === undefined || value === null || isArtistSlug(value),
+      message: 'artist must be a canonical artist slug (2-64 lowercase letters, digits, or hyphens)',
+    },
+  },
 }, options);
 
 export default mongoose.models.Book || mongoose.model('Book', bookSchema);
