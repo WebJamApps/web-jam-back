@@ -44,6 +44,11 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
     expect(res.body.components.schemas.Gig.allOf[1].properties.announcements.items.required).toEqual(['at', 'imageUrl']);
     expect(res.body.components.schemas.InquiryInput.properties.service.type).toBe('string');
     expect(res.body.paths['/inquiry'].post.description).toContain('software-ai');
+    expect(res.body.paths['/supporter/webhook'].post.operationId).toBe('receiveSupporterWebhook');
+    expect(res.body.paths['/supporter/membership/checkout'].post.operationId).toBe('createSupporterCheckout');
+    expect(res.body.paths['/supporter/membership/portal'].post.operationId).toBe('getSupporterPortal');
+    expect(res.body.paths['/admin/supporter/memberships'].get.operationId).toBe('listSupporterMemberships');
+    expect(res.body.components.schemas.SupporterMembershipSummary.required).toContain('duplicateCustomerDetected');
   });
 
   describe('Authorization Rules', () => {

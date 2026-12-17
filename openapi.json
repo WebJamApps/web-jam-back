@@ -91,6 +91,14 @@
     {
       "name": "admin-subscribers",
       "description": "Administrative subscriber management."
+    },
+    {
+      "name": "supporters",
+      "description": "Monthly supporter membership checkout, self-service portal, and Stripe webhooks."
+    },
+    {
+      "name": "admin-supporters",
+      "description": "Administrative membership inspection and Stripe reconciliation."
     }
   ],
   "security": [],
@@ -7893,6 +7901,481 @@
           }
         }
       }
+    },
+    "/supporter/webhook": {
+      "post": {
+        "tags": [
+          "supporters"
+        ],
+        "operationId": "receiveSupporterWebhook",
+        "summary": "Receive Stripe membership webhooks",
+        "description": "Public Stripe webhook receiver. Verifies the Stripe-Signature HMAC-SHA256 header against raw request bytes before parsing JSON, reconciles monthly membership subscription status and confirmed paid USD invoices into musicmemberships idempotently, and ignores non-membership Stripe events.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "Stripe-Signature",
+            "in": "header",
+            "required": true,
+            "description": "Stripe webhook signature header (t=<unix>,v1=<hex>).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Webhook verified and processed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterWebhookResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid signature, or malformed Stripe event payload.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unable to reconcile membership event.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Webhook endpoint is not configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/supporter/membership/attempt": {
+      "post": {
+        "tags": [
+          "supporters"
+        ],
+        "operationId": "createSupporterCheckoutAttempt",
+        "summary": "Issue a server-signed, caller-bound checkout attempt token",
+        "description": "Public or authenticated. Issues a short-lived HMAC-signed attemptToken (and matching HttpOnly cookie) bound to the caller so retries reuse one Stripe Checkout Session while independent visitors receive distinct sessions.",
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Server-issued checkout attempt token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterAttemptResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          },
+          "503": {
+            "description": "Membership checkout is not configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/supporter/membership/checkout": {
+      "post": {
+        "tags": [
+          "supporters"
+        ],
+        "operationId": "createSupporterCheckout",
+        "summary": "Start monthly supporter checkout",
+        "description": "Public or authenticated. Creates a Stripe Checkout Session for the single fixed monthly membership price (STRIPE_SUPPORTER_PRICE_ID, quantity 1) using a server-issued caller-bound attemptToken (from POST /supporter/membership/attempt or HttpOnly cookie) and explicit artist-site return URLs configured in STRIPE_SUPPORTER_RETURN_ORIGINS. Customer lookup, stale-conflict refresh against Stripe, overlapping/recoverable subscription detection (409), and prior membership customer reuse run only when a positively verified bearer token proves ownership of the email.",
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SupporterCheckoutInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Stripe Checkout Session created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterCheckoutResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid attemptToken (required for anonymous checkout), idempotencyKey, redirect URL origin, or email address.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "description": "Provided email or attemptToken does not match the signed-in account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "An active or recoverable monthly membership already exists for the verified signed-in account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterAlreadyActiveResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          },
+          "502": {
+            "description": "Stripe or storage failure while creating checkout.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Membership checkout is not configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/supporter/membership/portal": {
+      "post": {
+        "tags": [
+          "supporters"
+        ],
+        "operationId": "getSupporterPortal",
+        "summary": "Get Stripe supporter portal URL",
+        "description": "Public. Returns the configured Stripe Customer Portal URL for self-service payment method updates and cancellation without revealing whether any email holds a membership.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Configured Stripe Customer Portal URL.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterPortalResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Membership portal is not configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/supporter/memberships": {
+      "get": {
+        "tags": [
+          "admin-supporters"
+        ],
+        "operationId": "listSupporterMemberships",
+        "summary": "List monthly supporter memberships",
+        "description": "Requires Developer or JaM-admin authentication. Lists private monthly membership summaries reconciled from Stripe, including current eligibility, effective paid-through date, and duplicate-customer detection.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "email",
+            "in": "query",
+            "required": false,
+            "description": "Filter memberships by normalized email address.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Filter memberships by Stripe subscription status.",
+            "schema": {
+              "$ref": "#/components/schemas/SupporterMembershipStatus"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching supporter memberships.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "memberships"
+                  ],
+                  "properties": {
+                    "memberships": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SupporterMembershipSummary"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/ActionUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "description": "Storage failure while loading memberships.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/supporter/memberships/{subscriptionId}/reconcile": {
+      "post": {
+        "tags": [
+          "admin-supporters"
+        ],
+        "operationId": "reconcileSupporterSubscription",
+        "summary": "Reconcile one Stripe membership subscription",
+        "description": "Requires Developer or JaM-admin authentication. Fetches authoritative subscription, paid invoices, and refund status from Stripe and reconciles the local musicmemberships record.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "subscriptionId",
+            "in": "path",
+            "required": true,
+            "description": "Stripe subscription ID (sub_...).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reconciled membership summary.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "membership"
+                  ],
+                  "properties": {
+                    "membership": {
+                      "$ref": "#/components/schemas/SupporterMembershipSummary"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid subscriptionId.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/ActionUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "Subscription not found or does not match the monthly membership price.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Unable to reconcile subscription from Stripe.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/supporter/memberships/reconcile-email": {
+      "post": {
+        "tags": [
+          "admin-supporters"
+        ],
+        "operationId": "reconcileSupporterEmail",
+        "summary": "Reconcile all Stripe memberships for an email",
+        "description": "Requires Developer or JaM-admin authentication. Lists every Stripe customer matching the email, reconciles all monthly membership subscriptions and paid invoices across them, and flags duplicate Stripe customers when more than one exists.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SupporterReconcileEmailInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Reconciled memberships and duplicate-customer status for the email.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterReconcileEmailResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A valid email is required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/ActionUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "502": {
+            "description": "Unable to reconcile memberships from Stripe.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -12415,6 +12898,313 @@
               "active",
               "unsubscribed"
             ]
+          }
+        }
+      },
+      "SupporterMembershipStatus": {
+        "type": "string",
+        "enum": [
+          "incomplete",
+          "incomplete_expired",
+          "trialing",
+          "active",
+          "past_due",
+          "canceled",
+          "unpaid",
+          "paused"
+        ]
+      },
+      "SupporterAttemptResponse": {
+        "type": "object",
+        "required": [
+          "attemptToken",
+          "expiresAt"
+        ],
+        "properties": {
+          "attemptToken": {
+            "type": "string",
+            "description": "Server-signed, caller-bound attempt identifier for safe checkout retries."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SupporterCheckoutInput": {
+        "type": "object",
+        "required": [
+          "successUrl",
+          "cancelUrl"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email",
+            "description": "Optional supporter email (used only to prefill Checkout on unverified calls; must match the positively verified signed-in account when authenticated)."
+          },
+          "successUrl": {
+            "type": "string",
+            "format": "uri",
+            "description": "Explicit artist-site return URL after Stripe Checkout succeeds."
+          },
+          "cancelUrl": {
+            "type": "string",
+            "format": "uri",
+            "description": "Explicit artist-site return URL if Stripe Checkout is canceled."
+          },
+          "attemptToken": {
+            "type": "string",
+            "description": "Server-issued caller-bound attempt token returned by POST /supporter/membership/attempt (or supplied via the webjam_supporter_attempt cookie). Required for anonymous checkout; optional for verified signed-in callers supplying a stable idempotencyKey."
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+            "description": "Optional client retry key. For verified signed-in callers, binds retries stably to the signed-in account, so the same key keeps one Checkout Session whether the attemptToken arrives in the body, in the webjam_supporter_attempt cookie or not at all."
+          }
+        }
+      },
+      "SupporterCheckoutResponse": {
+        "type": "object",
+        "required": [
+          "sessionId",
+          "url",
+          "attemptToken"
+        ],
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "attemptToken": {
+            "type": "string",
+            "description": "Server-issued caller-bound attempt token for idempotent retries."
+          }
+        }
+      },
+      "SupporterAlreadyActiveResponse": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "manageUrl"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "already_active"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "manageUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uri"
+          }
+        }
+      },
+      "SupporterPortalResponse": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri"
+          }
+        }
+      },
+      "SupporterWebhookResponse": {
+        "type": "object",
+        "required": [
+          "received",
+          "handled",
+          "outcome"
+        ],
+        "properties": {
+          "received": {
+            "type": "boolean"
+          },
+          "handled": {
+            "type": "boolean"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "applied",
+              "reconciled",
+              "duplicate-event",
+              "duplicate-invoice",
+              "ignored"
+            ]
+          }
+        }
+      },
+      "SupporterMembershipSummary": {
+        "type": "object",
+        "required": [
+          "subscriptionId",
+          "customerId",
+          "email",
+          "priceId",
+          "status",
+          "isCurrentMember",
+          "cancelAtPeriodEnd",
+          "currentPeriodStart",
+          "currentPeriodEnd",
+          "canceledAt",
+          "endedAt",
+          "paymentFailedAt",
+          "paymentMethodUpdatedAt",
+          "lastReconciledAt",
+          "confirmedInvoiceCount",
+          "refundedInvoiceCount",
+          "duplicateCustomerDetected",
+          "relatedCustomerIds"
+        ],
+        "properties": {
+          "subscriptionId": {
+            "type": "string"
+          },
+          "customerId": {
+            "type": "string"
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "priceId": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SupporterMembershipStatus"
+          },
+          "isCurrentMember": {
+            "type": "boolean"
+          },
+          "cancelAtPeriodEnd": {
+            "type": "boolean"
+          },
+          "currentPeriodStart": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "currentPeriodEnd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "canceledAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "endedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "paymentFailedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "paymentMethodUpdatedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "lastReconciledAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "confirmedInvoiceCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "refundedInvoiceCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "duplicateCustomerDetected": {
+            "type": "boolean"
+          },
+          "relatedCustomerIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SupporterReconcileEmailInput": {
+        "type": "object",
+        "required": [
+          "email"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email"
+          }
+        }
+      },
+      "SupporterReconcileEmailResponse": {
+        "type": "object",
+        "required": [
+          "email",
+          "duplicateCustomerDetected",
+          "customerIds",
+          "memberships"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email"
+          },
+          "duplicateCustomerDetected": {
+            "type": "boolean"
+          },
+          "customerIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "memberships": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SupporterMembershipSummary"
+            }
           }
         }
       }
