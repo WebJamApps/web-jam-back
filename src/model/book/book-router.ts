@@ -27,7 +27,7 @@ routeUtils.byId(router, controller, artistAuth);
 
 router.route('/findcheckedout/:id')
   .get((req, res) => {
-    const action = routeUtils.makeAction(req, res, 'findCheckedOut', controller, authUtils);
+    const action = routeUtils.makeAction(req, res, 'findCheckedOut', controller, artistAuth);
     // eslint-disable-next-line no-void
     void action();
   });

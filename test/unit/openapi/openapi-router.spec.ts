@@ -410,8 +410,7 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
       expect(spec.paths['/book/{id}'].delete).toBeDefined();
       expect(spec.paths['/book/findcheckedout/{id}']).toBeDefined();
       expect(spec.paths['/book/findcheckedout/{id}'].get).toBeDefined();
-      expect(Object.keys(spec.paths['/book/findcheckedout/{id}'].get.responses).sort()).toEqual(['200', '401']);
-      expect(spec.paths['/book/findcheckedout/{id}'].get.responses['500']).toBeUndefined();
+      expect(Object.keys(spec.paths['/book/findcheckedout/{id}'].get.responses).sort()).toEqual(['200', '401', '403', '500']);
 
       // Song routes
       expect(spec.paths['/song']).toBeDefined();

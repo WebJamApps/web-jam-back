@@ -3155,7 +3155,7 @@
         ],
         "operationId": "findCheckedOutBooks",
         "summary": "List books checked out by user id",
-        "description": "Requires authentication. Returns collection of books checked out by the user ID.",
+        "description": "Requires authentication. Returns the books checked out by the user ID, limited to artists the caller is authorized for. Unrestricted Developer operators see every artist's books.",
         "security": [
           {
             "bearerAuth": []
@@ -3177,6 +3177,12 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
           }
         }
       }
@@ -9758,7 +9764,7 @@
           },
           "ownerArtist": {
             "type": "string",
-            "description": "Owning artist/site tenant slug, separate from the performance credit in artist."
+            "description": "Owning artist/site tenant slug, separate from the performance credit in artist. Songs stored without an owner, or with a null one, are returned as jammusic."
           },
           "composer": {
             "type": "string"
@@ -10144,7 +10150,7 @@
           },
           "ownerArtist": {
             "type": "string",
-            "description": "Owning artist/site tenant slug, separate from the performance credit in artist."
+            "description": "Owning artist/site tenant slug, separate from the performance credit in artist. Songs stored without an owner, or with a null one, are returned as jammusic."
           },
           "composer": {
             "type": "string"

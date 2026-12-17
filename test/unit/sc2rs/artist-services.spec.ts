@@ -29,7 +29,7 @@ const testUserIds = [
   devUser, jamAdmin, timAdmin, riverOwner, trioOwner, removedOwner,
   multiOwner, capOnlyEditor, legacyDuoEditor, clcAdmin, gigAnnouncer, outsider,
 ];
-const testSlugs = ['jammusic-sc2rs-test', 'tim-sc2rs-test', 'river-road', 'river-road-trio'];
+const testSlugs = ['jammusic', 'jammusic-sc2rs-test', 'tim-sc2rs-test', 'river-road', 'river-road-trio'];
 const testUrl = (name: string) => `https://example.invalid/sc2rs-test/${name}-${new Types.ObjectId().toString()}`;
 
 interface JsonSchemaNode {
@@ -209,6 +209,7 @@ beforeAll(async () => {
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   await Bands.deleteMany({ slug: { $in: testSlugs } });
   await Song.deleteMany({ title: { $regex: /^SC2RS-TEST / } });
   await Gig.deleteMany({ venue: { $regex: /^SC2RS-TEST / } });
@@ -583,7 +584,14 @@ describe('Song catalog ownership separated from performance and guest credits', 
     expect(await Song.findById(jamSongId)).not.toBeNull();
   });
 
-  it('enforces ownership for slugless band owners and removed owners across songs, gigs, and books', async () => {
+  it.each([
+    ['the environment role lists', undefined],
+    ['the ordinary owner role admitted on songs and books', {
+      song: ['Developer', 'JaM-admin', bandOwnerRole],
+      book: ['Developer', 'JaM-admin', bandOwnerRole],
+    }],
+  ])('enforces ownership for slugless band owners and removed owners across songs and books with %s', async (_roles, authRoles) => {
+    if (authRoles) vi.stubEnv('AUTH_ROLES', JSON.stringify(authRoles));
     const river = await provision({ ...riverBand, ownerUserIds: [riverOwner.toString(), removedOwner.toString()] });
     await provision(trioBand);
 
@@ -618,6 +626,25 @@ describe('Song catalog ownership separated from performance and guest credits', 
       url: testUrl('duo-private'),
       writers: [{ name: 'Duo Writer', share: 100 }],
     });
+    const riverBook = await Book.create({ title: 'SC2RS-TEST River Bio', type: 'bio', artist: 'river-road', comments: 'River bio' });
+    const jamBook = await Book.create({ title: 'SC2RS-TEST Duo Bio', type: 'bio', artist: 'jammusic', comments: 'Duo bio' });
+
+    // Passing the route's role list is not ownership: neither a band owner nor a user with
+    // no band can read, add to, edit or delete the duo's private songs and books.
+    const expectNoDuoAccess = async (caller: Types.ObjectId) => {
+      for (const path of [`/song/${jamSong._id}`, `/book/${jamBook._id}`]) {
+        expect((await api.get(path).set(login(caller))).status).toBe(403);
+        expect((await api.put(path).set(login(caller)).send({ title: 'SC2RS-TEST Hijack' })).status).toBe(403);
+        expect((await api.delete(path).set(login(caller))).status).toBe(403);
+      }
+      expect((await api.put('/book/one').query({ type: 'bio', artist: 'jammusic' }).set(login(caller))
+        .send({ comments: 'Hijack' })).status).toBe(403);
+    };
+    await expectNoDuoAccess(riverOwner);
+    await expectNoDuoAccess(removedOwner);
+    await expectNoDuoAccess(outsider);
+    expect((await api.get(`/book/${riverBook._id}`).set(login(riverOwner))).status).toBe(200);
+    expect((await api.get(`/book/${riverBook._id}`).set(login(trioOwner))).status).toBe(403);
 
     // riverOwner can read/edit river-road song, but is refused (403) on trio and jammusic songs!
     expect((await api.get(`/song/${riverSongId}`).set(login(riverOwner))).status).toBe(200);
@@ -646,6 +673,90 @@ describe('Song catalog ownership separated from performance and guest credits', 
     })).status).toBe(403);
     expect((await api.put(`/song/${riverSongId}`).set(login(removedOwner)).send({ title: 'Stale' })).status).toBe(403);
     expect((await api.delete(`/song/${riverSongId}`).set(login(removedOwner))).status).toBe(403);
+    expect((await api.get(`/book/${riverBook._id}`).set(login(removedOwner))).status).toBe(403);
+    expect((await api.post('/book').set(login(removedOwner)).send({ title: 'SC2RS-TEST After Removal', type: 'bio' })).status).toBe(403);
+    await expectNoDuoAccess(removedOwner);
+    expect((await Song.findById(jamSong._id).lean())?.title).toBe('SC2RS-TEST Duo Private Song');
+    expect((await Book.findById(jamBook._id).lean())?.comments).toBe('Duo bio');
+  });
+
+  it('limits the checked-out book lookup to artists the current account may manage', async () => {
+    vi.stubEnv('AUTH_ROLES', JSON.stringify({ book: ['Developer', 'JaM-admin', 'clc-admin'] }));
+    const deletedOwner = new Types.ObjectId();
+    await User.create({
+      _id: deletedOwner, name: 'Deleted Borrower Lookup', email: `sc2rs-lookup-${deletedOwner}@example.invalid`, userType: bandOwnerRole,
+    });
+    try {
+      await provision({ ...riverBand, ownerUserIds: [riverOwner.toString(), deletedOwner.toString()] });
+      const borrower = new Types.ObjectId().toString();
+      await Book.create([
+        { title: 'SC2RS-TEST River Loan', type: 'paperback', artist: 'river-road', checkedOutBy: borrower },
+        { title: 'SC2RS-TEST Trio Loan', type: 'paperback', artist: 'river-road-trio', checkedOutBy: borrower },
+        { title: 'SC2RS-TEST Duo Loan', type: 'paperback', artist: 'jammusic', checkedOutBy: borrower },
+        { title: 'SC2RS-TEST Legacy Library Loan', type: 'paperback', checkedOutBy: borrower },
+        { title: 'SC2RS-TEST Other Borrower', type: 'paperback', artist: 'river-road', checkedOutBy: 'someone-else' },
+      ]);
+      const lookup = (caller: Types.ObjectId) => api.get(`/book/findcheckedout/${borrower}`).set(login(caller));
+      const titles = async (caller: Types.ObjectId) => {
+        const res = await lookup(caller);
+        expect(res.status).toBe(200);
+        return (res.body as { title: string }[]).map((book) => book.title).sort();
+      };
+
+      expect(await titles(riverOwner)).toEqual(['SC2RS-TEST River Loan']);
+      expect(await titles(deletedOwner)).toEqual(['SC2RS-TEST River Loan']);
+      expect(await titles(clcAdmin)).toEqual(['SC2RS-TEST Duo Loan', 'SC2RS-TEST Legacy Library Loan']);
+      expect(await titles(devUser)).toEqual([
+        'SC2RS-TEST Duo Loan', 'SC2RS-TEST Legacy Library Loan', 'SC2RS-TEST River Loan', 'SC2RS-TEST Trio Loan',
+      ]);
+      expect((await lookup(outsider)).status).toBe(403);
+
+      // A deleted account is refused even though the band still lists it as an owner.
+      await User.deleteOne({ _id: deletedOwner });
+      expect((await lookup(deletedOwner)).status).toBe(401);
+
+      // Library access ends with the role list, and a failed ownership lookup returns no books.
+      vi.stubEnv('AUTH_ROLES', JSON.stringify({ book: ['Developer', 'JaM-admin'] }));
+      expect((await lookup(clcAdmin)).status).toBe(403);
+      vi.spyOn(Bands, 'find').mockImplementationOnce(() => { throw new Error('bands lookup unavailable'); });
+      expect((await lookup(riverOwner)).status).toBe(500);
+    } finally {
+      await User.deleteOne({ _id: deletedOwner });
+    }
+  });
+
+  it('returns legacy songs with a null or missing owner as jammusic, matching the OpenAPI song schemas', async () => {
+    vi.stubEnv('AUTH_ROLES', JSON.stringify({ song: ['Developer', 'JaM-admin'] }));
+    const { components: { schemas } } = JSON.parse(fs.readFileSync(resolveOpenApiPath(), 'utf8')) as {
+      components: { schemas: Record<string, JsonSchemaNode> };
+    };
+    await provision({ slug: 'jammusic', displayName: 'Josh & Maria Sherman' });
+    const legacy = { artist: 'Josh & Maria Sherman', category: 'original' };
+    const nullOwner = await Song.create({ ...legacy, title: 'SC2RS-TEST Null Owner', ownerArtist: null, url: testUrl('null-owner') });
+    const noOwner = await Song.create({ ...legacy, title: 'SC2RS-TEST No Owner', url: testUrl('no-owner') });
+    expect((await Song.findById(nullOwner._id).lean())?.ownerArtist).toBeNull();
+    expect(validateAgainstOpenApiSchema({ ownerArtist: null }, 'SongPublic', schemas)).not.toEqual([]);
+    expect(validateAgainstOpenApiSchema({ ownerArtist: null }, 'Song', schemas)).not.toEqual([]);
+
+    for (const { _id, title } of [nullOwner, noOwner]) {
+      for (const path of ['/song', `${publicPath}/jammusic/catalog`]) {
+        const list = await api.get(path);
+        expect(list.status).toBe(200);
+        const song = (list.body as { title: string }[]).find((entry) => entry.title === title);
+        expect(song).toMatchObject({ title, ownerArtist: 'jammusic' });
+        expect(validateAgainstOpenApiSchema(song, 'SongPublic', schemas)).toEqual([]);
+      }
+      // jamAdmin reads through the owner-scoped query, devUser through the unrestricted one.
+      for (const caller of [jamAdmin, devUser]) {
+        const read = await api.get(`/song/${_id}`).set(login(caller));
+        const edit = await api.put(`/song/${_id}`).set(login(caller)).send({ album: 'Legacy Album' });
+        for (const res of [read, edit]) {
+          expect(res.status).toBe(200);
+          expect(res.body.ownerArtist).toBe('jammusic');
+          expect(validateAgainstOpenApiSchema(res.body, 'Song', schemas)).toEqual([]);
+        }
+      }
+    }
   });
 
   it('rejects bulk arrays and MongoDB operator updates, enforces atomic transfer checks and song validators, and normalizes canonical owner slugs', async () => {

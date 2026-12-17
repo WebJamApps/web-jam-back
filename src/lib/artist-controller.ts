@@ -117,8 +117,10 @@ class ArtistController extends Controller {
   // - Account-level `userArtist` assignment: when `authRouteKey` is enforced (songs/books),
   //   artist scope alone (e.g. a gig-only announcer) does NOT confer resource permission;
   //   access requires either an explicit `<slug>-admin` grant or a route-authorized admin role.
-  // - Slugless legacy default-artist grants require satisfying AUTH_ROLES[authRouteKey]
-  //   when configured (or `this.legacyDefaultRoles` when unconfigured).
+  // - The slugless default-artist grant requires an explicit legacy role
+  //   (`this.legacyDefaultRoles`) AND any configured AUTH_ROLES[authRouteKey] list.
+  //   Passing the route list alone (e.g. an ordinary `User` admitted for band owners)
+  //   never makes a caller an owner of the default catalog.
   async resolveArtistAccess(req: AuthRequest): Promise<ArtistAccess> {
     if (req.userType === 'none') {
       return { unrestricted: false, artists: new Set<string>() };
@@ -162,13 +164,8 @@ class ArtistController extends Controller {
       }
     }
 
-    if (!rawArtist) {
-      const legacyDefaultAllowed = enforceRouteRole && roleCheck.configured
-        ? roleCheck.allowed
-        : hasLegacyDefaultRole;
-      if (legacyDefaultAllowed) {
-        artists.add(DEFAULT_ARTIST);
-      }
+    if (!rawArtist && hasLegacyDefaultRole && roleCheck.allowed) {
+      artists.add(DEFAULT_ARTIST);
     }
 
     return { unrestricted: false, artists };
