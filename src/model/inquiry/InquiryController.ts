@@ -1,6 +1,6 @@
+import { reportFailure } from '#src/lib/private-errors.js';
 import nodemailer, { Transporter } from 'nodemailer';
 import { Request, Response } from 'express';
-import Debug from 'debug';
 import { DEFAULT_ARTIST, normalizeArtist } from '#src/lib/artist.js';
 import { isAllowedOrigin, readStaticOrigins } from '#src/lib/cors.js';
 import { extractCustomerEmail, formatInquiryEmail } from '#src/model/inquiry/format-inquiry.js';
@@ -9,6 +9,7 @@ import {
   hasTrapValue,
   hasValidFormLoadTime,
   isBookingForm,
+  parseInquiryService,
   parseKnownForm,
   UNVERIFIED_ADDRESS_MESSAGE,
   validateBookingFields,
@@ -20,8 +21,6 @@ import {
   verifyVenuePlace,
 } from '#src/model/inquiry/lookup-venue.js';
 import { isSalesPitchMessage } from '#src/model/inquiry/sales-pitch.js';
-
-const debug = Debug('web-jam-back:InquiryController');
 
 const RECIPIENT_EMAIL = 'joshua.v.sherman@gmail.com';
 // CC Maria on every inquiry so she sees booking requests in real time
@@ -67,8 +66,18 @@ export function googlePlacesKeyForArtist(artist: unknown): string | undefined {
     : process.env.GOOGLE_PLACES_API_KEY;
 }
 
+export interface InquiryControllerOptions {
+  transporter?: Transporter;
+}
+
 class InquiryController {
   private transporters = new Map<string, Transporter>();
+
+  private testTransporter?: Transporter;
+
+  constructor(options: InquiryControllerOptions = {}) {
+    this.testTransporter = options.transporter;
+  }
 
   private getTransporter(user: string, pass: string): Transporter {
     const existing = this.transporters.get(user);
@@ -102,21 +111,22 @@ class InquiryController {
     };
     if (ccemail) msg.cc = ccemail;
     if (replyTo) msg.replyTo = replyTo;
-    /* istanbul ignore if */
-    if (process.env.NODE_ENV !== 'test') {
+    const activeTransporter = this.testTransporter
+      || (process.env.NODE_ENV !== 'test'
+        ? /* istanbul ignore next */ this.getTransporter(activeSender.user, activeSender.pass)
+        : null);
+    if (activeTransporter) {
       try {
-        await this.getTransporter(activeSender.user, activeSender.pass).sendMail(msg);
-      } catch (err) {
-        const e = err as { code?: string; message?: string };
-        debug('Email send failed: %o', e);
-        return res.status(502).json({ message: 'email provider error', code: e.code, error: e.message });
+        await activeTransporter.sendMail(msg);
+      } catch {
+        reportFailure('inquiry', 'delivery');
+        return res.status(502).json({ message: 'email provider error' });
       }
     }
     return res.status(200).json({ message: 'email sent' });
   }
 
   async handleInquiry(req: Request, res: Response) {
-    debug(req.body);
     const body = (req.body || {}) as Record<string, unknown>;
 
     // Check 2: Known form and site — missing/unrecognized form, or missing/disallowed Origin, drops silently.
@@ -162,11 +172,13 @@ class InquiryController {
       }
     }
 
-    // Check 8: Send.
+    // Check 8: Send (preserve only a known service choice for webjam-homepage).
+    const service = parseInquiryService(form, body.service);
+    const inquiryBody = service ? { ...body, service } : { ...body, service: undefined };
     const { to, cc } = recipientForArtist(artist);
     const sender = senderForArtist(artist);
-    const replyTo = extractCustomerEmail(body) || undefined;
-    const { subject, html, text } = formatInquiryEmail(body, req.headers?.origin, venue);
+    const replyTo = extractCustomerEmail(inquiryBody) || undefined;
+    const { subject, html, text } = formatInquiryEmail(inquiryBody, req.headers?.origin, venue);
     return this.sendEmail(html, to, subject, res, cc, text, sender, replyTo);
   }
 }

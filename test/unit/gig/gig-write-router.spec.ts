@@ -31,7 +31,7 @@ describe('POST /gig and PUT /gig/:id capabilities', () => {
     await userModel.deleteMany({ email: { $in: ['gig-write-caller@example.com', 'tim-scoped-caller@example.com'] } });
     await GigModel.deleteMany({ venue: { $in: ['Write-check fixture', 'Updated fixture', 'Tim fixture', 'JaM fixture'] } });
     const caller = await userModel.create({
-      name: 'Write caller', email: 'gig-write-caller@example.com', privileges: ['venue:edit'],
+      name: 'Write caller', email: 'gig-write-caller@example.com', artist: 'jammusic', privileges: ['venue:edit'],
     });
     callerId = String(caller._id);
     const gig = await GigModel.create({ venue: 'Write-check fixture' });

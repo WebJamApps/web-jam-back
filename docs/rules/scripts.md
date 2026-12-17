@@ -14,7 +14,7 @@
 - **Fail-Closed Source Resolution**: Loader scripts must require all external source files and validate their shape/content before connecting or writing. Missing, empty, or unrecognized sources must produce a clear refusal with zero writes; baseline seeds must not masquerade as captured sources.
 
 
-- **Multi-Source Recording Enrichment**: Merge verified missing fields on matching recordings across sources (matching by ISRC, audio URL, or release/artist) and fail closed on conflicting identifiers rather than silently dropping later fields.
+- **Multi-Source Recording Enrichment**: Merge verified missing fields on matching recordings across sources (matching by ISRC, then audio URL, then release/artist) and fail closed on conflicting identifiers rather than silently dropping later fields. Several takes can share a release and artist, so refuse a release/artist match that fits more than one recording. Pass the private credits, agreements, evidence and `_id` on existing recordings through unchanged.
 
 
 - **Post-Apply Count & Mutation Verification**: Always check acknowledged insert/update results and verify that the post-apply collection count strictly equals starting count plus planned inserts before declaring completion, refusing mismatches.

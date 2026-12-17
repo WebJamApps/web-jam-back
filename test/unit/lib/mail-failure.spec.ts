@@ -1,4 +1,4 @@
-import { mustStopDispatch } from '#src/lib/mail-failure.js';
+import { MailDeliveryError, mustStopDispatch } from '#src/lib/mail-failure.js';
 
 describe('mail-failure.ts — mustStopDispatch', () => {
   it.each(['EAUTH', 'ENOAUTH', 'EOAUTH2', 'ECONNECTION', 'EDNS', 'ETLS', 'ETIMEDOUT', 'ESOCKET', 'EPROTOCOL'])(
@@ -41,4 +41,12 @@ describe('mail-failure.ts — mustStopDispatch', () => {
     expect(mustStopDispatch(null)).toBe(true);
     expect(mustStopDispatch('x')).toBe(true);
   });
+});
+
+it('keeps dispatch decisions after stripping provider details', () => {
+  for (const error of [{ code: 'EAUTH' }, { code: 'EENVELOPE', responseCode: 550 }, null]) {
+    const safe = new MailDeliveryError(error);
+    expect(mustStopDispatch(safe)).toBe(mustStopDispatch(error));
+    expect(safe.message).toBe('Mail delivery failed');
+  }
 });

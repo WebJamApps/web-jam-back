@@ -76,6 +76,18 @@ describe('setlist-resolve', () => {
       });
     });
 
+    it('never passes private catalog records through to the public setlist', () => {
+      const catalogSong = {
+        _id: 'song1', title: 'Fictional Song', artist: 'Fictional Duo',
+        writers: [{ name: 'PRIVATE' }], splitSheets: [{ version: '1', document: 'PRIVATE' }],
+        licenseEvidence: [{ covers: 'PRIVATE', document: 'PRIVATE' }], generativeAi: { status: 'none' },
+        recordings: [{ performers: [{ name: 'PRIVATE' }], sourceSession: 'PRIVATE', livePerformance: { venue: 'PRIVATE' } }],
+      };
+      const item = resolveSetlistItem({ _id: 'item1', order: 1, songId: catalogSong });
+      expect(item.songId).toBe('song1');
+      expect(JSON.stringify(item)).not.toMatch(/PRIVATE|generativeAi|recordings|writers/);
+    });
+
     it('uses the inline title/artist/playLink for an uncatalogued cover (no songId)', () => {
       const item = resolveSetlistItem({
         order: 2,

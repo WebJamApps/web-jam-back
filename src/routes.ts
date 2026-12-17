@@ -10,6 +10,8 @@ import setlist from './model/setlist/setlist-router.js';
 import gig from './model/gig/gig-router.js';
 import subscriber from './model/subscriber/subscriber-router.js';
 import adminSubscriber from './model/subscriber/admin-subscriber-router.js';
+import supporter from './model/supporter/supporter-router.js';
+import adminSupporter from './model/supporter/admin-supporter-router.js';
 import promo from './model/promo/promo-router.js';
 import venue from './model/venue/venue-router.js';
 import template from './model/template/template-router.js';
@@ -19,12 +21,16 @@ import backup from './model/backup/backup-router.js';
 import backupStatus from './model/backup/backup-status-router.js';
 import venueMiningSweep from './model/venue-mining-sweep/venue-mining-sweep-router.js';
 import openapi from './model/openapi/openapi-router.js';
+import ohaf from './model/ohaf/request-router.js';
+import sc2rs from './model/sc2rs/band-router.js';
 
 const router = express.Router();
 
 export default function route(app: Express): void {
   app.use(router);
   router.use('/openapi.json', openapi);
+  router.use('/ohaf', ohaf);
+  router.use('/sc2rs', sc2rs);
   router.use('/user', user);
   router.use('/admin/user', adminUser);
   router.use('/book', book);
@@ -36,6 +42,8 @@ export default function route(app: Express): void {
   router.use('/livestream', livestream);
   router.use('/subscriber', subscriber);
   router.use('/admin/subscriber', adminSubscriber);
+  router.use('/supporter', supporter);
+  router.use('/admin/supporter', adminSupporter);
   router.use('/promo', promo);
   router.use('/venue', venue);
   router.use('/template', template);

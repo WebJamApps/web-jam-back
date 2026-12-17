@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { isArtistSlug } from '../../lib/artist.js';
 
 const { Schema } = mongoose;
 
@@ -26,7 +27,16 @@ const gigSchema = new Schema({
   more: { type: String, required: false },
   // Artist/tenant slug (#885). Absent on all pre-#885 records, which read as
   // the default (JaMmusic) artist.
-  artist: { type: String, required: false },
+  artist: {
+    type: String,
+    required: false,
+    trim: true,
+    lowercase: true,
+    validate: {
+      validator: (value?: string | null) => value === undefined || value === null || isArtistSlug(value),
+      message: 'artist must be a canonical artist slug (2-64 lowercase letters, digits, or hyphens)',
+    },
+  },
   // Venue linkage (#958). Optional: resolution everywhere is venueId FIRST,
   // else an EXACT normalized-name match against venue.name (never fuzzy) — see
   // src/lib/gig-venue-link.ts, the single shared implementation of that rule.
@@ -36,8 +46,8 @@ const gigSchema = new Schema({
     type: Schema.Types.ObjectId, ref: 'Venue', required: false,
   },
   announceImageUrl: { type: String, required: false },
-  // Stamped by POST /gig/:id/announce on Instagram
-  // success. Re-announcing later overwrites the stamp — this is a "last
+  // Stamped by POST /gig/:id/announce when Instagram or the Facebook Page
+  // confirms a post. Re-announcing later overwrites the stamp — this is a "last
   // announced" marker; the history log is recorded in announcements below.
   announcedAt: { type: Date, required: false },
   announcements: {

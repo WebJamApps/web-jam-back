@@ -2,12 +2,13 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import Debug from 'debug';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import mongoose from 'mongoose';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import cors from 'cors';
 import enforce from 'express-sslify';
+import { reportFailure } from './lib/private-errors.js';
 import utils from './lib/utils.js';
 import { makeCorsOptions } from './lib/cors.js';
 import ReadCSV from './ReadCSV/index.js';
@@ -20,16 +21,17 @@ import { startBackupScheduler } from './model/backup/backup-scheduler.js';
 
 dotenv.config({ quiet: true });
 
+// These libraries trace raw request URLs, file names and content headers
+// independently of Morgan when a broad DEBUG pattern is enabled.
+export function configureDebug(pattern: string): void {
+  Debug.enable(`${pattern},-router,-send,-body-parser:*`);
+}
+configureDebug(process.env.DEBUG ?? '');
+
 const debug = Debug('web-jam-back:index');
 
-/* Safety net: surface unhandled promise rejections as a log line instead
-   of letting Node terminate the dev server. Caught the day SendGrid
-   returned 401 ("Maximum credits exceeded") and the inquiry route's
-   fire-and-forget IIFE swallowed the rejection past Express. */
-/* istanbul ignore next */
-process.on('unhandledRejection', (reason) => {
-  console.error('[unhandledRejection]', reason); // eslint-disable-line no-console
-});
+// Rejections can carry an entire rendered message or request.
+process.on('unhandledRejection', () => reportFailure('request', 'internal'));
 const readCsv = new ReadCSV();
 
 // The built JaMmusic bundle: FRONTEND_DIST_DIR when set (the e2e stack's per-run build), else the sibling clone.
@@ -76,6 +78,19 @@ const app = express();
 // Trust Heroku's single proxy hop so req.ip reflects each visitor's own address (#973).
 app.set('trust proxy', 1);
 
+// Start before parsing. Only the registered template is safe, even on an error
+// or a nested route. Express's baseUrl, path and originalUrl contain user input.
+app.use(morgan<Request, Response>((tokens, req, res) => {
+  const template: unknown = req.route?.path;
+  const route = typeof template === 'string' && template !== '/*splat' ? template : 'unmatched';
+  return [req.method, route, tokens.status(req, res), tokens['response-time'](req, res),
+    tokens.res(req, res, 'content-length') || '-'].join(' ');
+}));
+app.use(['/subscriber', '/admin/subscriber', '/promo', '/supporter', '/admin/supporter'], (_req, res, next) => {
+  res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+  next();
+});
+
 /* istanbul ignore next */
 if (process.env.NODE_ENV === 'production' && process.env.BUILD_BRANCH === 'main') app.use(enforce.HTTPS({ trustProtoHeader: true }));
 // Security headers go first, so static files (/) and the SPA fallback (/music) get the same policy.
@@ -86,9 +101,10 @@ app.use(express.static(frontendDistDir));
 app.use(cors(corsOptions));
 // eslint-disable-next-line no-void
 (async () => { await utils.mongoConnect(mongoose); })();
+// Keep raw JSON bytes for Stripe webhook signature verification before express.json parses the body.
+app.use('/supporter/webhook', express.raw({ type: 'application/json', limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(express.json({ limit: '10mb' }));
-app.use(morgan('tiny'));
 routes(app);
 // Prime the CollegeLutheran Facebook feed cache and start the hourly refresh.
 // No-ops under NODE_ENV=test (so unit tests don't hit the network).
@@ -98,8 +114,13 @@ app.get('/*splat', (_req: Request, res: Response) => {
   res.sendFile(path.join(frontendDistDir, 'index.html'));
 });
 app.use((_req: Request, res: Response) => res.status(404).send('not found'));
-/* istanbul ignore next */
-app.use((err: { status: number, message: string }, _req: Request, res: Response) => res.status(500).json({ message: err.message, error: err }));
+// Express recognizes an error handler only when all four arguments are present.
+app.use((err: { status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+  const status = err.status && err.status >= 400 && err.status < 500 ? err.status : 500;
+  reportFailure('request', status === 500 ? 'internal' : 'invalid');
+  if (res.headersSent) { res.end(); return; }
+  res.status(status).json({ message: status === 500 ? 'Request failed' : 'Invalid request' });
+});
 /* istanbul ignore if */if (process.env.NODE_ENV !== 'test') {
   const port = process.env.PORT || 7000;
   // eslint-disable-next-line @typescript-eslint/no-misused-promises

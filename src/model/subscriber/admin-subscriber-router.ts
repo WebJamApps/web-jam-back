@@ -1,23 +1,17 @@
 import express from 'express';
 import controller from './subscriber-controller.js';
-import authUtils from '../../auth/authUtils.js';
-import routeUtils from '../../lib/routeUtils.js';
+import { privateAuth } from '../../auth/private-auth.js';
 
-// ADMIN subscriber management. Mounted at /admin/subscriber, so authUtils gates
-// every route on AUTH_ROLES.admin (same key as /admin/user) — no new env needed.
 const router = express.Router();
 
+// Keep the /admin role check, without passing authentication errors to clients.
 router.route('/')
-  .get((req, res) => {
-    const action = routeUtils.makeAction(req, res, 'find', controller, authUtils);
-    void action();
-  })
-  .post((req, res) => {
-    const action = routeUtils.makeAction(req, res, 'create', controller, authUtils);
-    void action();
-  });
+  .get(privateAuth, (req, res) => controller.find(req, res))
+  .post(privateAuth, (req, res) => controller.create(req, res));
 
-// GET/PUT/DELETE /admin/subscriber/:id (list-by-id, edit, remove), all authed.
-routeUtils.byId(router, controller, authUtils);
+router.route('/:id')
+  .get(privateAuth, (req, res) => controller.findById(req, res))
+  .put(privateAuth, (req, res) => controller.findByIdAndUpdate(req, res))
+  .delete(privateAuth, (req, res) => controller.findByIdAndDelete(req, res));
 
 export default router;

@@ -3,7 +3,7 @@
   "info": {
     "title": "web-jam-back API",
     "version": "1.0.0",
-    "description": "The API specification of web-jam-back. Every authenticated route first runs the login check: the bearer token must be valid and name an existing user, and the user's role must pass the route's AUTH_ROLES entry when one is set; a failure there answers 401. The capability check follows. A caller whose user record carries a non-empty privileges list must hold one of the capabilities named in x-required-capabilities; a caller with an empty or absent list must have the role JaM-admin or Developer; anyone else is answered 403 and nothing is written. A caller tied to one artist (an artist slug on the account) may write only that artist's gigs, and is answered 403 otherwise.",
+    "description": "The API specification of web-jam-back. Every authenticated route first runs the login check: the bearer token must be valid and name an existing user, and the user's role must pass the route's AUTH_ROLES entry when one is set; a failure there answers 401. The private song and book routes differ: a caller with a valid login whose role, artist or band gives no access is answered 403. The capability check follows. A caller whose user record carries a non-empty privileges list must hold one of the capabilities named in x-required-capabilities; a caller with an empty or absent list must have the role JaM-admin or Developer; anyone else is answered 403 and nothing is written. A caller tied to one artist (an artist slug on the account) may write only that artist's gigs, and is answered 403 otherwise.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -16,6 +16,14 @@
     }
   ],
   "tags": [
+    {
+      "name": "sc2rs",
+      "description": "Street Corner to Rockstar managed artist sites and shared booking records. Public routes serve only approved public artist fields and site-owned catalogs; private routes enforce per-artist ownership and verified booking destination separation."
+    },
+    {
+      "name": "ohaf",
+      "description": "Our Hands and Feet. Signed-in accounts own their submissions. Music privileges do not grant access to other people's requests."
+    },
     {
       "name": "gigs",
       "description": "Gig records, shared across artists."
@@ -87,10 +95,281 @@
     {
       "name": "admin-subscribers",
       "description": "Administrative subscriber management."
+    },
+    {
+      "name": "supporters",
+      "description": "Monthly supporter membership checkout, self-service portal, and Stripe webhooks."
+    },
+    {
+      "name": "admin-supporters",
+      "description": "Administrative membership inspection and Stripe reconciliation."
     }
   ],
   "security": [],
   "paths": {
+    "/sc2rs/public/bands": {
+      "get": {
+        "tags": ["sc2rs"],
+        "operationId": "listPublicSc2rsBands",
+        "summary": "List public managed artist site profiles",
+        "description": "Public. Matches exact canonical slug or domain only (never display names or substrings) and excludes owner accounts, booking destinations and private notes.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" }
+          },
+          {
+            "name": "domain",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "minLength": 4, "maxLength": 253 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Public managed artist profiles.",
+            "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Sc2rsBandPublic" } } } }
+          },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/sc2rs/public/bands/{slug}": {
+      "parameters": [{ "$ref": "#/components/parameters/Sc2rsBandSlug" }],
+      "get": {
+        "tags": ["sc2rs"],
+        "operationId": "getPublicSc2rsBand",
+        "summary": "Read one artist's public managed site profile by exact slug",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public artist site profile without private ownership or booking routing.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBandPublic" } } }
+          },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/sc2rs/public/bands/{slug}/catalog": {
+      "parameters": [{ "$ref": "#/components/parameters/Sc2rsBandSlug" }],
+      "get": {
+        "tags": ["sc2rs"],
+        "operationId": "listPublicSc2rsBandCatalog",
+        "summary": "List public songs owned by one managed artist site",
+        "description": "Public. Scoped strictly by Song.ownerArtist (separate from performance credits in Song.artist and guest performer credits).",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public songs owned by this artist's catalog.",
+            "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/SongPublic" } } } }
+          },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/sc2rs/bands": {
+      "get": {
+        "tags": ["sc2rs"],
+        "operationId": "listSc2rsBands",
+        "summary": "List private managed artist records accessible to the signed-in caller",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Developer sees all bands; artist owners and scoped artist admins see only their own bands.",
+            "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Sc2rsBandPrivate" } } } }
+          },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      },
+      "post": {
+        "tags": ["sc2rs"],
+        "operationId": "createSc2rsBand",
+        "summary": "Provision a managed artist record (Developer only)",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBandCreate" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "Provisioned artist record.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBandPrivate" } } }
+          },
+          "400": { "description": "Invalid artist payload or unexpected field." },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "403": { "description": "Only platform Developer accounts may provision bands." },
+          "409": { "description": "Slug or domain already belongs to another artist." },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/sc2rs/bands/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/Sc2rsBandId" }],
+      "get": {
+        "tags": ["sc2rs"],
+        "operationId": "getSc2rsBand",
+        "summary": "Read a private managed artist record",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Private artist record including booking routing status.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBandPrivate" } } }
+          },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      },
+      "put": {
+        "tags": ["sc2rs"],
+        "operationId": "updateSc2rsBand",
+        "summary": "Replace editable artist details with optimistic concurrency",
+        "description": "Send the current version and full editable artist details. Changing or clearing bookingEmail revokes prior verification. Only Developer accounts may change ownerUserIds, domains or bookingVerified.",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBandUpdate" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated artist record.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBandPrivate" } } }
+          },
+          "400": { "description": "Invalid artist update payload." },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "403": { "description": "Caller attempted to modify platform-controlled fields." },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "409": { "description": "Version changed concurrently or domain conflicts with another artist." },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/sc2rs/bands/{id}/booking-destination": {
+      "parameters": [{ "$ref": "#/components/parameters/Sc2rsBandId" }],
+      "get": {
+        "tags": ["sc2rs"],
+        "operationId": "getSc2rsBandBookingDestination",
+        "summary": "Check verified booking destination readiness for an artist",
+        "description": "Returns verified destination details when verified, or flags missing/unverified routing for Web Jam to resolve without falling back to the duo.",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Booking destination routing status.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sc2rsBookingDestinationStatus" } } }
+          },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/ohaf/requests": {
+      "get": {
+        "tags": ["ohaf"],
+        "operationId": "listOwnRequests",
+        "summary": "List the caller's private submissions",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Only requests owned by this account.",
+            "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/OhafRequest" } } } }
+          },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      },
+      "post": {
+        "tags": ["ohaf"],
+        "operationId": "submitOhafRequest",
+        "summary": "Submit a household or charity request for human review",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OhafSubmission" } } }
+        },
+        "responses": {
+          "201": { "$ref": "#/components/responses/OhafPending" },
+          "400": { "description": "Invalid submission or unexpected field." },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/ohaf/requests/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/OhafId" }],
+      "get": {
+        "tags": ["ohaf"],
+        "operationId": "getOwnRequest",
+        "summary": "Read a private submission as its owner",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "The latest submission, including any private contact and address.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OhafRequest" } } }
+          },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      },
+      "put": {
+        "tags": ["ohaf"],
+        "operationId": "reviseOhafRequest",
+        "summary": "Replace the private submission and return it to review",
+        "description": "Send the current version and the entire submission. Omitting privateDetails clears it. The approved listing stays unchanged.",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OhafRevision" } } }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/OhafPending" },
+          "400": { "description": "Invalid submission or changed requester kind." },
+          "401": { "$ref": "#/components/responses/NotLoggedIn" },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "409": { "description": "The version changed or the activity is complete." },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/ohaf/opportunities": {
+      "get": {
+        "tags": ["ohaf"],
+        "operationId": "listOhafOpportunities",
+        "summary": "Browse approved open and filled opportunities until completion",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public listings with remaining capacity.",
+            "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/OhafOpportunity" } } } }
+          },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/ohaf/opportunities/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/OhafId" }],
+      "get": {
+        "tags": ["ohaf"],
+        "operationId": "getOhafOpportunity",
+        "summary": "Get the approved public version of one opportunity",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Approved listing and remaining capacity.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OhafOpportunity" } } }
+          },
+          "404": { "$ref": "#/components/responses/MessageNotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
     "/gig": {
       "get": {
         "tags": [
@@ -139,7 +418,7 @@
         ],
         "operationId": "createGig",
         "summary": "Create a gig",
-        "description": "The artist is stamped on the record: forced to the caller's artist when the caller is tied to one, otherwise taken from the body, defaulting to jammusic. Any _id in the body is ignored.",
+        "description": "The artist is stamped on the record: forced to the caller's artist when the caller is scoped to a single artist; callers authorized for multiple artists must explicitly select an authorized artist slug in the request body (400 if omitted or invalid, 403 if unauthorized); unrestricted Developer operators default to jammusic when omitted. Any _id in the body is ignored.",
         "security": [
           {
             "bearerAuth": []
@@ -166,6 +445,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Gig"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request payload, invalid artist slug, or missing artist when a multi-artist caller must select an owner.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
                 }
               }
             }
@@ -351,6 +640,9 @@
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "500": {
             "$ref": "#/components/responses/ServerError"
           }
@@ -474,8 +766,8 @@
           "gigs"
         ],
         "operationId": "announceGig",
-        "summary": "Announce a gig on the Josh Sherman Instagram",
-        "description": "Converts the caption to plain text, saves the chosen image source as announceImageUrl, and publishes the public /gig/{id}/announce-image/{stamp}.jpg, a new address for every announce, with tags and collaborators through Instagram v25.0. A failed media request with a location is retried once without it before waiting and publishing. Success sets announcedAt and appends the time and chosen image source to announcements. The image source is imageUrl, else promoImageUrl, else /gig/promo-default.jpg.",
+        "summary": "Announce a gig on the Josh Sherman Instagram and the duo's Facebook Page",
+        "description": "Converts the caption to plain text, saves the chosen image source as announceImageUrl, and publishes the public /gig/{id}/announce-image/{stamp}.jpg, a new address for every announce, with tags and collaborators through Instagram v25.0. A failed media request with a location is retried once without it before waiting and publishing. With an announcementId, the Josh & Maria Sherman Facebook Page also gets the same picture and caption as its own photo post, independently of Instagram; without one, only Instagram is used and the response holds only instagram. The id is returned but not yet used to recognize a repeated request. A post confirmed by either sets announcedAt and appends the time and chosen image source to announcements. The image source is imageUrl, else promoImageUrl, else /gig/promo-default.jpg.",
         "security": [
           {
             "bearerAuth": []
@@ -494,6 +786,13 @@
                   "caption"
                 ],
                 "properties": {
+                  "announcementId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+                    "description": "Unique id for this confirmation. Send it only after showing the administrator that the Facebook Page will get a post."
+                  },
                   "caption": {
                     "type": "string",
                     "description": "The caption as editor HTML; it is converted to plain text."
@@ -517,7 +816,7 @@
                     "type": "string",
                     "maxLength": 20,
                     "pattern": "^[0-9]{0,20}(?![\\s\\S])",
-                    "description": "Facebook Page ID for the Instagram location. Omission or an empty string sends no location. A rejected location is dropped on one retry."
+                    "description": "Facebook Page ID for the Instagram location and the Facebook place. Omission or an empty string sends no location. A rejected location is dropped on one retry."
                   },
                   "userTags": {
                     "type": "array",
@@ -536,14 +835,21 @@
         },
         "responses": {
           "200": {
-            "description": "The Instagram publish result, including Instagram error text on refusal.",
+            "description": "The result for each destination, including the reason for a refusal. One can succeed when the other fails.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "announcementId": {
+                      "type": "string",
+                      "description": "Present when the request sent one."
+                    },
                     "instagram": {
                       "$ref": "#/components/schemas/LegResult"
+                    },
+                    "facebook": {
+                      "$ref": "#/components/schemas/FacebookResult"
                     }
                   }
                 }
@@ -551,7 +857,7 @@
             }
           },
           "400": {
-            "description": "Invalid gig id, caption, imageUrl, userTags, collaborators or locationId, or gig not found.",
+            "description": "Invalid gig id, announcementId, caption, imageUrl, userTags, collaborators or locationId, or gig not found.",
             "content": {
               "application/json": {
                 "schema": {
@@ -567,7 +873,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "500": {
-            "description": "Instagram announce is not configured, or its key or gig could not be read, or the image source could not be saved.",
+            "description": "No destination the request asked for is configured, or the gig could not be read, or the image source could not be saved.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1645,7 +1951,22 @@
         ],
         "operationId": "listSongs",
         "summary": "List public song display fields",
+        "description": "Public. Scoped by ownerArtist (defaulting to jammusic plus legacy ownerless songs), separate from performance credits in artist.",
         "security": [],
+        "parameters": [
+          {
+            "name": "ownerArtist",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "examples": [
+                "jammusic",
+                "tim"
+              ]
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful song response.",
@@ -1671,6 +1992,7 @@
         ],
         "operationId": "createSong",
         "summary": "Create a private song catalog record",
+        "description": "Catalog ownership is stored in ownerArtist separately from performance credits in artist. Single-artist callers are stamped with their authorized slug; callers authorized for multiple artists must explicitly select an authorized ownerArtist slug in the request body (400 if omitted or invalid, 403 if unauthorized); unrestricted Developer operators default to jammusic when omitted.",
         "security": [
           {
             "bearerAuth": []
@@ -1687,8 +2009,21 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid request payload, invalid ownerArtist slug, or missing ownerArtist when a multi-artist caller must select an owner.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -1745,6 +2080,9 @@
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
           },
+          "403": {
+            "description": "Artist-scoped admin targeted another artist's song."
+          },
           "500": {
             "$ref": "#/components/responses/ServerError"
           }
@@ -1777,6 +2115,9 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "description": "Artist-scoped admin targeted another artist's song or attempted to change ownerArtist."
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -1820,6 +2161,9 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "description": "Artist-scoped admin targeted another artist's song."
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -2460,7 +2804,7 @@
         ],
         "operationId": "createBook",
         "summary": "Create a book or content document",
-        "description": "Requires authentication. Creates a new book or content document. If caller is an artist-scoped admin, the record is stamped with their artist.",
+        "description": "Requires authentication. Creates a new book or content document. Single-artist callers are stamped with their authorized artist; callers authorized for multiple artists must explicitly select an authorized artist slug in the request body (400 if omitted or invalid, 403 if unauthorized); unrestricted Developer operators default to jammusic when omitted.",
         "security": [
           {
             "bearerAuth": []
@@ -2487,8 +2831,21 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid request payload, invalid artist slug, or missing artist when a multi-artist caller must select an owner.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -2557,7 +2914,7 @@
         ],
         "operationId": "updateBookOne",
         "summary": "Update a single book or content document by query",
-        "description": "Requires authentication. Scopes update to caller artist if artist-scoped admin.",
+        "description": "Requires authentication. Single-artist callers are scoped to their authorized artist. Callers authorized for multiple artists must unambiguously select one authorized artist via the query parameter or request body (400 if omitted or if query and body selectors conflict, 403 if unauthorized). Unrestricted Developer operators default to jammusic when no artist is selected.",
         "security": [
           {
             "bearerAuth": []
@@ -2605,7 +2962,7 @@
             }
           },
           "400": {
-            "description": "Invalid request or document not found.",
+            "description": "Invalid request, invalid or conflicting artist selector, missing artist for a multi-artist caller, or document not found.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2616,6 +2973,9 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -2669,6 +3029,9 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
@@ -2792,7 +3155,7 @@
         ],
         "operationId": "findCheckedOutBooks",
         "summary": "List books checked out by user id",
-        "description": "Requires authentication. Returns collection of books checked out by the user ID.",
+        "description": "Requires authentication. Returns the books checked out by the user ID, limited to artists the caller is authorized for. Unrestricted Developer operators see every artist's books.",
         "security": [
           {
             "bearerAuth": []
@@ -2814,6 +3177,12 @@
           },
           "401": {
             "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
           }
         }
       }
@@ -6855,7 +7224,7 @@
         ],
         "operationId": "sendInquiry",
         "summary": "Submit a contact or booking form",
-        "description": "Emails the submission to the artist's booking contact. Limited to 5 submissions per hour from one client address. A submission without a known form value or an allowed Origin header, with a value in website, or filled in less than 3 seconds by formLoadedAt, is answered 200 and not sent. The booking forms jam-bookus and tim-booking also require the contact and event fields and have the venue address checked, and their message wording can cause the same unsent 200.",
+        "description": "Emails the submission to the artist's booking contact. Limited to 5 submissions per hour from one client address. A submission without a known form value or an allowed Origin header, with a value in website, or filled in less than 3 seconds by formLoadedAt, is answered 200 and not sent. On webjam-homepage, an optional known service choice (software-ai, music-media or general-inquiry) is mapped to a Service line while keeping the message separate; unknown choices and values on other forms are ignored. The booking forms jam-bookus and tim-booking also require the contact and event fields and have the venue address checked, and their message wording can cause the same unsent 200.",
         "security": [],
         "parameters": [
           {
@@ -6924,7 +7293,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InquiryMailError"
+                  "$ref": "#/components/schemas/Message"
                 }
               }
             }
@@ -6962,7 +7331,7 @@
         ],
         "operationId": "sendGigPromoEmail",
         "summary": "Email a gig promotion to subscribers",
-        "description": "Sends to every active subscriber with the email channel on, one at a time, adding each one's unsubscribe link. Requires promo:email, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "Sends to every active subscriber with the email channel on who chose live performances, one at a time, adding separate Manage preferences and Unsubscribe from all links and the List-Unsubscribe and List-Unsubscribe-Post headers. Mailbox support depends on the provider signing both headers. Subscribers from before topics existed count as having chosen live performances only. Requires promo:email, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -7034,8 +7403,8 @@
           "subscribers"
         ],
         "operationId": "optInSubscriber",
-        "summary": "Sign up for gig updates",
-        "description": "Stores a pending subscriber and emails a confirmation link. An address that is already active is left unchanged; a pending or unsubscribed one is made pending again.",
+        "summary": "Sign up for email",
+        "description": "Stores the request and emails a single-use confirmation link naming the chosen topics. Nothing changes for an address already on the list until that link is opened: confirmed topics and their frequency stay, and an unsubscribed address stays unsubscribed. A new request replaces one still waiting. The same request repeated within a minute sends no second email. Leaving out topics is the gig-only form, which requires a name.",
         "security": [],
         "requestBody": {
           "required": true,
@@ -7049,7 +7418,7 @@
         },
         "responses": {
           "200": {
-            "description": "\"Almost there — check your email to confirm your subscription\" or \"You are already subscribed\".",
+            "description": "\"Almost there — check your email to confirm your subscription\". The answer is the same whether or not the address was already on the list.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7059,7 +7428,7 @@
             }
           },
           "400": {
-            "description": "\"Name is required\" or \"A valid email is required\".",
+            "description": "\"Name is required\" (gig-only form), \"A valid email is required\", \"Choose at least one topic\", \"topics not valid\", \"frequency not valid\" or \"source not valid\".",
             "content": {
               "application/json": {
                 "schema": {
@@ -7069,7 +7438,7 @@
             }
           },
           "500": {
-            "description": "Storage failed, or the confirmation email could not be sent after the pending record was stored. A request body that cannot be parsed also answers 500.",
+            "description": "The request could not be stored, or its confirmation email could not be sent. It can be repeated at once. A request body that cannot be parsed also answers 500.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7087,15 +7456,15 @@
           "subscribers"
         ],
         "operationId": "confirmSubscriber",
-        "summary": "Confirm a subscription",
-        "description": "Makes the subscriber active and clears the confirmation token.",
+        "summary": "Confirm a sign-up or a new address",
+        "description": "Turns on only the topics named in the emailed link, records the date, and clears the token. For an address change it switches to the new address. A link works once, for 7 days, and stops working when a newer request replaces it or the subscriber opts out.",
         "security": [],
         "parameters": [
           {
             "name": "token",
             "in": "query",
             "required": true,
-            "description": "The token from the emailed link, given once.",
+            "description": "The opaque value for this action from the emailed link. Supply it exactly once.",
             "schema": {
               "type": "string"
             }
@@ -7103,7 +7472,7 @@
         ],
         "responses": {
           "200": {
-            "description": "An HTML page: \"You're subscribed!\"",
+            "description": "An HTML page: \"You're subscribed!\" or \"Your email address is updated\".",
             "content": {
               "text/html": {
                 "schema": {
@@ -7113,7 +7482,7 @@
             }
           },
           "400": {
-            "description": "An HTML page: \"Invalid confirmation link\" (no token).",
+            "description": "An HTML page: \"Invalid confirmation link\" (missing or ambiguous token).",
             "content": {
               "text/html": {
                 "schema": {
@@ -7123,7 +7492,27 @@
             }
           },
           "404": {
-            "description": "An HTML page: \"This confirmation link is no longer valid\" (unknown token).",
+            "description": "An HTML page: \"This confirmation link is no longer valid\" (unknown, used or replaced token).",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "An HTML page: \"This address is already on our list\" (another record took the new address).",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "An HTML page: \"This confirmation link has expired\".",
             "content": {
               "text/html": {
                 "schema": {
@@ -7152,14 +7541,14 @@
         ],
         "operationId": "unsubscribeSubscriber",
         "summary": "Unsubscribe",
-        "description": "Marks the subscriber unsubscribed.",
+        "description": "Stops every topic and cancels any request waiting for confirmation. The record is kept as unsubscribed, so the opt-out stays in force.",
         "security": [],
         "parameters": [
           {
             "name": "token",
             "in": "query",
             "required": true,
-            "description": "The token from the emailed link, given once.",
+            "description": "The opaque value for this action from the emailed link. Supply it exactly once.",
             "schema": {
               "type": "string"
             }
@@ -7177,9 +7566,228 @@
             }
           },
           "400": {
-            "description": "An HTML page: \"Invalid unsubscribe link\" (no token).",
+            "description": "An HTML page: \"Invalid unsubscribe link\" (missing or ambiguous token).",
             "content": {
               "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "An HTML page: \"This unsubscribe link is no longer valid\" (unknown token).",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/subscriber/preferences": {
+      "parameters": [
+        {
+          "name": "token",
+          "in": "query",
+          "required": true,
+          "description": "The opaque value for this action from the emailed link. Supply it exactly once.",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "tags": [
+          "subscribers"
+        ],
+        "security": [],
+        "operationId": "getSubscriberPreferences",
+        "summary": "Show current email preferences",
+        "description": "Private HTML form. Does not disclose the address or change consent. Private pages use no-store and no-referrer.",
+        "responses": {
+          "200": {
+            "description": "Current topics and frequency.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or missing or ambiguous value.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or inactive link.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "subscribers"
+        ],
+        "security": [],
+        "operationId": "saveSubscriberPreferences",
+        "summary": "Save the complete topic selection and frequency",
+        "description": "Removals take effect immediately. Additions need email confirmation. An empty selection stops all mail.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscriberPreferencesInput"
+              }
+            },
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscriberPreferencesInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Changes saved. Any additions await confirmation.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or missing or ambiguous value.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or inactive link.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Concurrent edit. Reload before saving.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/subscriber/one-click": {
+      "post": {
+        "tags": [
+          "subscribers"
+        ],
+        "security": [],
+        "parameters": [
+          {
+            "name": "token",
+            "in": "query",
+            "required": true,
+            "description": "The opaque value for this action from the emailed link. Supply it exactly once.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "operationId": "mailboxUnsubscribe",
+        "summary": "Stop all subscriber email from a mailbox",
+        "description": "RFC 8058 POST using a separate mailbox link. No cookies or redirects. GET cannot unsubscribe.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/MailboxOptOutInput"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/MailboxOptOutInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "An HTML page: \"You've been unsubscribed\"",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid link or one-click form.",
+            "content": {
+              "text/plain": {
                 "schema": {
                   "type": "string"
                 }
@@ -7286,7 +7894,7 @@
         ],
         "operationId": "createSubscriber",
         "summary": "Add a subscriber",
-        "description": "Requires a role listed in AUTH_ROLES.admin. The status defaults to active. An unsubscribe token is generated.",
+        "description": "Requires a role listed in AUTH_ROLES.admin. The status defaults to active, which turns on live performances only; other topics need the subscriber's own confirmation. An address already on the list is not changed, whatever its status. An unsubscribe token is generated.",
         "security": [
           {
             "bearerAuth": []
@@ -7326,8 +7934,18 @@
           "401": {
             "$ref": "#/components/responses/ActionUnauthorized"
           },
+          "409": {
+            "description": "\"This address is already on the list. Nothing was changed.\"",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Storage failed, for example because the email address is already stored. A request body that cannot be parsed also answers 500.",
+            "description": "Storage failed. A request body that cannot be parsed also answers 500.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7405,7 +8023,7 @@
         ],
         "operationId": "updateSubscriber",
         "summary": "Update a subscriber",
-        "description": "Requires a role listed in AUTH_ROLES.admin. Fields left out are unchanged. Fields beyond those listed are passed to storage as sent.",
+        "description": "Requires a role listed in AUTH_ROLES.admin. Fields left out are unchanged. Email can be stopped here but not started: status accepts unsubscribed or its current value, and channels.email accepts false or its current value. Setting unsubscribed has the same effect as the subscriber's own link. A new email is stored as a pending request and used only after the link sent to it is opened. Fields beyond those listed, such as topics, frequency, history and tokens, are ignored.",
         "security": [
           {
             "bearerAuth": []
@@ -7445,8 +8063,18 @@
           "401": {
             "$ref": "#/components/responses/ActionUnauthorized"
           },
+          "409": {
+            "description": "The edit would start email, change the address of an unsubscribed record, or use an address already on the list. Nothing was changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Storage failed. A request body that cannot be parsed also answers 500.",
+            "description": "Storage failed, or the confirmation email for a new address could not be sent. A request body that cannot be parsed also answers 500.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7463,7 +8091,7 @@
         ],
         "operationId": "deleteSubscriber",
         "summary": "Delete a subscriber",
-        "description": "Requires a role listed in AUTH_ROLES.admin.",
+        "description": "Requires a role listed in AUTH_ROLES.admin. An unsubscribed record cannot be deleted, because it keeps the opt-out.",
         "security": [
           {
             "bearerAuth": []
@@ -7493,8 +8121,493 @@
           "401": {
             "$ref": "#/components/responses/ActionUnauthorized"
           },
+          "409": {
+            "description": "\"An unsubscribed record cannot be deleted, because it keeps the opt-out.\"",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Storage failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/supporter/webhook": {
+      "post": {
+        "tags": [
+          "supporters"
+        ],
+        "operationId": "receiveSupporterWebhook",
+        "summary": "Receive Stripe membership webhooks",
+        "description": "Public Stripe webhook receiver. Verifies the Stripe-Signature HMAC-SHA256 header against raw request bytes before parsing JSON, reconciles monthly membership subscription status and confirmed paid USD invoices into musicmemberships idempotently, and ignores non-membership Stripe events.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "Stripe-Signature",
+            "in": "header",
+            "required": true,
+            "description": "Stripe webhook signature header (t=<unix>,v1=<hex>).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Webhook verified and processed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterWebhookResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid signature, or malformed Stripe event payload.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unable to reconcile membership event.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Webhook endpoint is not configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/supporter/membership/attempt": {
+      "post": {
+        "tags": [
+          "supporters"
+        ],
+        "operationId": "createSupporterCheckoutAttempt",
+        "summary": "Issue a server-signed, caller-bound checkout attempt token",
+        "description": "Public or authenticated. Issues a short-lived HMAC-signed attemptToken (and matching HttpOnly cookie) bound to the caller so retries reuse one Stripe Checkout Session while independent visitors receive distinct sessions.",
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Server-issued checkout attempt token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterAttemptResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          },
+          "503": {
+            "description": "Membership checkout is not configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/supporter/membership/checkout": {
+      "post": {
+        "tags": [
+          "supporters"
+        ],
+        "operationId": "createSupporterCheckout",
+        "summary": "Start monthly supporter checkout",
+        "description": "Public or authenticated. Creates a Stripe Checkout Session for the single fixed monthly membership price (STRIPE_SUPPORTER_PRICE_ID, quantity 1) using a server-issued caller-bound attemptToken (from POST /supporter/membership/attempt or HttpOnly cookie) and explicit artist-site return URLs configured in STRIPE_SUPPORTER_RETURN_ORIGINS. Customer lookup, stale-conflict refresh against Stripe, overlapping/recoverable subscription detection (409), and prior membership customer reuse run only when a positively verified bearer token proves ownership of the email.",
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SupporterCheckoutInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Stripe Checkout Session created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterCheckoutResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid attemptToken (required for anonymous checkout), idempotencyKey, redirect URL origin, or email address.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotLoggedIn"
+          },
+          "403": {
+            "description": "Provided email or attemptToken does not match the signed-in account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "An active or recoverable monthly membership already exists for the verified signed-in account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterAlreadyActiveResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          },
+          "502": {
+            "description": "Stripe or storage failure while creating checkout.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Membership checkout is not configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/supporter/membership/portal": {
+      "post": {
+        "tags": [
+          "supporters"
+        ],
+        "operationId": "getSupporterPortal",
+        "summary": "Get Stripe supporter portal URL",
+        "description": "Public. Returns the configured Stripe Customer Portal URL for self-service payment method updates and cancellation without revealing whether any email holds a membership.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Configured Stripe Customer Portal URL.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterPortalResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Membership portal is not configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/supporter/memberships": {
+      "get": {
+        "tags": [
+          "admin-supporters"
+        ],
+        "operationId": "listSupporterMemberships",
+        "summary": "List monthly supporter memberships",
+        "description": "Requires Developer or JaM-admin authentication. Lists private monthly membership summaries reconciled from Stripe, including current eligibility, effective paid-through date, and duplicate-customer detection.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "email",
+            "in": "query",
+            "required": false,
+            "description": "Filter memberships by normalized email address.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Filter memberships by Stripe subscription status.",
+            "schema": {
+              "$ref": "#/components/schemas/SupporterMembershipStatus"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching supporter memberships.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "memberships"
+                  ],
+                  "properties": {
+                    "memberships": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SupporterMembershipSummary"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/ActionUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "description": "Storage failure while loading memberships.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/supporter/memberships/{subscriptionId}/reconcile": {
+      "post": {
+        "tags": [
+          "admin-supporters"
+        ],
+        "operationId": "reconcileSupporterSubscription",
+        "summary": "Reconcile one Stripe membership subscription",
+        "description": "Requires Developer or JaM-admin authentication. Fetches authoritative subscription, paid invoices, and refund status from Stripe and reconciles the local musicmemberships record.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "subscriptionId",
+            "in": "path",
+            "required": true,
+            "description": "Stripe subscription ID (sub_...).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reconciled membership summary.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "membership"
+                  ],
+                  "properties": {
+                    "membership": {
+                      "$ref": "#/components/schemas/SupporterMembershipSummary"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid subscriptionId.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/ActionUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "Subscription not found or does not match the monthly membership price.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Unable to reconcile subscription from Stripe.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/supporter/memberships/reconcile-email": {
+      "post": {
+        "tags": [
+          "admin-supporters"
+        ],
+        "operationId": "reconcileSupporterEmail",
+        "summary": "Reconcile all Stripe memberships for an email",
+        "description": "Requires Developer or JaM-admin authentication. Lists every Stripe customer matching the email, reconciles all monthly membership subscriptions and paid invoices across them, and flags duplicate Stripe customers when more than one exists.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SupporterReconcileEmailInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Reconciled memberships and duplicate-customer status for the email.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupporterReconcileEmailResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A valid email is required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/ActionUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "502": {
+            "description": "Unable to reconcile memberships from Stripe.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7517,6 +8630,18 @@
       }
     },
     "parameters": {
+      "Sc2rsBandId": {
+        "name": "id", "in": "path", "required": true,
+        "schema": { "type": "string", "pattern": "^[0-9a-fA-F]{24}$" }
+      },
+      "Sc2rsBandSlug": {
+        "name": "slug", "in": "path", "required": true,
+        "schema": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" }
+      },
+      "OhafId": {
+        "name": "id", "in": "path", "required": true,
+        "schema": { "type": "string", "pattern": "^[0-9a-fA-F]{24}$" }
+      },
       "GigId": {
         "name": "id",
         "in": "path",
@@ -7537,6 +8662,15 @@
       }
     },
     "responses": {
+      "OhafPending": {
+        "description": "The submission is private and awaiting review.",
+        "content": { "application/json": { "schema": {
+          "type": "object", "required": ["_id", "version", "reviewStatus"],
+          "properties": {
+            "_id": { "type": "string" }, "version": { "type": "integer", "minimum": 1 }, "reviewStatus": { "const": "pending" }
+          }
+        } } }
+      },
       "OutreachUnauthorized": {
         "description": "No valid token, no user for it, or the user's role is not allowed on this route. These routes also answer 401, with the error's message, when handling the request fails unexpectedly, for example on a body field of the wrong type.",
         "content": {
@@ -7619,6 +8753,171 @@
       }
     },
     "schemas": {
+      "Sc2rsBandServices": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "catalog": { "type": "boolean" },
+          "gigs": { "type": "boolean" },
+          "inquiries": { "type": "boolean" },
+          "mailingList": { "type": "boolean" },
+          "merchandise": { "type": "boolean" },
+          "supporters": { "type": "boolean" }
+        }
+      },
+      "Sc2rsBookingRoutingFields": {
+        "type": "object",
+        "required": ["status", "needsWebJamResolution"],
+        "properties": {
+          "status": { "enum": ["verified", "unverified", "unconfigured"] },
+          "email": { "type": "string", "format": "email", "maxLength": 254 },
+          "verifiedAt": { "type": "string", "format": "date-time" },
+          "needsWebJamResolution": { "type": "boolean" }
+        }
+      },
+      "Sc2rsBookingRouting": {
+        "$ref": "#/components/schemas/Sc2rsBookingRoutingFields",
+        "unevaluatedProperties": false
+      },
+      "Sc2rsBookingDestinationStatus": {
+        "$ref": "#/components/schemas/Sc2rsBookingRoutingFields",
+        "required": ["bandId", "slug"],
+        "properties": {
+          "bandId": { "type": "string" },
+          "slug": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" }
+        },
+        "unevaluatedProperties": false
+      },
+      "Sc2rsBandPublicFields": {
+        "type": "object",
+        "required": ["_id", "slug", "displayName", "domains", "genres", "services"],
+        "properties": {
+          "_id": { "type": "string" },
+          "slug": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+          "displayName": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 120 },
+          "domains": { "type": "array", "maxItems": 10, "items": { "type": "string", "minLength": 4, "maxLength": 253 } },
+          "bio": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 2000 },
+          "genres": { "type": "array", "maxItems": 10, "items": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 50 } },
+          "homeArea": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 120 },
+          "services": { "$ref": "#/components/schemas/Sc2rsBandServices" }
+        }
+      },
+      "Sc2rsBandPublic": {
+        "$ref": "#/components/schemas/Sc2rsBandPublicFields",
+        "unevaluatedProperties": false
+      },
+      "Sc2rsBandPrivate": {
+        "$ref": "#/components/schemas/Sc2rsBandPublicFields",
+        "required": ["ownerUserIds", "bookingRouting", "version"],
+        "properties": {
+          "ownerUserIds": { "type": "array", "items": { "type": "string", "pattern": "^[0-9a-fA-F]{24}$" } },
+          "bookingRouting": { "$ref": "#/components/schemas/Sc2rsBookingRouting" },
+          "privateNotes": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 2000 },
+          "version": { "type": "integer", "minimum": 1 }
+        },
+        "unevaluatedProperties": false
+      },
+      "Sc2rsBandEditableFields": {
+        "type": "object",
+        "required": ["displayName"],
+        "properties": {
+          "displayName": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 120 },
+          "domains": { "type": "array", "maxItems": 10, "items": { "type": "string", "minLength": 4, "maxLength": 253 } },
+          "ownerUserIds": { "type": "array", "maxItems": 20, "items": { "type": "string", "pattern": "^[0-9a-fA-F]{24}$" } },
+          "bio": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 2000 },
+          "genres": { "type": "array", "maxItems": 10, "items": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 50 } },
+          "homeArea": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 120 },
+          "services": { "$ref": "#/components/schemas/Sc2rsBandServices" },
+          "bookingEmail": { "type": ["string", "null"], "format": "email", "maxLength": 254 },
+          "bookingVerified": { "type": "boolean" },
+          "privateNotes": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 2000 }
+        }
+      },
+      "Sc2rsBandCreate": {
+        "$ref": "#/components/schemas/Sc2rsBandEditableFields",
+        "required": ["slug"],
+        "properties": {
+          "slug": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" }
+        },
+        "unevaluatedProperties": false
+      },
+      "Sc2rsBandUpdate": {
+        "$ref": "#/components/schemas/Sc2rsBandEditableFields",
+        "required": ["version"],
+        "properties": {
+          "version": { "type": "integer", "minimum": 1 }
+        },
+        "unevaluatedProperties": false
+      },
+      "OhafListing": {
+        "type": "object",
+        "required": ["task", "generalArea", "timing", "volunteersNeeded"],
+        "properties": {
+          "task": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 1000 },
+          "generalArea": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 120 },
+          "timing": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 200 },
+          "volunteersNeeded": { "type": "integer", "minimum": 1 },
+          "minimumAge": { "type": "integer", "minimum": 0 },
+          "supervision": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 200 }
+        }
+      },
+      "OhafSubmissionFields": {
+        "type": "object",
+        "required": ["kind", "listing"],
+        "properties": {
+          "kind": { "enum": ["household", "charity"] },
+          "charityName": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 150 },
+          "listing": { "$ref": "#/components/schemas/OhafListing", "unevaluatedProperties": false },
+          "privateDetails": {
+            "type": "object", "additionalProperties": false,
+            "properties": {
+              "address": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 250 },
+              "contact": { "type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 250 }
+            }
+          }
+        },
+        "if": { "properties": { "kind": { "const": "charity" } } },
+        "then": {
+          "required": ["charityName"],
+          "properties": {
+            "charityName": {},
+            "listing": {
+              "required": ["minimumAge", "supervision"],
+              "properties": { "minimumAge": {}, "supervision": {} }
+            }
+          }
+        },
+        "else": { "properties": { "charityName": false } }
+      },
+      "OhafSubmission": {
+        "$ref": "#/components/schemas/OhafSubmissionFields",
+        "unevaluatedProperties": false
+      },
+      "OhafRevision": {
+        "$ref": "#/components/schemas/OhafSubmissionFields",
+        "required": ["version"],
+        "properties": { "version": { "type": "integer", "minimum": 1 } },
+        "unevaluatedProperties": false
+      },
+      "OhafRequest": {
+        "$ref": "#/components/schemas/OhafSubmissionFields",
+        "required": ["_id", "version", "reviewStatus", "acceptedCount"],
+        "properties": {
+          "_id": { "type": "string" }, "version": { "type": "integer", "minimum": 1 },
+          "reviewStatus": { "enum": ["pending", "changesRequested", "declined", "approved"] },
+          "acceptedCount": { "type": "integer", "minimum": 0 },
+          "completedAt": { "type": "string", "format": "date-time" }
+        },
+        "unevaluatedProperties": false
+      },
+      "OhafOpportunity": {
+        "$ref": "#/components/schemas/OhafListing",
+        "required": ["_id", "remaining", "filled"],
+        "properties": {
+          "_id": { "type": "string" }, "remaining": { "type": "integer", "minimum": 0 }, "filled": { "type": "boolean" }
+        },
+        "unevaluatedProperties": false
+      },
       "Message": {
         "type": "object",
         "required": [
@@ -7650,6 +8949,36 @@
           "locationDropped": {
             "type": "string",
             "description": "The first media request's error when the post was successfully published after retrying without its requested location."
+          }
+        }
+      },
+      "FacebookResult": {
+        "type": "object",
+        "description": "Present when the request sent an announcementId.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "posted",
+              "failed",
+              "unknown",
+              "unconfigured"
+            ],
+            "description": "failed means nothing was posted. unknown means Facebook did not confirm the post, so check the Page before sending it again."
+          },
+          "id": {
+            "type": "string",
+            "description": "The Facebook post ID."
+          },
+          "error": {
+            "type": "string"
+          },
+          "placeDropped": {
+            "type": "string",
+            "description": "Facebook's reason for refusing the place, when the photo was sent again without it."
           }
         }
       },
@@ -7725,7 +9054,7 @@
               "announcements": {
                 "type": "array",
                 "readOnly": true,
-                "description": "Successful Instagram posts, appended in order. Absent on gigs without recorded history.",
+                "description": "Successful announcements, appended in order. Absent on gigs without recorded history.",
                 "items": {
                   "type": "object",
                   "required": [
@@ -8422,7 +9751,7 @@
       },
       "SongPublic": {
         "type": "object",
-        "description": "Explicit public music-page fields. No rights or recording records are returned.",
+        "description": "Explicit public music-page fields. No rights or recording records are returned. ownerArtist holds site/catalog ownership separately from the display/performance credit in artist.",
         "properties": {
           "_id": {
             "type": "string"
@@ -8432,6 +9761,10 @@
           },
           "artist": {
             "type": "string"
+          },
+          "ownerArtist": {
+            "type": "string",
+            "description": "Owning artist/site tenant slug, separate from the performance credit in artist. Songs stored without an owner, or with a null one, are returned as jammusic."
           },
           "composer": {
             "type": "string"
@@ -8470,6 +9803,14 @@
           "name": {
             "type": "string"
           },
+          "contribution": {
+            "type": "string",
+            "enum": [
+              "music",
+              "lyrics",
+              "both"
+            ]
+          },
           "share": {
             "type": "number",
             "minimum": 0,
@@ -8477,9 +9818,262 @@
           }
         }
       },
+      "SongSplitSheet": {
+        "type": "object",
+        "description": "Link to one agreed version of the songwriting split.",
+        "required": [
+          "version",
+          "document"
+        ],
+        "properties": {
+          "version": {
+            "type": "string"
+          },
+          "document": {
+            "type": "string",
+            "description": "Private location of the signed document."
+          },
+          "effectiveDate": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "collectionInstructions": {
+            "type": "string",
+            "description": "Private location of the collection instructions."
+          }
+        }
+      },
+      "SongPerformerAgreement": {
+        "type": "object",
+        "description": "Link to one version of a performer agreement covering this recording.",
+        "required": [
+          "performer",
+          "version",
+          "document"
+        ],
+        "properties": {
+          "performer": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "document": {
+            "type": "string",
+            "description": "Private location of the signed document."
+          },
+          "effectiveDate": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SongPerformer": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "roles": {
+            "type": "array",
+            "description": "Instruments or roles on this recording.",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SongMidiProgrammer": {
+        "type": "object",
+        "required": [
+          "name",
+          "part"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "part": {
+            "type": "string"
+          }
+        }
+      },
+      "SongLicenseEvidence": {
+        "type": "object",
+        "required": [
+          "covers",
+          "document"
+        ],
+        "properties": {
+          "covers": {
+            "type": "string",
+            "description": "What the license or source evidence applies to."
+          },
+          "document": {
+            "type": "string",
+            "description": "Private location of the evidence."
+          },
+          "checkedOn": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SongTechnicalProcessing": {
+        "type": "object",
+        "description": "Mixing, pitch correction or mastering. Generated material belongs in generativeAi.",
+        "required": [
+          "process"
+        ],
+        "properties": {
+          "process": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "SongServiceDecision": {
+        "type": "object",
+        "required": [
+          "service",
+          "decision"
+        ],
+        "properties": {
+          "service": {
+            "type": "string",
+            "description": "Distribution or monetization service."
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "eligible",
+              "ineligible"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "decidedOn": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SongGenerativeUse": {
+        "type": "object",
+        "required": [
+          "tool",
+          "passage",
+          "contributedTo"
+        ],
+        "properties": {
+          "tool": {
+            "type": "string"
+          },
+          "passage": {
+            "type": "string"
+          },
+          "contributedTo": {
+            "type": "string",
+            "enum": [
+              "composition",
+              "sound",
+              "both"
+            ]
+          },
+          "inSubmittedVersion": {
+            "type": "boolean",
+            "description": "Omitted until the submitted version has been compared."
+          },
+          "serviceDecisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongServiceDecision"
+            }
+          }
+        }
+      },
+      "SongGenerativeAi": {
+        "type": "object",
+        "description": "Omitted when nobody has checked. \"used\" requires at least one use and \"none\" allows no uses.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "none",
+              "used"
+            ]
+          },
+          "uses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongGenerativeUse"
+            }
+          }
+        }
+      },
+      "SongSourceFile": {
+        "type": "object",
+        "description": "One original file holding this take. A song that runs across a split has one entry per file.",
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "Private location of the original file."
+          },
+          "start": {
+            "type": "string",
+            "pattern": "^\\d{2}:[0-5]\\d:[0-5]\\d(\\.\\d{1,3})?$",
+            "description": "Where the song starts in this file, as HH:MM:SS."
+          },
+          "end": {
+            "type": "string",
+            "pattern": "^\\d{2}:[0-5]\\d:[0-5]\\d(\\.\\d{1,3})?$",
+            "description": "Where the song ends in this file, as HH:MM:SS."
+          }
+        }
+      },
+      "SongLivePerformance": {
+        "type": "object",
+        "description": "The performance this recording came from. Omitted for studio recordings.",
+        "properties": {
+          "gigId": {
+            "type": "string",
+            "description": "The gig record, when there is one."
+          },
+          "date": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "venue": {
+            "type": "string"
+          },
+          "sourceFiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongSourceFile"
+            }
+          }
+        }
+      },
       "SongRecording": {
         "type": "object",
         "properties": {
+          "_id": {
+            "type": "string",
+            "description": "Stable recording identifier. Send it back unchanged when updating recordings."
+          },
           "isrc": {
             "type": "string"
           },
@@ -8494,8 +10088,52 @@
           },
           "year": {
             "type": "integer"
+          },
+          "take": {
+            "type": "string",
+            "description": "Label separating takes of the same song."
+          },
+          "sourceSession": {
+            "type": "string"
+          },
+          "livePerformance": {
+            "$ref": "#/components/schemas/SongLivePerformance"
+          },
+          "performers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongPerformer"
+            }
+          },
+          "midiProgrammers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongMidiProgrammer"
+            }
+          },
+          "performerAgreements": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongPerformerAgreement"
+            }
+          },
+          "licenseEvidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongLicenseEvidence"
+            }
+          },
+          "technicalProcessing": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongTechnicalProcessing"
+            }
+          },
+          "generativeAi": {
+            "$ref": "#/components/schemas/SongGenerativeAi"
           }
-        }
+        },
+        "description": "One version of the song, including each live take kept for review."
       },
       "Song": {
         "type": "object",
@@ -8509,6 +10147,10 @@
           },
           "artist": {
             "type": "string"
+          },
+          "ownerArtist": {
+            "type": "string",
+            "description": "Owning artist/site tenant slug, separate from the performance credit in artist. Songs stored without an owner, or with a null one, are returned as jammusic."
           },
           "composer": {
             "type": "string"
@@ -8550,6 +10192,21 @@
           },
           "copyrightRegistration": {
             "type": "string"
+          },
+          "splitSheets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongSplitSheet"
+            }
+          },
+          "licenseEvidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongLicenseEvidence"
+            }
+          },
+          "generativeAi": {
+            "$ref": "#/components/schemas/SongGenerativeAi"
           },
           "recordings": {
             "type": "array",
@@ -8573,6 +10230,10 @@
           "artist": {
             "type": "string"
           },
+          "ownerArtist": {
+            "type": "string",
+            "description": "Owning artist/site tenant slug (defaults to jammusic; forced to caller's slug for artist-scoped admins)."
+          },
           "composer": {
             "type": "string"
           },
@@ -8613,6 +10274,21 @@
           },
           "copyrightRegistration": {
             "type": "string"
+          },
+          "splitSheets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongSplitSheet"
+            }
+          },
+          "licenseEvidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongLicenseEvidence"
+            }
+          },
+          "generativeAi": {
+            "$ref": "#/components/schemas/SongGenerativeAi"
           },
           "recordings": {
             "type": "array",
@@ -8624,13 +10300,17 @@
       },
       "SongUpdateInput": {
         "type": "object",
-        "description": "Optional partial catalog fields.",
+        "description": "Optional partial catalog fields. A list that is sent replaces the stored list, so send every entry to keep.",
         "properties": {
           "title": {
             "type": "string"
           },
           "artist": {
             "type": "string"
+          },
+          "ownerArtist": {
+            "type": "string",
+            "description": "Owning artist/site tenant slug (artist-scoped admins cannot change ownerArtist to another tenant)."
           },
           "composer": {
             "type": "string"
@@ -8672,6 +10352,21 @@
           },
           "copyrightRegistration": {
             "type": "string"
+          },
+          "splitSheets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongSplitSheet"
+            }
+          },
+          "licenseEvidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SongLicenseEvidence"
+            }
+          },
+          "generativeAi": {
+            "$ref": "#/components/schemas/SongGenerativeAi"
           },
           "recordings": {
             "type": "array",
@@ -11037,6 +12732,10 @@
             "type": "string",
             "description": "Artist whose booking contact receives the email; the default contact is used when absent or unknown."
           },
+          "service": {
+            "type": "string",
+            "description": "Optional service choice for webjam-homepage: software-ai, music-media or general-inquiry (also accepts Software & AI, Music & Media or General inquiry). Unknown choices and values on other forms are ignored."
+          },
           "name": {
             "type": "string",
             "description": "Booking forms require name, or firstname or lastname."
@@ -11091,23 +12790,6 @@
             "type": "string"
           },
           "zipcode": {
-            "type": "string"
-          }
-        }
-      },
-      "InquiryMailError": {
-        "type": "object",
-        "required": [
-          "message"
-        ],
-        "properties": {
-          "message": {
-            "type": "string"
-          },
-          "code": {
-            "type": "string"
-          },
-          "error": {
             "type": "string"
           }
         }
@@ -11177,7 +12859,6 @@
         "type": "object",
         "required": [
           "_id",
-          "name",
           "email"
         ],
         "properties": {
@@ -11185,7 +12866,8 @@
             "type": "string"
           },
           "name": {
-            "type": "string"
+            "type": "string",
+            "description": "Missing for someone who signed up with only an address."
           },
           "email": {
             "type": "string",
@@ -11212,6 +12894,139 @@
               "active",
               "unsubscribed"
             ]
+          },
+          "topics": {
+            "type": "object",
+            "description": "The topics in force. Missing on an active record from before topics existed, which counts as live performances only.",
+            "properties": {
+              "releases": {
+                "$ref": "#/components/schemas/SubscriberTopic"
+              },
+              "gigs": {
+                "$ref": "#/components/schemas/SubscriberTopic"
+              },
+              "stories": {
+                "$ref": "#/components/schemas/SubscriberTopic"
+              }
+            }
+          },
+          "frequency": {
+            "type": "object",
+            "description": "The choice in force for releases and stories.",
+            "properties": {
+              "choice": {
+                "type": "string",
+                "enum": [
+                  "monthly",
+                  "immediate"
+                ]
+              },
+              "effectiveAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          },
+          "pendingRequest": {
+            "type": "object",
+            "description": "The one request waiting for confirmation.",
+            "properties": {
+              "topics": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "releases",
+                    "gigs",
+                    "stories"
+                  ]
+                }
+              },
+              "frequency": {
+                "type": "string",
+                "enum": [
+                  "monthly",
+                  "immediate"
+                ]
+              },
+              "source": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "email": {
+                "type": "string",
+                "description": "A new address that has not confirmed yet."
+              },
+              "emailChannel": {
+                "type": "boolean"
+              },
+              "requestedAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "expiresAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "mailFailed": {
+                "type": "boolean",
+                "description": "The confirmation email could not be sent."
+              }
+            }
+          },
+          "history": {
+            "type": "array",
+            "description": "Each confirmed change, oldest first. For a preferences event, topics are the complete retained selection. Additions are recorded separately after confirmation.",
+            "items": {
+              "type": "object",
+              "required": [
+                "at",
+                "action"
+              ],
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "added",
+                    "confirmed",
+                    "address-changed",
+                    "preferences",
+                    "unsubscribed"
+                  ]
+                },
+                "topics": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "releases",
+                      "gigs",
+                      "stories"
+                    ]
+                  }
+                },
+                "frequency": {
+                  "type": "string",
+                  "enum": [
+                    "monthly",
+                    "immediate"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "requestedAt": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            }
           },
           "confirmToken": {
             "type": "string"
@@ -11242,24 +13057,131 @@
           "createdAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "mailboxToken": {
+            "type": "string",
+            "readOnly": true
+          },
+          "preferenceToken": {
+            "type": "string",
+            "readOnly": true
+          }
+        }
+      },
+      "SubscriberPreferencesInput": {
+        "type": "object",
+        "required": [
+          "frequency"
+        ],
+        "properties": {
+          "topics": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "gigs",
+                "stories",
+                "releases"
+              ]
+            }
+          },
+          "frequency": {
+            "type": "string",
+            "enum": [
+              "immediate",
+              "monthly"
+            ]
+          },
+          "save": {
+            "type": "string",
+            "const": "yes",
+            "description": "Submit with no selected checkboxes to stop all mail."
+          }
+        },
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "topics"
+            ]
+          },
+          {
+            "required": [
+              "save"
+            ]
+          }
+        ]
+      },
+      "MailboxOptOutInput": {
+        "type": "object",
+        "required": [
+          "List-Unsubscribe"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "List-Unsubscribe": {
+            "type": "string",
+            "const": "One-Click"
+          }
+        }
+      },
+      "SubscriberTopic": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "confirmedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Missing when no confirmation was recorded."
           }
         }
       },
       "SubscriberOptInInput": {
         "type": "object",
         "required": [
-          "name",
           "email"
         ],
         "properties": {
           "name": {
-            "type": "string"
+            "type": "string",
+            "description": "Required when topics is left out."
           },
           "email": {
             "type": "string"
           },
+          "topics": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "enum": [
+                "releases",
+                "gigs",
+                "stories"
+              ]
+            },
+            "description": "The topics the fan ticked. Leave out only for the gig-only form."
+          },
+          "frequency": {
+            "type": "string",
+            "enum": [
+              "monthly",
+              "immediate"
+            ],
+            "default": "monthly",
+            "description": "For releases and stories. Ignored when only gigs is chosen, or when a frequency is already in use."
+          },
+          "source": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,40}$",
+            "description": "Where the sign-up came from, for example download."
+          },
           "channels": {
             "type": "object",
+            "description": "Read from the gig-only form.",
             "properties": {
               "email": {
                 "type": "boolean",
@@ -11338,6 +13260,313 @@
               "active",
               "unsubscribed"
             ]
+          }
+        }
+      },
+      "SupporterMembershipStatus": {
+        "type": "string",
+        "enum": [
+          "incomplete",
+          "incomplete_expired",
+          "trialing",
+          "active",
+          "past_due",
+          "canceled",
+          "unpaid",
+          "paused"
+        ]
+      },
+      "SupporterAttemptResponse": {
+        "type": "object",
+        "required": [
+          "attemptToken",
+          "expiresAt"
+        ],
+        "properties": {
+          "attemptToken": {
+            "type": "string",
+            "description": "Server-signed, caller-bound attempt identifier for safe checkout retries."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SupporterCheckoutInput": {
+        "type": "object",
+        "required": [
+          "successUrl",
+          "cancelUrl"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email",
+            "description": "Optional supporter email (used only to prefill Checkout on unverified calls; must match the positively verified signed-in account when authenticated)."
+          },
+          "successUrl": {
+            "type": "string",
+            "format": "uri",
+            "description": "Explicit artist-site return URL after Stripe Checkout succeeds."
+          },
+          "cancelUrl": {
+            "type": "string",
+            "format": "uri",
+            "description": "Explicit artist-site return URL if Stripe Checkout is canceled."
+          },
+          "attemptToken": {
+            "type": "string",
+            "description": "Server-issued caller-bound attempt token returned by POST /supporter/membership/attempt (or supplied via the webjam_supporter_attempt cookie). Required for anonymous checkout; optional for verified signed-in callers supplying a stable idempotencyKey."
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+            "description": "Optional client retry key. For verified signed-in callers, binds retries stably to the signed-in account, so the same key keeps one Checkout Session whether the attemptToken arrives in the body, in the webjam_supporter_attempt cookie or not at all."
+          }
+        }
+      },
+      "SupporterCheckoutResponse": {
+        "type": "object",
+        "required": [
+          "sessionId",
+          "url",
+          "attemptToken"
+        ],
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "attemptToken": {
+            "type": "string",
+            "description": "Server-issued caller-bound attempt token for idempotent retries."
+          }
+        }
+      },
+      "SupporterAlreadyActiveResponse": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "manageUrl"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "already_active"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "manageUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uri"
+          }
+        }
+      },
+      "SupporterPortalResponse": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri"
+          }
+        }
+      },
+      "SupporterWebhookResponse": {
+        "type": "object",
+        "required": [
+          "received",
+          "handled",
+          "outcome"
+        ],
+        "properties": {
+          "received": {
+            "type": "boolean"
+          },
+          "handled": {
+            "type": "boolean"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "applied",
+              "reconciled",
+              "duplicate-event",
+              "duplicate-invoice",
+              "ignored"
+            ]
+          }
+        }
+      },
+      "SupporterMembershipSummary": {
+        "type": "object",
+        "required": [
+          "subscriptionId",
+          "customerId",
+          "email",
+          "priceId",
+          "status",
+          "isCurrentMember",
+          "cancelAtPeriodEnd",
+          "currentPeriodStart",
+          "currentPeriodEnd",
+          "canceledAt",
+          "endedAt",
+          "paymentFailedAt",
+          "paymentMethodUpdatedAt",
+          "lastReconciledAt",
+          "confirmedInvoiceCount",
+          "refundedInvoiceCount",
+          "duplicateCustomerDetected",
+          "relatedCustomerIds"
+        ],
+        "properties": {
+          "subscriptionId": {
+            "type": "string"
+          },
+          "customerId": {
+            "type": "string"
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "priceId": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SupporterMembershipStatus"
+          },
+          "isCurrentMember": {
+            "type": "boolean"
+          },
+          "cancelAtPeriodEnd": {
+            "type": "boolean"
+          },
+          "currentPeriodStart": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "currentPeriodEnd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "canceledAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "endedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "paymentFailedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "paymentMethodUpdatedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "lastReconciledAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "confirmedInvoiceCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "refundedInvoiceCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "duplicateCustomerDetected": {
+            "type": "boolean"
+          },
+          "relatedCustomerIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SupporterReconcileEmailInput": {
+        "type": "object",
+        "required": [
+          "email"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email"
+          }
+        }
+      },
+      "SupporterReconcileEmailResponse": {
+        "type": "object",
+        "required": [
+          "email",
+          "duplicateCustomerDetected",
+          "customerIds",
+          "memberships"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email"
+          },
+          "duplicateCustomerDetected": {
+            "type": "boolean"
+          },
+          "customerIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "memberships": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SupporterMembershipSummary"
+            }
           }
         }
       }

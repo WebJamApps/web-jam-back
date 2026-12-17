@@ -2,8 +2,10 @@
 import controller from '#src/model/promo/promo-controller.js';
 import userModel from '#src/model/user/user-facade.js';
 import subscriberModel from '#src/model/subscriber/subscriber-facade.js';
+import { audienceFor } from '#src/model/subscriber/subscriber-topics.js';
 
-vi.mock('#src/lib/mailer.js', () => ({
+vi.mock('#src/lib/mailer.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('#src/lib/mailer.js')>(),
   sendMail: vi.fn(() => Promise.resolve()),
   default: { sendMail: vi.fn(() => Promise.resolve()) },
 }));
@@ -71,12 +73,26 @@ describe('Promo Controller — sendGigEmail', () => {
   it('sends to every active email subscriber and reports the count', async () => {
     userModel.findById = vi.fn(() => Promise.resolve({ userType: 'Developer' })) as any;
     subscriberModel.find = vi.fn(() => Promise.resolve([
-      { email: 'a@b.com', unsubscribeToken: 't1' },
-      { email: 'c@d.com', unsubscribeToken: 't2' },
+      { email: 'a@b.com', preferenceToken: crypto.randomUUID(), mailboxToken: crypto.randomUUID(), unsubscribeToken: 't1' },
+      { email: 'c@d.com', preferenceToken: crypto.randomUUID(), mailboxToken: crypto.randomUUID(), unsubscribeToken: 't2' },
     ])) as any;
     await (controller as any).sendGigEmail(makeReq(), resStub);
     expect(status).toBe(200);
     expect(payload).toEqual({ sent: 2, failed: 0, total: 2 });
-    expect((subscriberModel.find as any).mock.calls[0][0]).toEqual({ status: 'active', 'channels.email': true });
+    expect((subscriberModel.find as any).mock.calls[0][0]).toEqual(audienceFor('gigs'));
+  });
+});
+
+describe('mailbox signature coverage', () => {
+  it.each([
+    ['From:List-Unsubscribe:List-Unsubscribe-Post', true],
+    ['from:list-unsubscribe-post:\r\n list-unsubscribe', true],
+    ['From:List-Unsubscribe-Post', false],
+    ['From:List-Unsubscribe', false],
+    ['From:X-List-Unsubscribe:List-Unsubscribe-Post', false],
+    ['', false],
+  ] as const)('checks a single verified signature covering %s', async (signed, expected) => {
+    const { coversListHeaders } = await import('#src/model/subscriber/subscriber-links.js');
+    expect(coversListHeaders(signed)).toBe(expected);
   });
 });

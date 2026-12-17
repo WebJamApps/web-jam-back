@@ -1,9 +1,20 @@
 export type KnownInquiryForm = 'webjam-homepage' | 'jam-bookus' | 'tim-booking';
 
+export const INQUIRY_SERVICE_FORM: KnownInquiryForm = 'webjam-homepage';
+
 export const KNOWN_FORMS: ReadonlySet<string> = new Set<KnownInquiryForm>([
   'webjam-homepage',
   'jam-bookus',
   'tim-booking',
+]);
+
+export const INQUIRY_SERVICE_LABELS: ReadonlyMap<string, string> = new Map([
+  ['software-ai', 'Software & AI'],
+  ['music-media', 'Music & Media'],
+  ['general-inquiry', 'General inquiry'],
+  ['Software & AI', 'Software & AI'],
+  ['Music & Media', 'Music & Media'],
+  ['General inquiry', 'General inquiry'],
 ]);
 
 export const BOOKING_FORMS: ReadonlySet<string> = new Set<KnownInquiryForm>([
@@ -38,6 +49,12 @@ export function parseKnownForm(form: unknown): KnownInquiryForm | null {
 
 export function isBookingForm(form: KnownInquiryForm): boolean {
   return BOOKING_FORMS.has(form);
+}
+
+export function parseInquiryService(form: unknown, service: unknown): string | undefined {
+  if (str(form) !== INQUIRY_SERVICE_FORM) return undefined;
+  const normalized = str(service);
+  return normalized ? INQUIRY_SERVICE_LABELS.get(normalized) : undefined;
 }
 
 export function hasTrapValue(website: unknown): boolean {

@@ -293,7 +293,7 @@ describe('The Gig API', () => {
   });
 
   describe('POST /gig/:id/announce (#962)', () => {
-    const META_ENV_KEYS = ['META_IG_USER_ID', 'META_IG_ACCESS_TOKEN'] as const;
+    const META_ENV_KEYS = ['META_IG_USER_ID', 'META_IG_ACCESS_TOKEN', 'META_FB_PAGE_ID'] as const;
     let originalEnv: Record<string, string | undefined>;
 
     beforeEach(async () => {
@@ -301,6 +301,7 @@ describe('The Gig API', () => {
       for (const k of META_ENV_KEYS) originalEnv[k] = process.env[k];
       process.env.META_IG_USER_ID = 'ig-user-1';
       process.env.META_IG_ACCESS_TOKEN = 'ig-token';
+      process.env.META_FB_PAGE_ID = 'duo-page';
     });
 
     afterEach(async () => {
@@ -413,6 +414,33 @@ describe('The Gig API', () => {
       expect(updated?.announcedAt).toBeUndefined();
       expect(updated?.announcements).toBeUndefined();
       expect(http.mock.calls.filter(([url]) => String(url).startsWith('https://graph.facebook.com/'))).toHaveLength(2);
+    });
+
+    it('posts to the Page through the HTTP route and records the picture when Instagram refuses it (#1255)', async () => {
+      const gig = await GigModel.create({ venue: 'Announce Venue', promoImageUrl: 'https://example.com/promo.jpg' });
+      const http = vi.spyOn(global, 'fetch').mockImplementation((url, init) => {
+        const address = String(url);
+        if (!address.startsWith('https://graph.facebook.com/')) return realFetch(url, init);
+        if (address.includes('/me/accounts?')) return Promise.resolve(Response.json({ data: [{ id: 'duo-page', access_token: 'page-token' }] }));
+        if (address.endsWith('/duo-page/photos')) return Promise.resolve(Response.json({ id: 'photo', post_id: 'fb-post' }));
+        return Promise.resolve(Response.json({ error: { message: 'tag refused' } }, { status: 400 }));
+      });
+      r = await request(app).post(`/gig/${gig._id}/announce`).set({ origin: allowedUrl })
+        .set('Authorization', `Bearer ${authUtils.createJWT({ _id: adminUser._id })}`)
+        .send({ announcementId: 'fixture-announcement', caption: '<p>Hi</p>' });
+      expect(r.status).toBe(200);
+      expect(r.body).toEqual({
+        announcementId: 'fixture-announcement', instagram: { ok: false, error: 'tag refused' }, facebook: { state: 'posted', id: 'fb-post' },
+      });
+      const forms = http.mock.calls.filter(([url]) => /\/(media|photos)$/.test(String(url)))
+        .map(([, init]) => new URLSearchParams(init?.body as string));
+      expect(forms).toHaveLength(2);
+      const addresses = forms.map((form) => form.get('url') ?? form.get('image_url'));
+      expect(addresses[0]).toMatch(/\/announce-image\/\d{13}\.jpg$/);
+      expect(addresses[1]).toBe(addresses[0]);
+      const updated = await GigModel.findById(String(gig._id)) as unknown as { announcements: { imageUrl: string }[] };
+      expect(updated.announcements.map((entry) => entry.imageUrl)).toEqual(['https://example.com/promo.jpg']);
+      expect(JSON.stringify(updated)).not.toContain('page-token');
     });
 
     it('500s with a clear message when Meta is fully unconfigured', async () => {

@@ -1,11 +1,9 @@
 import jwt from 'jwt-simple';
-import Debug from 'debug';
 import dotenv from 'dotenv';
 import type { Request } from 'express';
 import userModel from '../model/user/user-schema.js';
 
 dotenv.config({ quiet: true });
-const debug = Debug('web-jam-back:authUtils');
 
 export interface AuthRequest extends Request {
   user?: string;
@@ -13,6 +11,8 @@ export interface AuthRequest extends Request {
   // Artist slug an artist-scoped admin owns (web-jam-back#885). Undefined for
   // super-admins and ordinary users.
   userArtist?: string;
+  // Capability list attached to the user document, when present.
+  userPrivileges?: string[];
 }
 
 export interface EmailCheckRequest {
@@ -24,6 +24,7 @@ export interface EmailCheckRequest {
 interface UserDoc {
   userType?: string;
   artist?: string;
+  privileges?: string[];
 }
 
 interface JwtPayload {
@@ -32,22 +33,29 @@ interface JwtPayload {
   exp?: number;
 }
 
-const authRoles = JSON.parse(process.env.AUTH_ROLES || /* istanbul ignore next */'{}') as Record<string, string[]>;
+export class AuthLookupError extends Error {}
 
-const findUserById = async (req: AuthRequest): Promise<void> => {
+const checkRouteRole = (req: AuthRequest, routeOverride?: string): { configured: boolean; allowed: boolean } => {
+  const authRoles = JSON.parse(process.env.AUTH_ROLES || /* istanbul ignore next */'{}') as Record<string, string[]>;
+  const route = routeOverride || (req.baseUrl || '').split('/')[1] || '';
+  // eslint-disable-next-line security/detect-object-injection
+  const rolesArr: string[] = Array.isArray(authRoles[route]) ? authRoles[route] : /* istanbul ignore next */[];
+  if (!rolesArr.length) return { configured: false, allowed: true };
+  return { configured: true, allowed: rolesArr.indexOf(req.userType ?? '') !== -1 };
+};
+
+const findUserById = async (req: AuthRequest, deferRoleCheck = false): Promise<void> => {
   let myUser: UserDoc | null;
   try { myUser = await userModel.findById(req.user || '').lean().exec() as UserDoc | null; } catch (err) {
     const e = err as Error;
-    throw new Error(`token does not match any existing user, ${e.message}`);
+    throw new AuthLookupError(`token does not match any existing user, ${e.message}`);
   }
   req.userType = myUser ? myUser.userType : 'none';
   req.userArtist = myUser ? myUser.artist : undefined;
-  debug(req.userType);
-  debug(req.baseUrl);
-  const route = req.baseUrl.split('/')[1] || '';
-  // eslint-disable-next-line security/detect-object-injection
-  const rolesArr: string[] = authRoles[route] || /* istanbul ignore next */[];
-  if (rolesArr.length && rolesArr.indexOf(req.userType ?? '') === -1) {
+  req.userPrivileges = Array.isArray(myUser?.privileges) ? myUser.privileges : undefined;
+  if (deferRoleCheck) return;
+  const { configured, allowed } = checkRouteRole(req);
+  if (configured && !allowed) {
     throw new Error('The user does not have the permission');
   }
 };
@@ -94,14 +102,14 @@ const extractSub = (req: { headers: { authorization?: string | string[]; Authori
   }
 };
 
-const ensureAuthenticated = (req: AuthRequest): Promise<void> => {
+const ensureAuthenticated = (req: AuthRequest, options?: { deferRoleCheck?: boolean }): Promise<void> => {
   if (!req.headers.authorization && !req.headers.Authorization) {
     throw new Error('The request does not have an Authorization header');
   }
   const token = extractToken(req);
   const payload = jwt.decode(token, process.env.HashString || /* istanbul ignore next */'') as JwtPayload;
   req.user = payload.sub;
-  return findUserById(req);
+  return findUserById(req, Boolean(options?.deferRoleCheck));
 };
 
 const checkEmailSyntax = async (req: EmailCheckRequest): Promise<boolean> => {
@@ -112,5 +120,5 @@ const checkEmailSyntax = async (req: EmailCheckRequest): Promise<boolean> => {
 };
 
 export default {
-  checkEmailSyntax, ensureAuthenticated, createJWT, createServiceJWT, findUserById, extractToken, extractSub,
+  checkEmailSyntax, checkRouteRole, ensureAuthenticated, createJWT, createServiceJWT, findUserById, extractToken, extractSub,
 };

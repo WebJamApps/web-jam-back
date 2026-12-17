@@ -42,6 +42,13 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
     expect(res.body.paths['/venue/{id}'].get.responses['200'].description).toContain('facebookUrl');
     expect(res.body.paths['/venue/{id}'].delete.description).toContain('facebookUrl');
     expect(res.body.components.schemas.Gig.allOf[1].properties.announcements.items.required).toEqual(['at', 'imageUrl']);
+    expect(res.body.components.schemas.InquiryInput.properties.service.type).toBe('string');
+    expect(res.body.paths['/inquiry'].post.description).toContain('software-ai');
+    expect(res.body.paths['/supporter/webhook'].post.operationId).toBe('receiveSupporterWebhook');
+    expect(res.body.paths['/supporter/membership/checkout'].post.operationId).toBe('createSupporterCheckout');
+    expect(res.body.paths['/supporter/membership/portal'].post.operationId).toBe('getSupporterPortal');
+    expect(res.body.paths['/admin/supporter/memberships'].get.operationId).toBe('listSupporterMemberships');
+    expect(res.body.components.schemas.SupporterMembershipSummary.required).toContain('duplicateCustomerDetected');
   });
 
   describe('Authorization Rules', () => {
@@ -182,6 +189,76 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
   });
 
   describe('OpenAPI Specification Content Verification', () => {
+    it('documents SC2RS artist tenancy, verified booking routing, and song ownerArtist separation', () => {
+      const { paths, components } = JSON.parse(fs.readFileSync(resolveOpenApiPath(), 'utf8'));
+      for (const route of ['/sc2rs/public/bands', '/sc2rs/public/bands/{slug}', '/sc2rs/public/bands/{slug}/catalog']) {
+        expect(paths[route].get.security).toEqual([]);
+      }
+      for (const [route, methods] of [
+        ['/sc2rs/bands', ['get', 'post']],
+        ['/sc2rs/bands/{id}', ['get', 'put']],
+        ['/sc2rs/bands/{id}/booking-destination', ['get']],
+      ] as const) {
+        for (const method of methods) {
+          expect(paths[route][method].security).toEqual([{ bearerAuth: [] }]);
+        }
+      }
+      expect(components.schemas.Sc2rsBandPublicFields.properties).not.toHaveProperty('bookingRouting');
+      expect(components.schemas.Sc2rsBandPublicFields.properties).not.toHaveProperty('ownerUserIds');
+      expect(components.schemas.Sc2rsBandPublicFields.properties).not.toHaveProperty('privateNotes');
+      expect(components.schemas.Sc2rsBandPublicFields.additionalProperties).toBeUndefined();
+      expect(components.schemas.Sc2rsBookingRoutingFields.additionalProperties).toBeUndefined();
+      expect(components.schemas.Sc2rsBandPublic.$ref).toBe('#/components/schemas/Sc2rsBandPublicFields');
+      expect(components.schemas.Sc2rsBandPublic.unevaluatedProperties).toBe(false);
+      expect(components.schemas.Sc2rsBandPrivate.$ref).toBe('#/components/schemas/Sc2rsBandPublicFields');
+      expect(components.schemas.Sc2rsBandPrivate.unevaluatedProperties).toBe(false);
+      expect(components.schemas.Sc2rsBookingDestinationStatus.$ref).toBe('#/components/schemas/Sc2rsBookingRoutingFields');
+      expect(components.schemas.Sc2rsBookingDestinationStatus.unevaluatedProperties).toBe(false);
+      expect(components.schemas.Sc2rsBandCreate.required).toEqual(['slug']);
+      expect(components.schemas.Sc2rsBandUpdate.required).toEqual(['version']);
+      expect(components.schemas.SongPublic.properties).toHaveProperty('ownerArtist');
+      expect(components.schemas.SongPublic.properties).toHaveProperty('artist');
+      expect(components.schemas.Song.properties).toHaveProperty('ownerArtist');
+      expect(paths['/song'].get.parameters.map((p: { name: string }) => p.name)).toContain('ownerArtist');
+      expect(paths['/gig'].post.responses['400']).toBeDefined();
+      expect(paths['/gig'].post.description).toMatch(/multiple artists/i);
+      expect(paths['/song'].post.responses['400']).toBeDefined();
+      expect(paths['/song'].post.responses['403']).toBeDefined();
+      expect(paths['/song'].post.description).toMatch(/ownerArtist/);
+      expect(paths['/book'].post.responses['400']).toBeDefined();
+      expect(paths['/book'].post.responses['403']).toBeDefined();
+      expect(paths['/book'].post.description).toMatch(/multiple artists/i);
+      expect(paths['/book/one'].put.responses['400']).toBeDefined();
+      expect(paths['/book/one'].put.responses['403']).toBeDefined();
+      expect(paths['/book/one'].put.description).toMatch(/multiple artists/i);
+      expect(paths['/gig/{id}'].get.responses['403']).toBeDefined();
+      expect(paths['/book/{id}'].get.responses['403']).toBeDefined();
+    });
+
+    it('separates owner-only OHAF submissions and revisions from the approved listing contract', () => {
+      const { paths, components } = JSON.parse(fs.readFileSync(resolveOpenApiPath(), 'utf8'));
+      const requests = paths['/ohaf/requests'];
+      const detail = paths['/ohaf/requests/{id}'];
+      for (const operation of [requests.get, requests.post, detail.get, detail.put]) {
+        expect(operation.security).toEqual([{ bearerAuth: [] }]);
+      }
+      expect(requests.post.requestBody.content['application/json'].schema.$ref).toBe('#/components/schemas/OhafSubmission');
+      expect(detail.put.requestBody.content['application/json'].schema.$ref).toBe('#/components/schemas/OhafRevision');
+      expect(components.schemas.OhafRevision.required).toEqual(['version']);
+      expect(paths['/ohaf/opportunities'].get.security).toEqual([]);
+      expect(paths['/ohaf/opportunities/{id}'].get.security).toEqual([]);
+      expect(components.schemas.OhafOpportunity.$ref).toBe('#/components/schemas/OhafListing');
+      expect(components.schemas.OhafListing.properties).not.toHaveProperty('privateDetails');
+      const nonBlank = { minLength: 1, pattern: '\\S' };
+      for (const field of ['task', 'generalArea', 'timing', 'supervision']) {
+        expect(components.schemas.OhafListing.properties[field]).toMatchObject(nonBlank);
+      }
+      const submissionProps = components.schemas.OhafSubmissionFields.properties;
+      expect(submissionProps.charityName).toMatchObject(nonBlank);
+      expect(submissionProps.privateDetails.properties.address).toMatchObject(nonBlank);
+      expect(submissionProps.privateDetails.properties.contact).toMatchObject(nonBlank);
+    });
+
     it('describes booking routes and distinguishes creation from partial updates', () => {
       const spec = JSON.parse(fs.readFileSync(resolveOpenApiPath(), 'utf8'));
       const operations: [string, string[]][] = [
@@ -333,8 +410,7 @@ describe('OpenAPI Specification Router (GET /openapi.json)', () => {
       expect(spec.paths['/book/{id}'].delete).toBeDefined();
       expect(spec.paths['/book/findcheckedout/{id}']).toBeDefined();
       expect(spec.paths['/book/findcheckedout/{id}'].get).toBeDefined();
-      expect(Object.keys(spec.paths['/book/findcheckedout/{id}'].get.responses).sort()).toEqual(['200', '401']);
-      expect(spec.paths['/book/findcheckedout/{id}'].get.responses['500']).toBeUndefined();
+      expect(Object.keys(spec.paths['/book/findcheckedout/{id}'].get.responses).sort()).toEqual(['200', '401', '403', '500']);
 
       // Song routes
       expect(spec.paths['/song']).toBeDefined();

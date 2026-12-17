@@ -8,16 +8,19 @@ describe('The Book API', () => {
   let r: ApiResponse, newUser: { _id: string; userType: string };
   const allowedUrl = JSON.parse(process.env.AllowUrl || '{}').urls[0];
   beforeEach(async () => {
+    // Library staff need a default-artist role as well as the route's role list.
+    vi.stubEnv('AUTH_ROLES', JSON.stringify({ book: ['Developer', 'JaM-admin', 'clc-admin'] }));
     await BookModel.deleteMany({});
     await userModel.deleteMany({ email: 'foo3@example.com' });
     const createdUser = await userModel.create({
       name: 'foo',
       email: 'foo3@example.com',
-      userType: JSON.parse(process.env.AUTH_ROLES || '{}').user[0],
+      userType: 'clc-admin',
     }) as unknown as { _id: { toString(): string }; userType: string };
     // Map the Mongoose Document to the plain object type expected by the tests
     newUser = { _id: createdUser._id.toString(), userType: createdUser.userType };
   });
+  afterEach(() => vi.unstubAllEnvs());
   it('should find one book', async () => {
     await BookModel.create({
       title: 'Best Test Book Ever', type: 'paperback',

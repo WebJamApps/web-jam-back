@@ -1,4 +1,5 @@
 import { vi } from 'vitest';
+import nodemailer, { type Transporter } from 'nodemailer';
 import type { Request, Response } from 'express';
 import InquiryController, { googlePlacesKeyForArtist, senderForArtist } from '#src/model/inquiry/InquiryController.js';
 import { hasValidFormLoadTime, MIN_FORM_FILL_MS } from '#src/model/inquiry/inquiry-checks.js';
@@ -728,6 +729,189 @@ describe('InquiryController.handleInquiry', () => {
       } as unknown as Request, wineryRes);
       expect(wineryRes.statusCode).toBe(200);
       expect(sendEmailSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe('InquiryController test mail transport (#1340)', () => {
+  const origEnv = { ...process.env };
+  const ALLOWED_ORIGINS = [
+    'https://web-jam.com',
+    'https://www.web-jam.com',
+    'https://joshandmariamusic.com',
+    'https://www.joshandmariamusic.com',
+  ];
+  const STREET_COMPONENTS = [
+    { longText: '123', types: ['street_number'] },
+    { longText: 'Main St', types: ['route'] },
+  ];
+
+  beforeEach(() => {
+    process.env.AllowUrl = JSON.stringify({ urls: ALLOWED_ORIGINS });
+    process.env.GMAIL_USER = 'josh@example.com';
+    process.env.GMAIL_APP_PASSWORD = 'josh-password';
+  });
+
+  afterEach(() => {
+    process.env = { ...origEnv };
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['software-ai', 'Software & AI'],
+    ['music-media', 'Music & Media'],
+    ['general-inquiry', 'General inquiry'],
+  ])('delivers webjam-homepage service %s through nodemailer test transport', async (service, label) => {
+    const transporter = nodemailer.createTransport({ jsonTransport: true });
+    const sendMailSpy = vi.spyOn(transporter, 'sendMail');
+    const controller = new InquiryController({ transporter });
+    const res = mockRes();
+
+    await controller.handleInquiry({
+      headers: { origin: 'https://web-jam.com' },
+      body: {
+        form: 'webjam-homepage',
+        website: '',
+        formLoadedAt: Date.now() - 10_000,
+        service,
+        name: 'Alex Morgan',
+        email: 'alex@example.com',
+        comments: 'Interested in discussing a project.',
+      },
+    } as unknown as Request, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ message: 'email sent' });
+    expect(sendMailSpy).toHaveBeenCalledTimes(1);
+
+    const mailResult = await sendMailSpy.mock.results[0]?.value as { message: string };
+    const sent = JSON.parse(mailResult.message) as {
+      to: { address: string }[];
+      cc: { address: string }[];
+      replyTo: { address: string }[];
+      subject: string;
+      text: string;
+      html: string;
+    };
+    expect(sent.to.map((addr) => addr.address)).toEqual(['joshua.v.sherman@gmail.com']);
+    expect(sent.cc.map((addr) => addr.address)).toEqual(['chemmariasherman@gmail.com']);
+    expect(sent.replyTo.map((addr) => addr.address)).toEqual(['alex@example.com']);
+    expect(sent.subject).toBe('New inquiry from Alex Morgan — Web Jam homepage form');
+    expect(sent.text).toContain('Form: Web Jam homepage form');
+    expect(sent.text).toContain(`Service: ${label}`);
+    expect(sent.text).toContain('Message: Interested in discussing a project.');
+    expect(sent.html).toContain('>Service</td>');
+    expect(sent.html).toContain('Interested in discussing a project.');
+  });
+
+  it.each([undefined, 'invalid-choice'])('delivers webjam-homepage inquiry without Service when service is %j', async (service) => {
+    const transporter = nodemailer.createTransport({ jsonTransport: true });
+    const sendMailSpy = vi.spyOn(transporter, 'sendMail');
+    const controller = new InquiryController({ transporter });
+    const res = mockRes();
+
+    await controller.handleInquiry({
+      headers: { origin: 'https://web-jam.com' },
+      body: {
+        form: 'webjam-homepage',
+        website: '',
+        formLoadedAt: Date.now() - 10_000,
+        service,
+        name: 'Alex Morgan',
+        email: 'alex@example.com',
+        comments: 'Hello there.',
+      },
+    } as unknown as Request, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(sendMailSpy).toHaveBeenCalledTimes(1);
+    const mailResult = await sendMailSpy.mock.results[0]?.value as { message: string };
+    const sent = JSON.parse(mailResult.message) as { text: string; html: string };
+    expect(sent.text).toContain('Form: Web Jam homepage form');
+    expect(sent.text).not.toContain('Service:');
+    expect(sent.text).toContain('Message: Hello there.');
+    expect(sent.html).not.toContain('>Service</td>');
+  });
+
+  it.each([
+    { form: 'jam-bookus', origin: 'https://joshandmariamusic.com', artist: undefined },
+    { form: 'tim-booking', origin: 'https://timshermanmusic.com', artist: 'tim' },
+  ])('keeps booking fields and ignores service on $form through test transport', async ({ form, origin, artist }) => {
+    process.env.GOOGLE_PLACES_API_KEY = 'default-places-test-key';
+    process.env.TimGooglePlacesApiKey = 'tim-places-test-key';
+    process.env.InquiryRecipients = JSON.stringify({ tim: 'tim@example.com' });
+    process.env.TimGmailUser = 'tim-sender@example.com';
+    process.env.TimGmailAppPassword = 'tim-password';
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      formattedAddress: '123 Main St, Salem, VA',
+      addressComponents: STREET_COMPONENTS,
+    })));
+
+    const transporter = nodemailer.createTransport({ jsonTransport: true });
+    const sendMailSpy = vi.spyOn(transporter, 'sendMail');
+    const controller = new InquiryController({ transporter });
+    const res = mockRes();
+    const future = new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
+
+    await controller.handleInquiry({
+      headers: { origin },
+      body: {
+        form,
+        artist,
+        service: 'software-ai',
+        website: '',
+        formLoadedAt: Date.now() - 10_000,
+        name: 'Booking Client',
+        email: 'booker@example.com',
+        phone: '555-123-4567',
+        eventDate: future,
+        eventType: 'wedding',
+        venuePlaceId: 'place-id',
+        message: 'Looking to book live music for our wedding.',
+      },
+    } as unknown as Request, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(sendMailSpy).toHaveBeenCalledTimes(1);
+    const mailResult = await sendMailSpy.mock.results[0]?.value as { message: string };
+    const sent = JSON.parse(mailResult.message) as {
+      from: { address: string };
+      to: { address: string }[];
+      text: string;
+      html: string;
+    };
+    expect(sent.from.address).toBe(artist === 'tim' ? 'tim-sender@example.com' : 'josh@example.com');
+    expect(sent.to.map((addr) => addr.address)).toEqual([artist === 'tim' ? 'tim@example.com' : 'joshua.v.sherman@gmail.com']);
+    expect(sent.text).not.toContain('Service:');
+    expect(sent.html).not.toContain('>Service</td>');
+    expect(sent.text).toContain(`Event Date: ${future}`);
+    expect(sent.text).toContain('Event Type: wedding');
+    expect(sent.text).toContain('Venue Address: 123 Main St, Salem, VA');
+    expect(sent.text).toContain('Message: Looking to book live music for our wedding.');
+  });
+
+  it('returns a generic 502 when the mail transport rejects', async () => {
+    const transporter = {
+      sendMail: vi.fn().mockRejectedValue(Object.assign(new Error('smtp down'), { code: 'ECONNREFUSED' })),
+    } as unknown as Transporter;
+    const controller = new InquiryController({ transporter });
+    const res = mockRes();
+
+    await controller.handleInquiry({
+      headers: { origin: 'https://web-jam.com' },
+      body: {
+        form: 'webjam-homepage',
+        website: '',
+        formLoadedAt: Date.now() - 10_000,
+        service: 'software-ai',
+        email: 'alex@example.com',
+      },
+    } as unknown as Request, res);
+
+    expect(res.statusCode).toBe(502);
+    expect(res.body).toEqual({
+      message: 'email provider error',
     });
   });
 });

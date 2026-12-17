@@ -1,10 +1,10 @@
+import { MailDeliveryError } from './mail-failure.js';
 import nodemailer, { Transporter } from 'nodemailer';
-import Debug from 'debug';
+import { reportFailure } from './private-errors.js';
 
 // Shared Gmail mailer, reused across promotion channels (subscriber confirm /
 // unsubscribe now; gig blasts next). Mirrors the InquiryController transport so
 // both rely on the same GMAIL_USER / GMAIL_APP_PASSWORD credentials.
-const debug = Debug('web-jam-back:mailer');
 
 let transporter: Transporter | null = null;
 
@@ -41,6 +41,7 @@ export interface MailInput {
   subject: string;
   html: string;
   text?: string;
+  headers?: Record<'List-Unsubscribe' | 'List-Unsubscribe-Post', string>;
   // CC recipients — gig pitches CC Josh + Maria so they see every send.
   cc?: string | string[];
   attachments?: MailAttachment[];
@@ -102,11 +103,12 @@ export async function sendMail(input: MailInput): Promise<{ messageId: string }>
         text: input.text || htmlToText(input.html),
         html: input.html,
         attachments: input.attachments,
+        headers: input.headers,
       });
       return { messageId: info.messageId };
     } catch (err) {
-      debug('email send failed: %o', err);
-      throw err;
+      reportFailure('mail', 'delivery');
+      throw new MailDeliveryError(err);
     }
   }
   return { messageId: 'test-message-id' };
