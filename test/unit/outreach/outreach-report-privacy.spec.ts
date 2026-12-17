@@ -150,12 +150,16 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
       expect(cleanReportHtml(html)).toEqual({ status: 'clean', html });
     });
 
-    it('accepts the status label of a run whose emails were already sent', () => {
-      const html = legacy.replaceAll('badge-eligible">New<', 'badge-eligible">Eligible (Dispatched)<');
-      expect(html).not.toBe(legacy);
+    it.each([
+      ['a run whose emails were already sent', 'Eligible (Dispatched)'],
+      ['a hold date mistyped with a five-digit year', 'Don&#39;t contact until 1 Jul 20277 (resumeBooking)'],
+      ['a pitch saved with a retired status', 'declined'],
+    ])('accepts the status label of %s, but not with a note after it', (_what, text) => {
+      const withLabel = (words: string) => legacy.replaceAll('badge-eligible">New<', () => `badge-eligible">${words}<`);
+      const html = withLabel(text);
+      expect(html).toContain(text);
       expect(cleanReportHtml(html)).toEqual({ status: 'clean', html });
-      const withNote = html.replace('Eligible (Dispatched)', 'Eligible (Dispatched) PRIVATE-A');
-      expect(cleanReportHtml(withNote)).toEqual(refusal('unknown-text'));
+      expect(cleanReportHtml(withLabel(`${text} PRIVATE-A`))).toEqual(refusal('unknown-text'));
     });
 
     it('refuses a newer page that has lost its data block', () => {
