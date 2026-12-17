@@ -13,6 +13,9 @@
 //   instead of inferring sole ownership from account membership.
 // - Source integrity: missing, empty, or unrecognized sources produce a clear refusal,
 //   with zero writes; baseline seeds must not masquerade as captured sources.
+// - Other artists' catalogs: the default source files are Josh's own, so any other
+//   --owner-artist must name all three source files, and every song needs a supplied
+//   performance credit. Nothing of the duo's is filled in for another site.
 // - Multi-source enrichment: matching recordings merge missing identifiers/URLs and
 //   detect conflicting identifiers rather than silently discarding later sources.
 // - Repeat imports: recordings keep their id, credits, agreements and evidence. A source
@@ -36,6 +39,10 @@ import {
 import { withRecordingIds } from '../model/song/recording-ids.js';
 
 type Doc = Record<string, unknown>;
+
+// Performance credit for the default catalog's BMI works that no release or archive
+// entry credits (songs not recorded yet). Never used for another artist's catalog.
+const DEFAULT_CATALOG_CREDIT = 'Josh Sherman';
 
 export interface CatalogStore {
   find(filter: Doc): { toArray(): Promise<Doc[]> };
@@ -306,8 +313,8 @@ export function validateCdBabyReleases(releases: unknown, filePath: string): CdB
     if (
       !rel.release
       || typeof rel.release !== 'string'
-      || !rel.artist
       || typeof rel.artist !== 'string'
+      || !rel.artist.trim()
       || !Array.isArray(rel.tracks)
       || rel.tracks.length === 0
     ) {
@@ -331,8 +338,8 @@ export function validateArchiveSongs(songs: unknown, filePath: string): ArchiveS
     if (
       !song.title
       || typeof song.title !== 'string'
-      || !song.artist
       || typeof song.artist !== 'string'
+      || !song.artist.trim()
       || !song.category
       || !validCategories.has(song.category)
     ) {
@@ -491,7 +498,7 @@ export interface LoadSourcesOptions {
 
 function mergeCdBabyTrack(catalogMap: Map<string, SongCatalogDoc>, track: CdBabyRelease['tracks'][0], release: CdBabyRelease) {
   const key = normalizeTitle(track.title);
-  const performer = track.artist || release.artist;
+  const performer = track.artist?.trim() || release.artist;
   const recording: SongRecording = {
     release: release.release,
     artist: performer,
@@ -501,6 +508,7 @@ function mergeCdBabyTrack(catalogMap: Map<string, SongCatalogDoc>, track: CdBaby
 
   const existing = catalogMap.get(key);
   if (existing) {
+    existing.artist ||= performer;
     const match = findRecordingMatch(existing.recordings, recording, existing.title);
     if (match) {
       const { conflict } = enrichRecording(match, recording);
@@ -523,6 +531,7 @@ function mergeCdBabyTrack(catalogMap: Map<string, SongCatalogDoc>, track: CdBaby
 
 function backfillExistingSong(existing: SongCatalogDoc, song: ArchiveSongRecord, recording?: SongRecording) {
   existing.category = song.category;
+  existing.artist ||= song.artist;
   if (song.url) existing.url ||= song.url;
   if (song.album) existing.album ||= song.album;
   if (song.year) existing.year ||= song.year;
@@ -593,6 +602,19 @@ function validateCatalogOwners(catalog: SongCatalogDoc[], targetOwner: string): 
   }
 }
 
+// BMI lists writers, not performers, so its works start without a performance credit
+// and take the one the releases or the archive supply.
+function creditPerformers(songs: SongCatalogDoc[], targetOwner: string): SongCatalogDoc[] {
+  const uncredited = songs.filter((song) => !song.artist);
+  if (uncredited.length > 0 && targetOwner !== DEFAULT_ARTIST) {
+    throw new Error(
+      `Refusing to run: no performance credit for ${uncredited.map((song) => `"${song.title}"`).join(', ')} `
+      + `in the "${targetOwner}" catalog. Name the performer in the CD Baby releases or music archive file.`,
+    );
+  }
+  return songs.map((song) => ({ ...song, artist: song.artist || DEFAULT_CATALOG_CREDIT, ownerArtist: targetOwner }));
+}
+
 export function assembleCatalog(sources: LoadSourcesOptions, ownerArtist?: string): SongCatalogDoc[] {
   const targetOwner = resolveTargetOwner(ownerArtist);
   const catalogMap = new Map<string, SongCatalogDoc>();
@@ -601,7 +623,7 @@ export function assembleCatalog(sources: LoadSourcesOptions, ownerArtist?: strin
     for (const work of sources.bmiWorks) {
       catalogMap.set(normalizeTitle(work.title), {
         title: work.title,
-        artist: 'Josh Sherman',
+        artist: '',
         category: 'original',
         writers: [...work.writers],
         bmiWorkNumber: work.bmiWorkNumber,
@@ -624,7 +646,7 @@ export function assembleCatalog(sources: LoadSourcesOptions, ownerArtist?: strin
     }
   }
 
-  return Array.from(catalogMap.values(), (song) => ({ ...song, ownerArtist: targetOwner }));
+  return creditPerformers(Array.from(catalogMap.values()), targetOwner);
 }
 
 export function parseMongoUri(uri: string): { hosts: string[]; dbName: string } | null {
@@ -951,7 +973,24 @@ function readRequiredSourceFile(filePath: string, label: string): string {
   return content;
 }
 
+// The default paths, and the environment settings that replace them, describe the
+// default artist's catalog. Filling even one of them in for another artist would
+// file the duo's songs under that artist, so each file has to be named.
+function requireNamedSources(opts: CliOptions): void {
+  const targetOwner = resolveTargetOwner(opts.ownerArtist);
+  if (targetOwner === DEFAULT_ARTIST) return;
+  const missing = [
+    ['--bmi-file', opts.bmiFile],
+    ['--cdbaby-file', opts.cdBabyFile],
+    ['--archive-file', opts.archiveFile],
+  ].filter(([, file]) => !file).map(([flag]) => flag);
+  if (missing.length > 0) {
+    throw new Error(`Refusing to run: importing for "${targetOwner}" needs its own source files. Missing ${missing.join(', ')}.`);
+  }
+}
+
 export function resolveSources(opts: CliOptions): LoadSourcesOptions {
+  requireNamedSources(opts);
   const defaultBmiPath = '/home/joshua/Dropbox/web-jam-llms/songwriting/account-look-up/bmi-works-2026-11-04.md';
   const bmiPath = opts.bmiFile || process.env.BMI_WORKS_FILE || defaultBmiPath;
   const bmiContent = readRequiredSourceFile(bmiPath, 'BMI works');
