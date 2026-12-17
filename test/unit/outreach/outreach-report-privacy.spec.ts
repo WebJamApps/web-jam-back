@@ -129,6 +129,11 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
       });
     });
 
+    it('keeps a search location saved with the older isMetro field', () => {
+      const location = { raw: 'all', isMetro: false };
+      expect(runData(cleanedHtml(withData((run) => { run.location = location; }))).location).toEqual(location);
+    });
+
     it('encodes `<`, so no kept value can end the data block', () => {
       const html = withDataText(encodeLessThan(dataText(withData((run) => {
         run.pitches[0].customIntro = '</script><b>Hi</b>';
@@ -143,6 +148,14 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
     it.each(['table-only-without-pay', 'table-only-with-pay'])('accepts the known %s layout unchanged', (layout) => {
       const html = readPage(layout);
       expect(cleanReportHtml(html)).toEqual({ status: 'clean', html });
+    });
+
+    it('accepts the status label of a run whose emails were already sent', () => {
+      const html = legacy.replaceAll('badge-eligible">New<', 'badge-eligible">Eligible (Dispatched)<');
+      expect(html).not.toBe(legacy);
+      expect(cleanReportHtml(html)).toEqual({ status: 'clean', html });
+      const withNote = html.replace('Eligible (Dispatched)', 'Eligible (Dispatched) PRIVATE-A');
+      expect(cleanReportHtml(withNote)).toEqual(refusal('unknown-text'));
     });
 
     it('refuses a newer page that has lost its data block', () => {

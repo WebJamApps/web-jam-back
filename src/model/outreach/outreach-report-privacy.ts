@@ -39,7 +39,7 @@ function refuse(problem: ReportProblem): never {
 
 const LABEL_DATE = /\d{4}-\d{2}-\d{2}(?:T[\d:.]+Z)?|(?:\d{1,2} )?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?: \d{1,2}\b)?(?:,? \d{4})?/g;
 const LABEL_WORDS = [
-  /Eligible \(60\+ days\)|spacing off \(gigInterval=0\)|(?:clear|Sending) — nearest gig ~[\d.]+ mo away|no gigs yet/gi,
+  /Eligible \((?:60\+ days|Dispatched)\)|spacing off \(gigInterval=0\)|(?:clear|Sending) — nearest gig ~[\d.]+ mo away|no gigs yet/gi,
   /Don(?:'|&#0?39;)t contact until|Calendar full through|\((?:resumeBooking|bookedThrough)\)/gi,
   /Seasonal Hold|Contact Hold: Until|Booked Through|Gig Spacing(?:: +Show| Show)?|Direct Chat Active|Cooldown Active(?:: (?:Sent|Replied))?/gi,
   /No Booking Email|Out of State|Outside Target Area|Outreach turned off on venue record|Next gig/gi,
@@ -164,7 +164,7 @@ const runData = record({
     ...all('requested sent timestamp'), candidateIds: list(venueRef), skippedVenueIds: list(venueRef),
   })),
   weekend,
-  location: record(all('raw city state zip metroSlug cities includeSurrounding surroundingCities allLocations')),
+  location: record(all('raw city state zip metroSlug isMetro cities includeSurrounding surroundingCities allLocations')),
   shownDrafts: list(record(all('venueId fingerprint'))),
   draftReview: record({
     ...all('batchId venueApprovalRevision targetWeekend targetDates bookingPeriod'),

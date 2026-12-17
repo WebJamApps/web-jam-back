@@ -5222,7 +5222,7 @@
         ],
         "operationId": "saveOutreachReport",
         "summary": "Save or replace a run report",
-        "description": "One report per weekend key; saving the same key again replaces it. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "One report per weekend key; saving the same key again replaces it. A page that holds private venue notes, or that cannot be checked for them, is refused and the stored report stays as it was. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -5264,7 +5264,7 @@
             }
           },
           "400": {
-            "description": "\"weekend is required\", \"htmlContent is required\" or \"publishToken must be a string\".",
+            "description": "\"weekend is required\", \"htmlContent is required\", \"publishToken must be a string\", \"htmlContent holds private venue notes\" or \"htmlContent cannot be checked for private venue notes\" with a code in parentheses that names the problem. No message quotes the page.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5303,7 +5303,7 @@
         ],
         "operationId": "getOutreachReport",
         "summary": "Read a run report page",
-        "description": "Public. Serves the stored HTML, cacheable for 300 seconds, when the request has no v parameter or v equals the stored publishToken.",
+        "description": "Public. Serves the stored HTML without private venue notes, cacheable for 300 seconds, when the request has no v parameter or v equals the stored publishToken. A missing report and the v parameter are checked first.",
         "security": [],
         "responses": {
           "200": {
@@ -5348,6 +5348,16 @@
           },
           "500": {
             "$ref": "#/components/responses/ServerError"
+          },
+          "503": {
+            "description": "\"This outreach report is temporarily unavailable\": the stored page cannot be checked for private venue notes. Sent with Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
           }
         },
         "parameters": [

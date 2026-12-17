@@ -1,4 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import fs from 'node:fs';
+import path from 'node:path';
 import mongoose from 'mongoose';
 
 const { default: controller, TABLE_SORT_JS } = await import('#src/model/outreach/outreach-controller.js');
@@ -7,6 +9,13 @@ const { default: reportModel } = await import('#src/model/outreach/outreach-repo
 
 const c = controller as any;
 const oid = () => new mongoose.Types.ObjectId().toString();
+
+// A page the report writer rendered from fictional records with no private notes. Any other HTML is
+// refused (web-jam-back#1314); outreach-report-router.spec.ts covers what is refused and cleaned.
+const SAFE_PAGE = fs.readFileSync(
+  path.resolve(import.meta.dirname, '../../fixtures/outreach-reports/table-only-with-pay.html'),
+  'utf8',
+);
 
 describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
   let status = 0;
@@ -111,7 +120,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
         body: {
           weekend: '2026-10-16-to-2026-10-18',
           title: 'October 16-18 Weekend Run',
-          htmlContent: '<html><body>Report Content</body></html>',
+          htmlContent: SAFE_PAGE,
           candidatesCount: 15,
           dispatchedCount: 10,
           metadata: { metro: 'salem-roanoke' },
@@ -123,7 +132,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
       expect(payload._id).toBe(reportId);
       expect(payload.weekend).toBe('2026-10-16-to-2026-10-18');
       expect(payload.title).toBe('October 16-18 Weekend Run');
-      expect(payload.htmlContent).toBe('<html><body>Report Content</body></html>');
+      expect(payload.htmlContent).toBe(SAFE_PAGE);
       expect(payload.candidatesCount).toBe(15);
       expect(payload.dispatchedCount).toBe(10);
       expect((reportModel as any).create).toHaveBeenCalledWith(expect.objectContaining({
@@ -142,7 +151,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
         user: oid(),
         body: {
           weekend: '2026-10-16-to-2026-10-18',
-          htmlContent: '<html><body>Report Content</body></html>',
+          htmlContent: SAFE_PAGE,
         },
       };
 
@@ -164,7 +173,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
         body: {
           weekend: '2026-10-16-to-2026-10-18',
           title: 'Updated Title',
-          htmlContent: '<html><body>Updated Body</body></html>',
+          htmlContent: SAFE_PAGE,
         },
       };
 
@@ -186,7 +195,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
         user: oid(),
         body: {
           weekend: '2026-10-16-to-2026-10-18',
-          htmlContent: '<p>Report</p>',
+          htmlContent: SAFE_PAGE,
         },
       };
 
@@ -220,10 +229,9 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
     });
 
     it('serves HTML report with Content-Type: text/html and 200 status', async () => {
-      const html = '<!DOCTYPE html><html><body><h1>Gig Outreach Review</h1></body></html>';
       (reportModel as any).findOne = vi.fn(() => Promise.resolve({
         weekend: '2026-10-16-to-2026-10-18',
-        htmlContent: html,
+        htmlContent: SAFE_PAGE,
       }));
 
       const req: any = { params: { weekend: '2026-10-16-to-2026-10-18' } };
@@ -231,7 +239,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
       expect(status).toBe(200);
       expect(headers['Content-Type']).toBe('text/html; charset=utf-8');
       expect(headers['Cache-Control']).toBe('public, max-age=300');
-      expect(rawBody).toBe(html);
+      expect(rawBody).toBe(SAFE_PAGE);
     });
 
     it('returns 500 when database throws on retrieval', async () => {
@@ -505,7 +513,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
   // Closed report publish-token case list, design "Publish-token check on report links" (D-113).
   describe('publish token on report links (D-113)', () => {
     const WEEKEND = '2027-04-02-to-2027-04-04';
-    const HTML = '<!DOCTYPE html><html><body><h1>Run tok-1</h1></body></html>';
+    const HTML = SAFE_PAGE;
 
     // The stored report as the controller reads it, and the request shapes it takes.
     interface StoredReport { _id?: string; weekend: string; htmlContent: string; publishToken?: string | null }
