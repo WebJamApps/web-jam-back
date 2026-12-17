@@ -148,6 +148,9 @@ interface ReconciledSubscription {
   // The live subscription the write trusted, or null when a refresh found it deleted or
   // off the membership price; then the write recorded no new paid period.
   subscription: StripeSubscription | null;
+  // The customer email Stripe returned during this reconciliation (from the refreshed
+  // customer when the write refreshed), never a caller's fallback; null when it holds none.
+  liveEmail: string | null;
 }
 
 interface ParsedAttemptToken {
@@ -733,10 +736,10 @@ export class MembershipService {
         message: 'An active or recoverable monthly membership already exists for your account. Use the portal to manage it.',
         manageUrl,
       };
-      // Status of the refreshed subscription each first-loop reconciliation trusted, or
-      // null when the refresh found it deleted or off the membership price. The customer
-      // loop reuses it only while its own listing agrees.
-      const refreshedStatusBySubId = new Map<string, MembershipStatus | null>();
+      // Refreshed status of each subscription the first loop decided not to block: still on
+      // the membership price, with the live Stripe customer holding the verified email. The
+      // customer loop reuses that decision only while its own listing agrees on the status.
+      const decidedStatusBySubId = new Map<string, MembershipStatus>();
       const localDocs = await this.model.find({ email: verifiedEmail }).lean().exec() as MusicMembershipRecord[];
       for (const localDoc of localDocs) {
         const looksBlocking = hasCurrentPaidMembership(localDoc, now) || isOverlappingSubscriptionStatus(localDoc.status);
@@ -758,11 +761,13 @@ export class MembershipService {
         // eslint-disable-next-line no-await-in-loop
         const reconciled = await this.reconcileSubscriptionRecord(liveSub, { now });
         const refreshedStatus = reconciled?.subscription ? normalizeMembershipStatus(reconciled.subscription.status) : null;
-        refreshedStatusBySubId.set(liveSub.id, refreshedStatus);
-        if (!refreshedStatus || !reconciled?.doc || normalizeEmail(reconciled.doc.email) !== verifiedEmail) {
+        // The stored email can be stale or a caller's fallback: block only on the email
+        // Stripe returned for the customer during this reconciliation.
+        if (!refreshedStatus || !reconciled?.doc || reconciled.liveEmail !== verifiedEmail) {
           continue;
         }
         if (blocksNewSignup(refreshedStatus, reconciled.doc, now)) return alreadyActive;
+        decidedStatusBySubId.set(liveSub.id, refreshedStatus);
       }
 
       const customers = await client.listCustomersByEmail(verifiedEmail);
@@ -776,13 +781,13 @@ export class MembershipService {
         for (const sub of subs) {
           if (!matchesMembershipPrice(extractSubscriptionPriceIds(sub), config.membershipPriceId)) continue;
           let refreshedStatus: MembershipStatus | null;
-          const firstLoopStatus = refreshedStatusBySubId.get(sub.id);
+          const firstLoopStatus = decidedStatusBySubId.get(sub.id);
           if (firstLoopStatus !== undefined && firstLoopStatus === normalizeMembershipStatus(sub.status)) {
-            // The first loop's refresh and this listing agree on price and status.
+            // The first loop's refresh and this listing agree on price and status, and that
+            // refresh already found it not blocking.
             refreshedStatus = firstLoopStatus;
-            if (isOverlappingSubscriptionStatus(refreshedStatus)) return alreadyActive;
           } else {
-            // Not yet reconciled, or the listing disagrees with the first loop's refresh
+            // Not decided by the first loop, or the listing disagrees with its refresh
             // (another status, or back on the membership price): refresh again and decide.
             // eslint-disable-next-line no-await-in-loop
             const reconciled = await this.reconcileSubscriptionRecord(sub, {
@@ -794,7 +799,7 @@ export class MembershipService {
             if (
               refreshedStatus
               && reconciled?.doc
-              && normalizeEmail(reconciled.doc.email) === verifiedEmail
+              && reconciled.liveEmail === verifiedEmail
               && blocksNewSignup(refreshedStatus, reconciled.doc, now)
             ) {
               return alreadyActive;
@@ -1402,9 +1407,8 @@ export class MembershipService {
         if (!isNotFoundStripeError(err)) throw err;
       }
     }
-    let authoritativeEmail = extractCustomerEmail(sub.customer)
-      ?? normalizeEmail(activeCustomer?.email)
-      ?? normalizeEmail(opts.fallbackEmail);
+    let liveEmail = extractCustomerEmail(sub.customer) ?? normalizeEmail(activeCustomer?.email);
+    let authoritativeEmail = liveEmail ?? normalizeEmail(opts.fallbackEmail);
 
     await this.ensureRecord(
       sub.id,
@@ -1499,9 +1503,9 @@ export class MembershipService {
             throw err;
           }
         }
-        authoritativeEmail = (activeSub ? extractCustomerEmail(activeSub.customer) : null)
-          ?? normalizeEmail(activeCustomer?.email)
-          ?? normalizeEmail(opts.fallbackEmail);
+        liveEmail = (activeSub ? extractCustomerEmail(activeSub.customer) : null)
+          ?? normalizeEmail(activeCustomer?.email);
+        authoritativeEmail = liveEmail ?? normalizeEmail(opts.fallbackEmail);
         snapshotVersion = currentVersion;
         snapshotCustomerEventCreated = docCustomerEventCreated;
       }
@@ -1596,7 +1600,7 @@ export class MembershipService {
       return { patch, result: 'reconciled' };
     });
 
-    return { doc: updated.doc, subscription: activeSub };
+    return { doc: updated.doc, subscription: activeSub, liveEmail };
   }
 
   async reconcileSubscription(

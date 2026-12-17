@@ -480,6 +480,8 @@ describe('Supporter monthly membership (database-backed)', () => {
       .toBe(h.stripe.checkoutCalls[h.stripe.checkoutCalls.length - 2].idempotencyKey);
 
     // 2. Checkout return alone grants NO paid period
+    // Stripe creates the customer when checkout completes; a 409 needs its live email.
+    h.stripe.customers.push({ id: 'cus_fixture_1', email: 'supporter@example.test' });
     const checkoutEvt: StripeEvent = {
       id: 'evt_checkout_1',
       type: 'checkout.session.completed',
@@ -605,6 +607,7 @@ describe('Supporter monthly membership (database-backed)', () => {
 
   it('blocks overlapping signup while a failed renewal is past_due, then restores active status on recovery', async () => {
     const h = makeTestHarness(new Date('2026-01-15T12:00:00.000Z'));
+    h.stripe.customers.push({ id: 'cus_fixture_1', email: 'supporter@example.test' });
     h.stripe.subscriptions.set('sub_fixture_1', makeSubscription({ id: 'sub_fixture_1', status: 'active' }));
     await h.postWebhook({
       id: 'evt_m1_paid',
@@ -2132,7 +2135,8 @@ describe('Supporter monthly membership (database-backed)', () => {
       isCurrentMember: false,
     });
 
-    // 2. Stale local email match whose live Stripe subscription has a DIFFERENT price OR moved to a DIFFERENT email must NOT block signup!
+    // 2. Stale local email match whose live Stripe subscription has a DIFFERENT price, moved to a DIFFERENT email,
+    //    or whose live customer holds NO email must NOT block signup!
     await musicMembershipModel.create({
       stripeSubscriptionId: 'sub_diff_price',
       stripeCustomerId: 'cus_diff_price',
@@ -2159,6 +2163,20 @@ describe('Supporter monthly membership (database-backed)', () => {
     h.stripe.subscriptions.set('sub_moved_email', makeSubscription({
       id: 'sub_moved_email',
       customer: 'cus_moved_email',
+      status: 'active',
+    }));
+
+    await musicMembershipModel.create({
+      stripeSubscriptionId: 'sub_no_email',
+      stripeCustomerId: 'cus_no_email',
+      email: 'supporter@example.test',
+      priceId: PRICE_ID,
+      status: 'active',
+    });
+    h.stripe.customers.push({ id: 'cus_no_email', email: null, created: 70 });
+    h.stripe.subscriptions.set('sub_no_email', makeSubscription({
+      id: 'sub_no_email',
+      customer: 'cus_no_email',
       status: 'active',
     }));
 
@@ -2855,6 +2873,17 @@ describe('Supporter monthly membership (database-backed)', () => {
           return listCustomers(email);
         });
       }, 409],
+      // Back on the price, but the customer holds no email once listed: with no live email
+      // match, signup proceeds without reusing the customer.
+      ['back on the price with the email cleared', (h, subId, onPrice) => {
+        const listCustomers = h.stripe.listCustomersByEmail.bind(h.stripe);
+        vi.spyOn(h.stripe, 'listCustomersByEmail').mockImplementationOnce(async (email: string) => {
+          h.stripe.subscriptions.set(subId, onPrice);
+          const listed = await listCustomers(email);
+          h.stripe.customers = h.stripe.customers.map(c => (c.id === `cus_${subId}` ? { ...c, email: null } : c));
+          return listed;
+        });
+      }, 201],
     ];
     for (const [label, beforeCustomerLoop, expectedStatus] of cases) {
       const h = makeTestHarness();
