@@ -2,18 +2,20 @@
 // ("Cleaning stored reports" in the gig-outreach design, web-jam-back#1313).
 //
 // Reports are written by web-jam-tools `src/book-gig/html.ts`. A page is accepted only when every
-// element, attribute, text position and data field is one that writer has used. Anything else is
-// refused with a code that never quotes the page, so a layout this reader does not know is
-// reported instead of being guessed at. A page is never searched for note-like words: an email, a
-// reply suggestion or an approval keeps its own text.
+// element, attribute, text position and data field is one that writer has used, each section is one
+// it shows under that heading, the sections come in one of its orders, and the page has every part
+// its pages have (web-jam-back#1314). Anything else is refused with a code that never quotes the
+// page, so a layout this reader does not know is reported instead of being guessed at. A page is
+// never searched for note-like words: an email, a reply suggestion or an approval keeps its own text.
 //
-// When the writer's page changes, add what is new to the tables below, and add a page it renders
-// to test/fixtures/outreach-reports.
+// When the writer's page changes, add what is new to the tables below (headings, sections, section
+// orders, figure labels, hero tags, tables and markup), and add a page it renders to
+// test/fixtures/outreach-reports.
 import { createHash } from 'node:crypto';
 
 export type ReportProblem =
   | 'unknown-markup' | 'unknown-text' | 'unknown-table' | 'truncated-page'
-  | 'missing-data' | 'duplicate-data' | 'invalid-data' | 'unknown-data';
+  | 'unknown-layout' | 'missing-data' | 'duplicate-data' | 'invalid-data' | 'unknown-data';
 
 export type ReportReading =
   | { status: 'clean' | 'cleaned'; html: string }
@@ -37,14 +39,14 @@ function refuse(problem: ReportProblem): never {
 // Status labels. The writer builds these from dates and fixed words, never from a note, so a
 // label with anything left over once those are taken out may be a note excerpt.
 
-const LABEL_DATE = /\d{4}-\d{2}-\d{2}(?:T[\d:.]+Z)?|(?:\d{1,2} )?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?: \d{1,2}\b)?(?:,? \d{4})?/g;
+const LABEL_DATE = /\d{4}-\d{2}-\d{2}(?:T[\d:.]+Z)?|(?:\d{1,2} )?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?: \d{1,2}\b)?(?:,? \d{4,6})?/g;
 const LABEL_WORDS = [
-  /Eligible \(60\+ days\)|spacing off \(gigInterval=0\)|(?:clear|Sending) — nearest gig ~[\d.]+ mo away|no gigs yet/gi,
+  /Eligible \((?:60\+ days|Dispatched)\)|spacing off \(gigInterval=0\)|(?:clear|Sending) — nearest gig ~[\d.]+ mo away|no gigs yet/gi,
   /Don(?:'|&#0?39;)t contact until|Calendar full through|\((?:resumeBooking|bookedThrough)\)/gi,
   /Seasonal Hold|Contact Hold: Until|Booked Through|Gig Spacing(?:: +Show| Show)?|Direct Chat Active|Cooldown Active(?:: (?:Sent|Replied))?/gi,
   /No Booking Email|Out of State|Outside Target Area|Outreach turned off on venue record|Next gig/gi,
   /Returning · Last|Pitched|no reply recorded|not-interested|no-response|target-filled/gi,
-  /\b(?:New|Last|Sending|clear|sent|replied|interested|booked|bounced)\b/gi,
+  /\b(?:New|Last|Sending|clear|sent|replied|interested|booked|bounced|declined|draft|rejected)\b/gi,
 ];
 
 function isStatusLabel(text: string): boolean {
@@ -164,7 +166,7 @@ const runData = record({
     ...all('requested sent timestamp'), candidateIds: list(venueRef), skippedVenueIds: list(venueRef),
   })),
   weekend,
-  location: record(all('raw city state zip metroSlug cities includeSurrounding surroundingCities allLocations')),
+  location: record(all('raw city state zip metroSlug isMetro cities includeSurrounding surroundingCities allLocations')),
   shownDrafts: list(record(all('venueId fingerprint'))),
   draftReview: record({
     ...all('batchId venueApprovalRevision targetWeekend targetDates bookingPeriod'),
@@ -242,21 +244,104 @@ const VOID_ELEMENTS = new Set(['meta', 'br']);
 const REPEATED = new Set([
   'meta', 'div.stat-item', 'section.section-block', 'section.pitch-card', 'p', 'tr', 'th', 'td', 'div',
 ]);
+// Parts that arrived with the data block or after it, so a page holding one has lost its block. The
+// linked sort script is not one: a stored page without the block links it, and it holds no text.
+const DATA_ERA = new Set(['p.section-note', 'iframe.pitch-body-frame', 'pre.pitch-body-raw', 'script#draft-text']);
+
+// What an element must hold, in order: each name once, however often it repeats. Every page the
+// writer has rendered has these parts, so a page without one of them is not its page.
+const SHAPES = new Map(Object.entries({
+  html: /^head body$/,
+  head: /^meta title style$/,
+  body: /^div\.container(?: script#run-data)?(?: script#sort-link)?(?: script#sort)?$/,
+  'div.container': /^header\.hero main footer$/,
+  'header.hero': /^div\.hero-tag h1 div\.hero-grid$/,
+  'div.stat-item': /^span\.stat-label span\.stat-val$/,
+  main: /^section\.section-block$/,
+  'div.table-wrap': /^table\.candidate-table$/,
+  'table.candidate-table': /^thead tbody$/,
+  thead: /^tr$/,
+  tbody: /^tr$/,
+  'section.pitch-card': /^header\.pitch-header div\.pitch-subject(?: div\.pitch-body-wrap| div\.suggestion-box)?$/,
+}));
+
+// The tables the writer has shown. None has ever had a column for venue notes.
+const CANDIDATE_TABLES = [
+  '#|Venue Name|Location|Booking Contact|Spacing Status',
+  '#|Venue Name|Location|Contact Person|Phone|Booking Email|Spacing Status',
+  '#|Venue Name|Location|Contact Person|Phone|Booking Email|Pay|Spacing Status',
+];
+const CAMPAIGN_TABLE = '#|Venue Name|Location|Status|Sent Date|Last Response Snippet';
+const SKIPPED_TABLE = '#|Venue Name|Reason Skipped';
+
+// The sections the writer has shown, by heading: what each holds directly, in order, every element
+// anywhere inside it, and the tables it may show. Headings are escaped: two carry an invisible
+// variation selector (U+FE0F), and the excluded venues' heading has none.
+interface Section { name: string; children: RegExp; holds: Set<string>; tables: Set<string> }
+const TABLE_PARTS = 'div.table-wrap table.candidate-table thead tbody tr th td td.num-col td.venue-name strong';
+const CARD_PARTS = 'div.pitch-list section.pitch-card header.pitch-header div.pitch-title-wrap span.pitch-num h3.pitch-venue '
+  + 'div.pitch-meta div.pitch-subject strong';
+const sectionRule = (name: string, children: RegExp, holds: string, tables: string[] = []): Section => ({
+  name, children, holds: new Set(`h2.section-title ${holds}`.split(' ')), tables: new Set(tables),
+});
+const SECTIONS = new Map<string, Section>([
+  ['\u{1F4CA} Eligible Candidates', sectionRule('eligible', /^h2\.section-title(?: p\.section-note)? div\.table-wrap$/,
+    `p.section-note code ${TABLE_PARTS} a.email-link span.badge br`, CANDIDATE_TABLES)],
+  ['\u{26D4} Excluded / On-Hold Venues', sectionRule('excluded', /^h2\.section-title div\.table-wrap$/,
+    `${TABLE_PARTS} a.email-link span.badge br`, CANDIDATE_TABLES.slice(2))],
+  ['\u{26A0}\u{FE0F} Pending Reply Reviews & AI Suggestions', sectionRule('pending', /^h2\.section-title div\.pitch-list$/,
+    `${CARD_PARTS} span.badge span.meta-date blockquote.reply-quote div.suggestion-box div span.suggestion-action`)],
+  ['\u{1F4EC} Live Outreach Campaigns & Status', sectionRule('campaigns', /^h2\.section-title div\.table-wrap$/,
+    `${TABLE_PARTS} td.snippet-cell span.badge`, [CAMPAIGN_TABLE])],
+  ['\u{1F680} Batch Outreach Dispatch Results', sectionRule('batch', /^h2\.section-title div\.dispatch-banner(?: h3 div\.table-wrap)?$/,
+    `div.dispatch-banner p h3 ${TABLE_PARTS}`, [SKIPPED_TABLE])],
+  ['\u{2709}\u{FE0F} Personalized Pitches', sectionRule('pitches', /^h2\.section-title(?: p\.section-note)? div\.pitch-list$/,
+    `p.section-note code ${CARD_PARTS} p span.meta-contact span.meta-phone a.meta-email span.to-label span.meta-secondary span `
+    + 'div.pitch-body-wrap div.pitch-actions button.copy-btn iframe.pitch-body-frame pre.pitch-body pre.pitch-body-raw script#draft-text')],
+]);
+// The orders the writer has put its sections in. It moved the candidates to the top after the data
+// block arrived, so a page without the block has the first order.
+const SECTION_ORDERS = ['pending campaigns batch eligible pitches', 'eligible excluded pending campaigns batch pitches']
+  .map((order) => order.split(' '));
+const isInOrder = (names: string[], order: string[]): boolean => names
+  .every((name, i) => order.indexOf(name) > (i === 0 ? -1 : order.indexOf(names[i - 1])));
+// What a section held: its own children, every element inside it, and its tables.
+type SectionContents = { tables: Set<string>; holds: Set<string> };
+const isWritersSection = (section: Section | undefined, children: Set<string>, inside: SectionContents): section is Section => (
+  section !== undefined && section.children.test([...children].join(' '))
+  && [...inside.holds].every((name) => section.holds.has(name)) && [...inside.tables].every((table) => section.tables.has(table)));
 
 const FIXED_PARAGRAPH = new RegExp([
   String.raw`^No pitches drafted\.$`,
   String.raw`^\d+ of \d+ venue pitch emails sent\.$`,
   String.raw`^Touch points logged on venue timelines and active campaigns created in MongoDB\.$`,
 ].join('|'));
-// A position the writer fills with a public value or one of its own headings.
+// A position the writer fills with a public value.
 const ANY = /^/;
+// A position the writer fills with one of its own fixed texts, compared whole.
+const exactly = (texts: Iterable<string>) => {
+  const known = new Set(texts);
+  return { test: (text: string): boolean => known.has(text) };
+};
+// The writer's hero tags. Escaped, because the Gate 2 tag carries an invisible variation selector (U+FE0F).
+const HERO_TAGS = [
+  '\u{1F3B5} Target Outreach Discovery', '\u{1F680} Batch Outreach Dispatch', '\u{1F4EC} Outreach Response & Reply Tracking',
+  '\u{1F4CB} Gate 1 Candidate Review', '\u{2709}\u{FE0F} Gate 2 Draft Copy Review',
+];
+// The labels of the figures in the page's header, in each order the writer has shown them.
+const STAT_LABELS = new Set([
+  'Target Location|Candidates|Pitches Ready|Generated',
+  'Target Location|Batch Sent|Skipped|Dispatched',
+  'Active Campaigns|Replies Matched|Pending Action|Last Checked',
+  'Active Campaigns|Pending Action|Last Checked',
+]);
 const TEXT = new Map(Object.entries({
   title: /^book-gig Outreach: /,
-  'div.hero-tag': ANY,
+  'div.hero-tag': exactly(HERO_TAGS),
   h1: ANY,
-  'span.stat-label': ANY,
+  'span.stat-label': exactly([...STAT_LABELS].flatMap((labels) => labels.split('|'))),
   'span.stat-val': ANY,
-  'h2.section-title': ANY,
+  'h2.section-title': exactly(SECTIONS.keys()),
   h3: /^Skipped Venues \(\d+\)$/,
   'p.section-note': /^(?:Eligible list|Email drafts) ID:$/,
   code: /^(?:[\da-f]{12}|\/book-gig)$/,
@@ -273,7 +358,8 @@ const TEXT = new Map(Object.entries({
   'span.meta-contact strong': ANY,
   'span.meta-phone': /^Tel:$/,
   'span.meta-secondary': ANY,
-  'span.meta-date': /^Replied: [\w ,/]+$/,
+  // The reply's date as toLocaleDateString('en-US', { dateStyle: 'medium' }) writes it, or the writer's fallback.
+  'span.meta-date': /^Replied: (?:Recently|Invalid Date|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2}, \d{1,6})$/,
   'span.to-label': /^To:$/,
   span: ANY,
   'blockquote.reply-quote': ANY,
@@ -330,14 +416,7 @@ const ATTRIBUTES = new Map(Object.entries<Record<string, RegExp>>({
   'pre.pitch-body-raw': { id: /^pitch-body-\d{1,3}-plain$/, style: /^display: none;$/ },
 }).map(([name, attributes]) => [name, new Map(Object.entries(attributes))]));
 
-// The tables the writer has shown. None has ever had a column for venue notes.
-const TABLES = new Set([
-  '#|Venue Name|Location|Booking Contact|Spacing Status',
-  '#|Venue Name|Location|Contact Person|Phone|Booking Email|Spacing Status',
-  '#|Venue Name|Location|Contact Person|Phone|Booking Email|Pay|Spacing Status',
-  '#|Venue Name|Location|Status|Sent Date|Last Response Snippet',
-  '#|Venue Name|Reason Skipped',
-]);
+const TABLES = new Set([...CANDIDATE_TABLES, CAMPAIGN_TABLE, SKIPPED_TABLE]);
 const EMPTY_TABLE = /^No (?:venues found matching criteria|active outreach campaigns recorded)$/;
 
 // Each kind of script, by all of its attributes.
@@ -376,7 +455,20 @@ class ReportPage {
 
   private isMessageRow = false;
 
-  private hasVenueIds = false;
+  private needsData = false;
+
+  // The section being read: its heading, the tables it shows, every element inside it, and whether
+  // a table row named a venue rather than saying the table is empty.
+  private section: (SectionContents & { title: string; hasVenueRow: boolean }) | null = null;
+
+  private readonly sections: string[] = [];
+
+  // Whether the candidate table named a venue, and whether the drafts section showed a draft.
+  private listsVenues = false;
+
+  private hasDrafts = false;
+
+  private readonly statLabels: string[] = [];
 
   constructor(html: string) {
     this.html = html;
@@ -400,8 +492,9 @@ class ReportPage {
     }
     if (this.open.length > 1 || this.position === doctype.length) refuse('truncated-page');
     this.readText(this.html.slice(this.position).trim());
-    // Venue IDs and the data block arrived in the same version, so a page with only the first lost the second.
-    if (!this.data && this.hasVenueIds) refuse('missing-data');
+    // Venue IDs arrived with the data block, and the parts in DATA_ERA after it.
+    if (!this.data && this.needsData) refuse('missing-data');
+    this.checkOrder();
     return this;
   }
 
@@ -413,6 +506,8 @@ class ReportPage {
     if (this.parent === 'th') this.columns.push(text);
     if (!text) return;
     if (!this.isKnownText(text)) refuse('unknown-text');
+    if (this.parent === 'h2.section-title') this.section!.title = text;
+    if (this.parent === 'span.stat-label') this.statLabels.push(text);
     this.held.add('');
   }
 
@@ -455,7 +550,7 @@ class ReportPage {
     for (const [key, value] of attributes) {
       if (!(known?.get(key)?.test(value) ?? (key === 'class' && value === className))) refuse('unknown-markup');
     }
-    this.hasVenueIds ||= attributes.has('data-venue-id');
+    this.needsData ||= attributes.has('data-venue-id') || (name === 'section.section-block' && attributes.has('id'));
     return name;
   }
 
@@ -465,6 +560,14 @@ class ReportPage {
       || (this.parent === 'td' && tag === 'a' && this.held.size > 0);
     if (isMisplaced) refuse(tag === 'table' ? 'unknown-table' : 'unknown-markup');
     this.held.add(name);
+    this.track(name);
+  }
+
+  // Notes parts that came with or after the data block, and what the open section holds.
+  private track(name: string): void {
+    this.needsData ||= DATA_ERA.has(name);
+    if (name === 'section.section-block') this.section = { title: '', tables: new Set(), holds: new Set(), hasVenueRow: false };
+    else this.section?.holds.add(name);
   }
 
   private trackTable(tag: string, isMessage: boolean): void {
@@ -475,14 +578,44 @@ class ReportPage {
   }
 
   private checkColumns(): void {
-    if (!TABLES.has(this.columns.join('|'))) refuse('unknown-table');
+    const table = this.columns.join('|');
+    if (!TABLES.has(table)) refuse('unknown-table');
+    this.section?.tables.add(table);
   }
 
   private close(tag: string): void {
-    const { name } = this.open.length > 1 ? this.open.pop()! : this.open[0];
+    const { name, held } = this.open.length > 1 ? this.open.pop()! : this.open[0];
     if (name.split(' ').at(-1)!.split('.')[0] !== tag) refuse('unknown-markup');
     if (tag === 'thead') this.checkColumns();
     if (name === 'tbody tr' && this.cells !== (this.isMessageRow ? 1 : this.columns.length)) refuse('unknown-table');
+    if (name === 'tbody tr' && !this.isMessageRow && this.section) this.section.hasVenueRow = true;
+    this.checkHeld(name, held);
+  }
+
+  // What a closed element held, against what the writer puts in it.
+  private checkHeld(name: string, held: Set<string>): void {
+    if (!(SHAPES.get(name)?.test([...held].join(' ')) ?? true)) refuse('unknown-layout');
+    if (name === 'div.hero-grid' && !STAT_LABELS.has(this.statLabels.join('|'))) refuse('unknown-layout');
+    if (name !== 'section.section-block') return;
+    const section = SECTIONS.get(this.section!.title);
+    if (!isWritersSection(section, held, this.section!)) refuse('unknown-layout');
+    this.sections.push(section.name);
+    if (section.name === 'eligible') this.listsVenues = this.section!.hasVenueRow;
+    if (section.name === 'pitches') this.hasDrafts = this.section!.holds.has('section.pitch-card');
+    this.section = null;
+  }
+
+  // A page without the data block is from before the candidates moved to the top. The writer shows
+  // reply reviews only beside the campaigns they belong to, and every page it wrote without the
+  // block has a candidate or campaign table. Without the block it drafted pitches only for venues
+  // it listed, so drafts come with a candidate table that names a venue.
+  private checkOrder(): void {
+    const orders = this.data ? SECTION_ORDERS : SECTION_ORDERS.slice(0, 1);
+    if (!orders.some((order) => isInOrder(this.sections, order))) refuse('unknown-layout');
+    if (this.sections.includes('pending') && !this.sections.includes('campaigns')) refuse('unknown-layout');
+    if (this.data) return;
+    if (!this.sections.some((name) => name === 'eligible' || name === 'campaigns')) refuse('unknown-layout');
+    if (this.hasDrafts && !this.listsVenues) refuse('unknown-layout');
   }
 
   // The text up to the element's end tag, as a browser finds it.
@@ -528,6 +661,9 @@ export function cleanReportHtml(html: string): ReportReading {
     return { status: 'cleaned', html: html.slice(0, data.start) + cleaned + html.slice(data.start + data.text.length) };
   } catch (e) {
     if (e instanceof UnreadableReport) return { status: 'unreadable', problem: e.problem };
+    // A tag with millions of attributes overflows the tag pattern's backtracking stack. The writer
+    // never wrote one, so that page is refused like any other markup it never wrote.
+    if (e instanceof RangeError) return { status: 'unreadable', problem: 'unknown-markup' };
     throw e;
   }
 }
