@@ -273,6 +273,36 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
       expect(cleanReportHtml(changed)).toEqual(refusal('unknown-markup'));
     });
 
+    const REPLY_DATE = '>Replied: Sep 13, 2026<';
+    const withReplyDate = (text: string) => legacy.replace(REPLY_DATE, () => `>${text}<`);
+
+    it.each([
+      ['a note in place of the date', 'Replied: Owner is rude, only call after 5pm, cash only'],
+      ['a note after the date', 'Replied: Sep 13, 2026, cash only'],
+    ])('refuses %s a reply was received', (_what, text) => {
+      expect(legacy).toContain(REPLY_DATE);
+      expect(cleanReportHtml(withReplyDate(text))).toEqual(refusal('unknown-text'));
+    });
+
+    it.each(['Replied: May 2, 2026', 'Replied: Recently', 'Replied: Invalid Date'])('accepts the reply date "%s"', (text) => {
+      const html = withReplyDate(text);
+      expect(html).toContain(`>${text}<`);
+      expect(cleanReportHtml(html)).toEqual({ status: 'clean', html });
+    });
+
+    // V8 gives up on a tag of 2^21 attributes (its regular expressions' 64 MiB backtracking stack)
+    // with a RangeError. Half as many again keeps the case clear of that limit, and the page under
+    // the 16 MiB that one database document can store.
+    it('refuses a stored tag too long to read', () => {
+      const html = legacy.replace('<main>', () => `<main${' a=""'.repeat(3 * 2 ** 20)}>`);
+      expect(Buffer.byteLength(html)).toBeLessThan(16 * 2 ** 20);
+      // The reader's tag pattern, to show that this page still overflows it.
+      const tag = /<(\/?)([a-z][a-z\d]*)((?: [a-z-]+="[^"]*")*)>/y;
+      tag.lastIndex = html.indexOf('<main');
+      expect(() => tag.exec(html)).toThrow(RangeError);
+      expect(cleanReportHtml(html)).toEqual(refusal('unknown-markup'));
+    });
+
     it('refuses a page cut off anywhere', () => {
       for (const page of [legacy, current]) {
         for (let end = 0; end < page.trimEnd().length; end += 37) {
@@ -344,6 +374,7 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
     const replyCard = /<section class="pitch-card pending-card"[\s\S]*?<\/section>/.exec(legacy)![0];
     const sortScript = /<script>[\s\S]*?<\/script>/.exec(legacy)![0];
     const legacyReplies = sectionsOf(legacy).parts.slice(0, 2);
+    const withDraftNote = (part: string) => swap(part, '<pre class="pitch-body" id="pitch-body-1">', '<pre class="pitch-body" id="pitch-body-1">PRIVATE-H ');
 
     const neverWritten: [string, ReportProblem, string][] = [
       ['an unknown section on the current page', 'unknown-text', venueNotes(safeCurrent)],
@@ -381,6 +412,10 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
         withSections(legacy, (p) => [p[0], bannerOnly(p[2]), p[4]])],
       ['reply reviews without their campaigns on a page with data', 'unknown-layout',
         withSections(safeCurrent, (p) => [p[0], legacyReplies[0], ...p.slice(1)])],
+      // Without the data block the writer drafted pitches only for venues its candidate table named.
+      ['drafts beside an empty candidate table on a legacy page', 'unknown-layout',
+        withSections(legacy, (p) => [onlyRow(p[3], messageRow(8, 'No venues found matching criteria')), withDraftNote(p[4])])],
+      ['drafts beside campaigns but no candidates on a legacy page', 'unknown-layout', withSections(legacy, (p) => [p[1], withDraftNote(p[4])])],
       ['a section note on a legacy page', 'missing-data', swap(legacy, `${PITCHES}</h2>`,
         `${PITCHES}</h2><p class="section-note">Email drafts ID: <code>0123456789ab</code></p>`)],
       ['the candidates table ID on a legacy page', 'missing-data', swap(legacy,
@@ -409,6 +444,10 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
       ['the dispatch figures', swap(legacy, HERO_GRID, figures(['Target Location', 'Batch Sent', 'Skipped', 'Dispatched']))],
       ['the default figures', swap(legacy, HERO_GRID, figures(['Target Location', 'Candidates', 'Pitches Ready', 'Generated']))],
       ['the first sort script on a page from before the pay column', swap(nopay, '</body>', `${sortScript}\n</body>`)],
+      // A stored page from a build off the writer's history: the 7-column table, no data block, and
+      // only the linked sort script, with no version.
+      ['the linked sort script alone on a page without data', swap(nopay, '</body>', '<script src="/outreach/table-sort.js"></script>\n</body>')],
+      ['drafts without candidates on a page with data', withSections(safeCurrent, (p) => [p[2]])],
       ['a heading on its own lines', swap(legacy, `>${ELIGIBLE}</h2>`, `>\n          ${ELIGIBLE}\n        </h2>`)],
       ['the excluded-venues layout', readPage('excluded-venues')],
       ['the empty-run layout', readPage('empty-run')],

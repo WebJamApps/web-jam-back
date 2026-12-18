@@ -244,8 +244,9 @@ const VOID_ELEMENTS = new Set(['meta', 'br']);
 const REPEATED = new Set([
   'meta', 'div.stat-item', 'section.section-block', 'section.pitch-card', 'p', 'tr', 'th', 'td', 'div',
 ]);
-// Parts that arrived with the data block or after it, so a page holding one has lost its block.
-const DATA_ERA = new Set(['p.section-note', 'iframe.pitch-body-frame', 'pre.pitch-body-raw', 'script#draft-text', 'script#sort-link']);
+// Parts that arrived with the data block or after it, so a page holding one has lost its block. The
+// linked sort script is not one: a stored page without the block links it, and it holds no text.
+const DATA_ERA = new Set(['p.section-note', 'iframe.pitch-body-frame', 'pre.pitch-body-raw', 'script#draft-text']);
 
 // What an element must hold, in order: each name once, however often it repeats. Every page the
 // writer has rendered has these parts, so a page without one of them is not its page.
@@ -357,7 +358,8 @@ const TEXT = new Map(Object.entries({
   'span.meta-contact strong': ANY,
   'span.meta-phone': /^Tel:$/,
   'span.meta-secondary': ANY,
-  'span.meta-date': /^Replied: [\w ,/]+$/,
+  // The reply's date as toLocaleDateString('en-US', { dateStyle: 'medium' }) writes it, or the writer's fallback.
+  'span.meta-date': /^Replied: (?:Recently|Invalid Date|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2}, \d{1,6})$/,
   'span.to-label': /^To:$/,
   span: ANY,
   'blockquote.reply-quote': ANY,
@@ -455,10 +457,16 @@ class ReportPage {
 
   private needsData = false;
 
-  // The section being read: its heading, the tables it shows and every element inside it.
-  private section: (SectionContents & { title: string }) | null = null;
+  // The section being read: its heading, the tables it shows, every element inside it, and whether
+  // a table row named a venue rather than saying the table is empty.
+  private section: (SectionContents & { title: string; hasVenueRow: boolean }) | null = null;
 
   private readonly sections: string[] = [];
+
+  // Whether the candidate table named a venue, and whether the drafts section showed a draft.
+  private listsVenues = false;
+
+  private hasDrafts = false;
 
   private readonly statLabels: string[] = [];
 
@@ -558,7 +566,7 @@ class ReportPage {
   // Notes parts that came with or after the data block, and what the open section holds.
   private track(name: string): void {
     this.needsData ||= DATA_ERA.has(name);
-    if (name === 'section.section-block') this.section = { title: '', tables: new Set(), holds: new Set() };
+    if (name === 'section.section-block') this.section = { title: '', tables: new Set(), holds: new Set(), hasVenueRow: false };
     else this.section?.holds.add(name);
   }
 
@@ -580,6 +588,7 @@ class ReportPage {
     if (name.split(' ').at(-1)!.split('.')[0] !== tag) refuse('unknown-markup');
     if (tag === 'thead') this.checkColumns();
     if (name === 'tbody tr' && this.cells !== (this.isMessageRow ? 1 : this.columns.length)) refuse('unknown-table');
+    if (name === 'tbody tr' && !this.isMessageRow && this.section) this.section.hasVenueRow = true;
     this.checkHeld(name, held);
   }
 
@@ -591,17 +600,22 @@ class ReportPage {
     const section = SECTIONS.get(this.section!.title);
     if (!isWritersSection(section, held, this.section!)) refuse('unknown-layout');
     this.sections.push(section.name);
+    if (section.name === 'eligible') this.listsVenues = this.section!.hasVenueRow;
+    if (section.name === 'pitches') this.hasDrafts = this.section!.holds.has('section.pitch-card');
     this.section = null;
   }
 
   // A page without the data block is from before the candidates moved to the top. The writer shows
   // reply reviews only beside the campaigns they belong to, and every page it wrote without the
-  // block has a candidate or campaign table.
+  // block has a candidate or campaign table. Without the block it drafted pitches only for venues
+  // it listed, so drafts come with a candidate table that names a venue.
   private checkOrder(): void {
     const orders = this.data ? SECTION_ORDERS : SECTION_ORDERS.slice(0, 1);
     if (!orders.some((order) => isInOrder(this.sections, order))) refuse('unknown-layout');
     if (this.sections.includes('pending') && !this.sections.includes('campaigns')) refuse('unknown-layout');
-    if (!this.data && !this.sections.some((name) => name === 'eligible' || name === 'campaigns')) refuse('unknown-layout');
+    if (this.data) return;
+    if (!this.sections.some((name) => name === 'eligible' || name === 'campaigns')) refuse('unknown-layout');
+    if (this.hasDrafts && !this.listsVenues) refuse('unknown-layout');
   }
 
   // The text up to the element's end tag, as a browser finds it.
@@ -647,6 +661,9 @@ export function cleanReportHtml(html: string): ReportReading {
     return { status: 'cleaned', html: html.slice(0, data.start) + cleaned + html.slice(data.start + data.text.length) };
   } catch (e) {
     if (e instanceof UnreadableReport) return { status: 'unreadable', problem: e.problem };
+    // A tag with millions of attributes overflows the tag pattern's backtracking stack. The writer
+    // never wrote one, so that page is refused like any other markup it never wrote.
+    if (e instanceof RangeError) return { status: 'unreadable', problem: 'unknown-markup' };
     throw e;
   }
 }

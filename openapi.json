@@ -5222,7 +5222,7 @@
         ],
         "operationId": "saveOutreachReport",
         "summary": "Save or replace a run report",
-        "description": "One report per weekend key; saving the same key again replaces it. A page that holds private venue notes, has a heading, section or layout the report writer never produced, or cannot otherwise be checked for notes, is refused and the stored report stays as it was. A page without the data block must show a candidate or campaign table. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "One report per weekend key; saving the same key again replaces it. A page that holds private venue notes, has a heading, section or layout the report writer never produced, or cannot otherwise be checked for notes, is refused and the stored report stays as it was. A page without the data block must show a candidate or campaign table, and its drafts need a candidate table that lists a venue. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []

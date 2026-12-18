@@ -23,13 +23,21 @@ const LEGACY_PAGE = readPage('table-only-with-pay');
 // A section the writer never shows, as the review added it.
 const withVenueNotes = (html: string): string => html.replace('</main>', () => '<section class="section-block"><h2 class="section-title">Venue notes PRIVATE-Z</h2></section></main>');
 const lastSection = (html: string): string => html.slice(html.lastIndexOf('<section class="section-block">'), html.indexOf('</main>'));
-// The legacy page cut to its Pending and Pitches sections, with a note in a draft.
-const pendingAndPitches = (html: string): string => {
+// The legacy page with its sections (0 pending, 1 campaigns, 2 batch, 3 eligible, 4 pitches) replaced by those `keep` returns.
+const withLegacySections = (html: string, keep: (parts: string[]) => string[]): string => {
   const starts = [...html.matchAll(/<section class="section-block"/g)].map(match => match.index);
   const main = html.indexOf('</main>');
-  const kept = [0, 4].map(i => html.slice(starts[i], starts[i + 1] ?? main)).join('');
-  return html.slice(0, starts[0]) + kept.replace('</pre>', () => ' PRIVATE-P</pre>') + html.slice(main);
+  const parts = starts.map((start, i) => html.slice(start, starts[i + 1] ?? main));
+  return html.slice(0, starts[0]) + keep(parts).join('') + html.slice(main);
 };
+const withDraftNote = (part: string, note: string): string => part.replace('</pre>', () => ` ${note}</pre>`);
+const NO_VENUES = '<tbody><tr><td colspan="8" style="text-align:center; color:var(--text-muted);">No venues found matching criteria</td></tr></tbody>';
+// The legacy page cut to its Pending and Pitches sections, with a note in a draft.
+const pendingAndPitches = (html: string): string => withLegacySections(html, parts => [parts[0], withDraftNote(parts[4], 'PRIVATE-P')]);
+// The legacy page cut to an empty candidate table and the drafts, with a note in a draft.
+const emptyCandidatesAndPitches = (html: string): string => withLegacySections(html, parts => [
+  parts[3].replace(/<tbody>[\s\S]*<\/tbody>/, () => NO_VENUES), withDraftNote(parts[4], 'PRIVATE-Q'),
+]);
 // Pages the reader refuses. Most still hold a note.
 const UNREADABLE_PAGES: [string, string, string][] = [
   ['a page cut off inside its data', 'truncated-page', PRIVATE_PAGE.slice(0, PRIVATE_PAGE.indexOf('PRIVATE-C'))],
@@ -40,6 +48,7 @@ const UNREADABLE_PAGES: [string, string, string][] = [
   ['a legacy page without its tables', 'unknown-layout', LEGACY_PAGE.replaceAll(/<div class="table-wrap">[\s\S]*?<\/table>\s*<\/div>/g, '')],
   ['a current page with its drafts section shown twice', 'unknown-layout', SAFE_PAGE.replace('</main>', () => `${lastSection(SAFE_PAGE)}</main>`)],
   ['a legacy page cut to its pending replies and drafts', 'unknown-layout', pendingAndPitches(LEGACY_PAGE)],
+  ['a legacy page cut to an empty candidate table and drafts', 'unknown-layout', emptyCandidatesAndPitches(LEGACY_PAGE)],
 ];
 
 type StoredToken = { publishToken?: string | null };
