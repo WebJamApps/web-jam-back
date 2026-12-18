@@ -2915,11 +2915,6 @@ class OutreachController extends Controller {
     if (publishToken !== undefined && typeof publishToken !== 'string') {
       return res.status(400).json({ message: 'publishToken must be a string' });
     }
-    const page = cleanReportHtml(htmlContent);
-    if (page.status === 'cleaned') return res.status(400).json({ message: 'htmlContent holds private venue notes' });
-    if (page.status === 'unreadable') {
-      return res.status(400).json({ message: `htmlContent cannot be checked for private venue notes (${page.problem})` });
-    }
     const trimmedWeekend = weekend.trim();
     const reportTitle = (title && typeof title === 'string' && title.trim())
       ? title.trim()
@@ -2935,6 +2930,11 @@ class OutreachController extends Controller {
       publishToken: publishToken?.trim() || null,
     };
     try {
+      const page = cleanReportHtml(htmlContent);
+      if (page.status === 'cleaned') return res.status(400).json({ message: 'htmlContent holds private venue notes' });
+      if (page.status === 'unreadable') {
+        return res.status(400).json({ message: `htmlContent cannot be checked for private venue notes (${page.problem})` });
+      }
       const existing = await outreachReportModel.findOne({ weekend: trimmedWeekend }) as { _id?: unknown } | null;
       let saved;
       if (existing && existing._id) {
@@ -2943,8 +2943,9 @@ class OutreachController extends Controller {
         saved = await outreachReportModel.create(docData);
       }
       return res.status(existing ? 200 : 201).json(saved);
-    } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    } catch {
+      // A failed check or write may hold page or database text, so neither is passed on.
+      return res.status(500).json({ message: 'This outreach report could not be saved' });
     }
   }
 
@@ -2972,8 +2973,9 @@ class OutreachController extends Controller {
   }
 
   // GET /outreach/report/:weekend — public HTML report serving endpoint (web-jam-back#1052).
-  // A report stored with private venue notes is served without them. One that cannot be checked
-  // is withheld and left in the database for repair (web-jam-back#1314).
+  // 404 means no report document exists. A stale v gets 410 before the page is read. A report stored
+  // with private venue notes is served without them. One whose page is missing, not text or cannot be
+  // checked is withheld as an uncached 503 and left in the database for repair (web-jam-back#1314).
   async getReport(req: Request, res: Response): Promise<unknown> {
     const { weekend } = req.params;
     if (!weekend || typeof weekend !== 'string' || !weekend.trim()) {
@@ -2982,8 +2984,8 @@ class OutreachController extends Controller {
     const trimmedWeekend = weekend.trim();
     try {
       const doc = await outreachReportModel.findOne({ weekend: trimmedWeekend }) as
-        { htmlContent?: string; publishToken?: string | null } | null;
-      if (!doc || !doc.htmlContent) {
+        { htmlContent?: unknown; publishToken?: string | null } | null;
+      if (!doc) {
         return res.status(404).json({ message: `Outreach report for weekend '${trimmedWeekend}' not found` });
       }
       const v = req.query?.v;
@@ -2992,16 +2994,18 @@ class OutreachController extends Controller {
         res.setHeader('Cache-Control', 'no-store');
         return res.status(410).send(replacedReportHtml(trimmedWeekend));
       }
-      const page = cleanReportHtml(doc.htmlContent);
-      if (page.status === 'unreadable') {
+      // The document is read without casting, so its page may be missing, null or not text at all.
+      const page = typeof doc.htmlContent === 'string' ? cleanReportHtml(doc.htmlContent) : null;
+      if (!page || page.status === 'unreadable') {
         res.setHeader('Cache-Control', 'no-store');
         return res.status(503).json({ message: 'This outreach report is temporarily unavailable' });
       }
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('Cache-Control', 'public, max-age=300');
       return res.status(200).send(page.html);
-    } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    } catch {
+      // Anyone can call this route, so database and page text stay out of the answer.
+      return res.status(500).json({ message: 'This outreach report could not be read' });
     }
   }
 

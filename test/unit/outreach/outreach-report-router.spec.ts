@@ -19,10 +19,27 @@ const cleaned = (html: string): string => (cleanReportHtml(html) as { html: stri
 const PRIVATE_LAYOUTS = ['first-run-data', 'draft-text-scripts', 'current'];
 const PRIVATE_PAGE = readPage('current');
 const SAFE_PAGE = cleaned(PRIVATE_PAGE);
-// Pages the reader refuses, each still holding a note.
+const LEGACY_PAGE = readPage('table-only-with-pay');
+// A section the writer never shows, as the review added it.
+const withVenueNotes = (html: string): string => html.replace('</main>', () => '<section class="section-block"><h2 class="section-title">Venue notes PRIVATE-Z</h2></section></main>');
+const lastSection = (html: string): string => html.slice(html.lastIndexOf('<section class="section-block">'), html.indexOf('</main>'));
+// The legacy page cut to its Pending and Pitches sections, with a note in a draft.
+const pendingAndPitches = (html: string): string => {
+  const starts = [...html.matchAll(/<section class="section-block"/g)].map(match => match.index);
+  const main = html.indexOf('</main>');
+  const kept = [0, 4].map(i => html.slice(starts[i], starts[i + 1] ?? main)).join('');
+  return html.slice(0, starts[0]) + kept.replace('</pre>', () => ' PRIVATE-P</pre>') + html.slice(main);
+};
+// Pages the reader refuses. Most still hold a note.
 const UNREADABLE_PAGES: [string, string, string][] = [
   ['a page cut off inside its data', 'truncated-page', PRIVATE_PAGE.slice(0, PRIVATE_PAGE.indexOf('PRIVATE-C'))],
   ['an unknown layout', 'unknown-markup', '<!DOCTYPE html><html><body><aside>PRIVATE-A</aside></body></html>'],
+  ['a current page with a section the writer never shows', 'unknown-text', withVenueNotes(SAFE_PAGE)],
+  ['a legacy page with a section the writer never shows', 'unknown-text', withVenueNotes(LEGACY_PAGE)],
+  ['a blank page', 'unknown-layout', '<!DOCTYPE html><html><head></head><body></body></html>'],
+  ['a legacy page without its tables', 'unknown-layout', LEGACY_PAGE.replaceAll(/<div class="table-wrap">[\s\S]*?<\/table>\s*<\/div>/g, '')],
+  ['a current page with its drafts section shown twice', 'unknown-layout', SAFE_PAGE.replace('</main>', () => `${lastSection(SAFE_PAGE)}</main>`)],
+  ['a legacy page cut to its pending replies and drafts', 'unknown-layout', pendingAndPitches(LEGACY_PAGE)],
 ];
 
 type StoredToken = { publishToken?: string | null };
@@ -98,7 +115,7 @@ describe('weekend report privacy on the /outreach/report routes (web-jam-back#13
       expect((await get()).status).toBe(404);
     });
 
-    it.each([...PRIVATE_LAYOUTS, 'table-only-with-pay', 'table-only-without-pay'])(
+    it.each([...PRIVATE_LAYOUTS, 'table-only-with-pay', 'table-only-without-pay', 'excluded-venues', 'empty-run'])(
       'accepts a safe page in the %s layout from a client that sends no token', async (layout) => {
         const htmlContent = cleaned(readPage(layout));
 
@@ -133,6 +150,13 @@ describe('weekend report privacy on the /outreach/report routes (web-jam-back#13
     const expectNoNote = (response: { body: unknown }) => {
       expect(JSON.stringify(response.body)).not.toContain('PRIVATE-');
     };
+    const expectReplaced = async (query: string) => {
+      const response = await get(query);
+      expect(response.status).toBe(410);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.body).toContain(`href="/outreach/report/${WEEKEND}"`);
+      expectNoNote(response);
+    };
 
     it.each(pages)('serves %s on a bare and a matching link, and leaves it stored as it was', async (_name, html, status) => {
       const before = await store(html);
@@ -155,16 +179,9 @@ describe('weekend report privacy on the /outreach/report routes (web-jam-back#13
     });
 
     it.each(pages)('checks the version before the contents of %s', async (_name, html) => {
-      const expectReplaced = async (query: string) => {
-        const response = await get(query);
-        expect(response.status).toBe(410);
-        expect(response.headers['cache-control']).toBe('no-store');
-        expect(response.body).toContain(`href="/outreach/report/${WEEKEND}"`);
-        expectNoNote(response);
-      };
-
-      await store(html);
+      const before = await store(html);
       for (const query of ['?v=stale', '?v=', '?v=%20', '?v=tok-1&v=tok-1', '?v=tok-1&v=tok-2']) await expectReplaced(query);
+      expect(await storedReport()).toEqual(before);
       for (const [, token] of WITHOUT_TOKEN) {
         await reportModel.deleteMany({ weekend: WEEKEND });
         await store(html, token);
@@ -177,6 +194,29 @@ describe('weekend report privacy on the /outreach/report routes (web-jam-back#13
       const response = await get();
       expect(response.status).toBe(200);
       expect(response.body).toBe(SAFE_PAGE);
+    });
+
+    // Written past the schema, which would refuse or convert each of these.
+    const raw = () => reportModel.Schema.collection;
+    const damaged: [string, () => Promise<unknown>][] = [
+      ['null', () => raw().updateOne({ weekend: WEEKEND }, { $set: { htmlContent: null } })],
+      ['empty', () => raw().updateOne({ weekend: WEEKEND }, { $set: { htmlContent: '' } })],
+      ['missing', () => raw().updateOne({ weekend: WEEKEND }, { $unset: { htmlContent: '' } })],
+      ['a number', () => raw().updateOne({ weekend: WEEKEND }, { $set: { htmlContent: 42 } })],
+      ['an object', () => raw().updateOne({ weekend: WEEKEND }, { $set: { htmlContent: { notes: 'PRIVATE-O' } } })],
+    ];
+    it.each(damaged)('withholds a report whose stored page is %s, and answers a stale link with 410', async (_name, damage) => {
+      await store(SAFE_PAGE);
+      await damage();
+      const before = await storedReport();
+      for (const query of ['', '?v=tok-1']) {
+        const response = await get(query);
+        expect(response.status).toBe(503);
+        expect(response.body).toEqual({ message: 'This outreach report is temporarily unavailable' });
+        expect(response.headers['cache-control']).toBe('no-store');
+      }
+      for (const query of ['?v=stale', '?v=', '?v=tok-1&v=tok-2']) await expectReplaced(query);
+      expect(await storedReport()).toEqual(before);
     });
 
     it('answers 404 for a weekend with no report, with or without a version', async () => {

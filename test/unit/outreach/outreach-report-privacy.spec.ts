@@ -1,7 +1,7 @@
 // web-jam-back#1313 — reading and cleaning stored weekend reports.
 //
 // The pages in test/fixtures/outreach-reports were rendered by the report writer itself
-// (web-jam-tools src/book-gig/html.ts) at five points in its history, from fictional records.
+// (web-jam-tools src/book-gig/html.ts) at six points in its history, from fictional records.
 // Only their stylesheets were shortened. Every private field holds a PRIVATE- marker.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -288,6 +288,139 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
       'Outreach turned off on venue record · Next gig: 4 Nov 2026',
     ])('accepts the status "%s"', (status) => {
       const html = legacy.replace('>New</span>', () => `>${status}</span>`);
+      expect(cleanReportHtml(html)).toEqual({ status: 'clean', html });
+    });
+  });
+
+  // web-jam-back#1314: the headings, sections, section orders, figures and parts of a page.
+  describe('layouts the writer never produced', () => {
+    // Escaped, because two headings and one hero tag carry an invisible variation selector (U+FE0F).
+    const ELIGIBLE = '\u{1F4CA} Eligible Candidates';
+    const EXCLUDED = '\u{26D4} Excluded / On-Hold Venues';
+    const BATCH = '\u{1F680} Batch Outreach Dispatch Results';
+    const PITCHES = '\u{2709}\u{FE0F} Personalized Pitches';
+    const HERO_TAGS = [
+      '\u{1F3B5} Target Outreach Discovery', '\u{1F680} Batch Outreach Dispatch', '\u{1F4EC} Outreach Response & Reply Tracking',
+      '\u{1F4CB} Gate 1 Candidate Review', '\u{2709}\u{FE0F} Gate 2 Draft Copy Review',
+    ];
+
+    const nopay = readPage('table-only-without-pay');
+    const safeCurrent = (cleanReportHtml(current) as { html: string }).html;
+    // Replaces the first match, and stops the run when there is none, so no case can pass unchanged.
+    const swap = (page: string, from: string | RegExp, to: string): string => {
+      const changed = page.replace(from, () => to);
+      if (changed === page) throw new Error(`the page has no ${String(from)}`);
+      return changed;
+    };
+    // A page split around its sections. On the legacy pages they are 0 pending, 1 campaigns,
+    // 2 batch, 3 eligible and 4 pitches. On the current page they are 0 eligible, 1 batch and 2 pitches.
+    const sectionsOf = (html: string) => {
+      const start = html.indexOf('<main>') + '<main>'.length;
+      const end = html.indexOf('</main>');
+      const inner = html.slice(start, end);
+      const starts = [...inner.matchAll(/<section class="section-block"/g)].map((match) => match.index);
+      return { head: html.slice(0, start) + inner.slice(0, starts[0]), parts: starts.map((at, i) => inner.slice(at, starts[i + 1])), tail: html.slice(end) };
+    };
+    const withSections = (html: string, edit: (parts: string[]) => string[]) => {
+      const { head, parts, tail } = sectionsOf(html);
+      return head + edit(parts).join('') + tail;
+    };
+    const retitle = (part: string, heading: string) => swap(part, /<h2 class="section-title">[^<]*<\/h2>/, `<h2 class="section-title">${heading}</h2>`);
+    const withoutNotes = (html: string) => html.replaceAll(/\s*<p class="section-note">.*?<\/p>/g, '');
+    const onlyRow = (part: string, row: string) => swap(part, /<tbody>[\s\S]*<\/tbody>/, `<tbody>\n${row}\n</tbody>`);
+    const messageRow = (columns: number, text: string) => `<tr><td colspan="${columns}" style="text-align:center; color:var(--text-muted);">${text}</td></tr>`;
+    const bannerOnly = (part: string) => swap(part, /\s*<h3[\s\S]*<\/div>(?=\s*<\/section>)/, '');
+    const emptyRun = (page: string, columns: number) => [
+      onlyRow(sectionsOf(page).parts[3], messageRow(columns, 'No venues found matching criteria')),
+      `<section class="section-block">\n<h2 class="section-title">${PITCHES}</h2>\n<div class="pitch-list">\n`
+        + '<p style="color:var(--text-muted);">No pitches drafted.</p>\n</div>\n</section>\n',
+    ];
+    const figures = (labels: string[]) => labels
+      .map((text) => `<div class="stat-item"><span class="stat-label">${text}</span><span class="stat-val">1</span></div>`).join('');
+    const HERO_GRID = /(?<=<div class="hero-grid">)[\s\S]*?(?=\s*<\/div>\s*<\/header>)/;
+    const venueNotes = (page: string) => swap(page, '</main>',
+      '<section class="section-block"><h2 class="section-title">Venue notes PRIVATE-A</h2></section></main>');
+    const card = /<section class="pitch-card"[\s\S]*?<\/section>/.exec(legacy)![0];
+    const replyCard = /<section class="pitch-card pending-card"[\s\S]*?<\/section>/.exec(legacy)![0];
+    const sortScript = /<script>[\s\S]*?<\/script>/.exec(legacy)![0];
+    const legacyReplies = sectionsOf(legacy).parts.slice(0, 2);
+
+    const neverWritten: [string, ReportProblem, string][] = [
+      ['an unknown section on the current page', 'unknown-text', venueNotes(safeCurrent)],
+      ['an unknown section on a legacy page', 'unknown-text', venueNotes(legacy)],
+      ['an unknown section holding a draft', 'unknown-text', swap(legacy, '</main>', '<section class="section-block"><h2 class="section-title">'
+        + `Venue notes</h2><div class="pitch-list">${card.replace('Example Hall', 'PRIVATE-A')}</div></section></main>`)],
+      ['a note as the hero tag', 'unknown-text', swap(legacy, /(?<=<div class="hero-tag">)[^<]*/, 'PRIVATE-A')],
+      ['a note as a figure label', 'unknown-text', swap(legacy, '>Replies Matched<', '>PRIVATE-A<')],
+      ['a figure label the writer never used', 'unknown-text', swap(legacy, '>Active Campaigns<', '>Active Pitches<')],
+      ['a heading in other letters', 'unknown-text', swap(legacy, ELIGIBLE, 'eligible candidates')],
+      ['a heading without its variation selector', 'unknown-text', swap(legacy, PITCHES, '\u{2709} Personalized Pitches')],
+      ['a heading with an encoded ampersand', 'unknown-text', swap(legacy, 'Campaigns & Status', 'Campaigns &amp; Status')],
+      ['a heading with an encoded emoji', 'unknown-text', swap(legacy, '\u{1F4CA} Eligible', '&#x1F4CA; Eligible')],
+      ['a note after a heading', 'unknown-text', swap(legacy, `${ELIGIBLE}<`, `${ELIGIBLE} PRIVATE-A<`)],
+      ['an extra figure', 'unknown-layout', swap(legacy, '<div class="hero-grid">', `<div class="hero-grid">${figures(['Active Campaigns'])}`)],
+      ['an empty page', 'unknown-layout', '<!DOCTYPE html><html></html>'],
+      ['an empty head and body', 'unknown-layout', '<!DOCTYPE html><html><head></head><body></body></html>'],
+      ['a page without sections', 'unknown-layout', withSections(legacy, () => [])],
+      ['a page without its tables', 'unknown-layout', legacy.replaceAll(/<div class="table-wrap">[\s\S]*?<\/table>\s*<\/div>/g, '')],
+      ['a section with an empty heading', 'unknown-layout', swap(legacy, '</main>', '<section class="section-block"><h2 class="section-title"></h2></section></main>')],
+      ['a second copy of a section', 'unknown-layout', withSections(legacy, (p) => [...p.slice(0, 4), p[3], p[4]])],
+      ['drafts under the dispatch heading', 'unknown-layout', withSections(legacy, (p) => [p[0], p[1], retitle(p[4], BATCH), p[3]])],
+      ['a reply card among the drafts', 'unknown-layout', swap(legacy, '<section class="pitch-card" id="pitch-2"', `${replyCard}\n<section class="pitch-card" id="pitch-2"`)],
+      ['a draft among the reply cards', 'unknown-layout', swap(legacy, '<section class="pitch-card pending-card"', `${card}\n<section class="pitch-card pending-card"`)],
+      ['a legacy page in the newer order', 'unknown-layout', withSections(legacy, (p) => [p[3], p[0], p[1], p[2], p[4]])],
+      ['excluded venues on a legacy page', 'unknown-layout', withSections(legacy, (p) => [...p.slice(0, 4), retitle(p[3], EXCLUDED), p[4]])],
+      ['a page without its footer', 'unknown-layout', swap(legacy, /\s*<footer>[\s\S]*<\/footer>/, '')],
+      ['a table without its body', 'unknown-layout', swap(legacy, /<tbody>[\s\S]*?<\/tbody>/, '')],
+      ['a suggestion box on a draft', 'unknown-layout', swap(legacy, card, card.replace(/<\/section>$/,
+        () => '<div class="suggestion-box"><div><strong>Notes:</strong> PRIVATE-A</div></div>\n</section>'))],
+      ['a legacy page cut to its reply reviews', 'unknown-layout', withSections(legacy, (p) => [p[0]])],
+      ['a legacy page cut to its drafts', 'unknown-layout', withSections(legacy, (p) => [p[4]])],
+      ['a legacy page cut to a dispatch banner', 'unknown-layout', withSections(legacy, (p) => [bannerOnly(p[2])])],
+      ['a legacy page cut to reply reviews, a dispatch banner and drafts', 'unknown-layout',
+        withSections(legacy, (p) => [p[0], bannerOnly(p[2]), p[4]])],
+      ['reply reviews without their campaigns on a page with data', 'unknown-layout',
+        withSections(safeCurrent, (p) => [p[0], legacyReplies[0], ...p.slice(1)])],
+      ['a section note on a legacy page', 'missing-data', swap(legacy, `${PITCHES}</h2>`,
+        `${PITCHES}</h2><p class="section-note">Email drafts ID: <code>0123456789ab</code></p>`)],
+      ['the candidates table ID on a legacy page', 'missing-data', swap(legacy,
+        new RegExp(String.raw`<section class="section-block">(?=\s*<h2 class="section-title">${ELIGIBLE})`, 'u'),
+        '<section class="section-block" id="candidates-table">')],
+    ];
+
+    it.each(neverWritten)('refuses %s', (_what, problem, html) => {
+      expect(cleanReportHtml(html)).toEqual(refusal(problem));
+    });
+
+    const written: [string, string][] = [
+      ['excluded venues after the candidates', withSections(safeCurrent, (p) => [
+        p[0], retitle(withoutNotes(p[0]).replace(' id="candidates-table"', ''), EXCLUDED), p[1], p[2],
+      ])],
+      ['a page with data but no section notes', withoutNotes(safeCurrent)],
+      ['a page with data in the older order', withSections(withoutNotes(safeCurrent).replace(' id="candidates-table"', ''), (p) => [p[1], p[0], p[2]])],
+      ['reply reviews beside their campaigns on a page with data', withSections(safeCurrent, (p) => [p[0], ...legacyReplies, ...p.slice(1)])],
+      ['an empty run', withSections(legacy, () => emptyRun(legacy, 8))],
+      ['an empty run from before the pay column', withSections(nopay, () => emptyRun(nopay, 7))],
+      ['replies only', swap(withSections(legacy, (p) => p.slice(0, 2)), /<h1>[^<]*<\/h1>/, '<h1>All Active Campaigns</h1>')],
+      ['no active campaigns', withSections(legacy, (p) => [p[0], onlyRow(p[1], messageRow(6, 'No active outreach campaigns recorded')), ...p.slice(2)])],
+      ['a dispatch with nothing skipped', withSections(legacy, (p) => [p[0], p[1], bannerOnly(p[2]), ...p.slice(3)])],
+      ['a reply with no suggestion', swap(legacy, /\s*<div class="suggestion-box">[\s\S]*?<\/div>\s*<\/div>(?=\s*<\/section>)/, '')],
+      ['the three reply figures', swap(legacy, /<div class="stat-item">\s*<span class="stat-label">Replies Matched<\/span>[\s\S]*?<\/div>/, '')],
+      ['the dispatch figures', swap(legacy, HERO_GRID, figures(['Target Location', 'Batch Sent', 'Skipped', 'Dispatched']))],
+      ['the default figures', swap(legacy, HERO_GRID, figures(['Target Location', 'Candidates', 'Pitches Ready', 'Generated']))],
+      ['the first sort script on a page from before the pay column', swap(nopay, '</body>', `${sortScript}\n</body>`)],
+      ['a heading on its own lines', swap(legacy, `>${ELIGIBLE}</h2>`, `>\n          ${ELIGIBLE}\n        </h2>`)],
+      ['the excluded-venues layout', readPage('excluded-venues')],
+      ['the empty-run layout', readPage('empty-run')],
+    ];
+
+    it.each(written)('accepts %s', (_what, html) => {
+      expect(cleanReportHtml(html)).toEqual({ status: 'clean', html });
+    });
+
+    it.each(HERO_TAGS)('accepts the hero tag "%s"', (tag) => {
+      const html = legacy.replace(/(?<=<div class="hero-tag">)[^<]*/, () => tag);
+      expect(html).toContain(`<div class="hero-tag">${tag}</div>`);
       expect(cleanReportHtml(html)).toEqual({ status: 'clean', html });
     });
   });
