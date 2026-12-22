@@ -47,6 +47,14 @@ const blankCandidateAndPitches = (html: string): string => withLegacySections(ht
   ...parts.slice(0, 3), parts[3].replace(/<tbody>[\s\S]*<\/tbody>/, () => `<tbody><tr>${'<td></td>'.repeat(8)}</tr></tbody>`),
   withDraftNote(parts[4], 'PRIVATE-S'),
 ]);
+// A reply suggestion with one more row, whose label is empty and whose value is a note.
+const withUnlabelledSuggestionRow = (html: string): string => html.replace(
+  '<div><strong>Notes:', () => '<div><strong></strong>PRIVATE-T</div><div><strong>Notes:',
+);
+// The page's header with one more figure, whose label is empty and whose value is a note.
+const withUnlabelledFigure = (html: string): string => html.replace(
+  '<div class="hero-grid">', grid => `${grid}<div class="stat-item"><span class="stat-label"></span><span class="stat-val">PRIVATE-U</span></div>`,
+);
 // Pages the reader refuses. Most still hold a note.
 const UNREADABLE_PAGES: [string, string, string][] = [
   ['a page cut off inside its data', 'truncated-page', PRIVATE_PAGE.slice(0, PRIVATE_PAGE.indexOf('PRIVATE-C'))],
@@ -61,6 +69,9 @@ const UNREADABLE_PAGES: [string, string, string][] = [
   ['a current page with a draft subject labelled as notes', 'unknown-text', withDraftLabelledNotes(SAFE_PAGE)],
   ['a legacy page with a draft subject labelled as notes', 'unknown-text', withDraftLabelledNotes(LEGACY_PAGE)],
   ['a legacy page with drafts beside a blank candidate row', 'unknown-table', blankCandidateAndPitches(LEGACY_PAGE)],
+  ['a legacy page with an unlabelled row in a reply suggestion', 'unknown-layout', withUnlabelledSuggestionRow(LEGACY_PAGE)],
+  ['a legacy page with an unlabelled figure in its header', 'unknown-layout', withUnlabelledFigure(LEGACY_PAGE)],
+  ['a current page with an unlabelled figure in its header', 'unknown-layout', withUnlabelledFigure(SAFE_PAGE)],
 ];
 
 type StoredToken = { publishToken?: string | null };
