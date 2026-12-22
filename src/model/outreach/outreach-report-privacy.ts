@@ -262,7 +262,22 @@ const SHAPES = new Map(Object.entries({
   'table.candidate-table': /^thead tbody$/,
   thead: /^tr$/,
   tbody: /^tr$/,
-  'section.pitch-card': /^header\.pitch-header div\.pitch-subject(?: div\.pitch-body-wrap| div\.suggestion-box)?$/,
+  'td.venue-name': /^strong$/,
+  // A card's fixed labels come first, so each kind of card keeps its own: a draft has a subject, and
+  // a reply has its snippet and may have a suggestion.
+  'section.pitch-card': new RegExp([
+    String.raw`^(?:Subject: header\.pitch-header div\.pitch-subject div\.pitch-body-wrap`,
+    String.raw`|Response Snippet: header\.pitch-header div\.pitch-subject`,
+    String.raw`|Response Snippet: AI Suggestion: Detected Intent:(?: Notes:)? header\.pitch-header div\.pitch-subject div\.suggestion-box)$`,
+  ].join('')),
+  'header.pitch-header': /^div\.pitch-title-wrap div\.pitch-meta$/,
+  'div.pitch-title-wrap': /^span\.pitch-num h3\.pitch-venue$/,
+  'div.pitch-meta': new RegExp([
+    String.raw`^(?:(?:span\.meta-contact )?(?:span\.meta-phone )?span\.to-label a\.meta-email(?: span\.meta-secondary)?`,
+    String.raw`|span\.badge span\.meta-date)$`,
+  ].join('')),
+  'div.pitch-subject': /^strong (?:span|blockquote\.reply-quote)$/,
+  'div.pitch-body-wrap': /^div\.pitch-actions (?:pre\.pitch-body|iframe\.pitch-body-frame (?:pre\.pitch-body-raw|script#draft-text))$/,
 }));
 
 // The tables the writer has shown. None has ever had a column for venue notes.
@@ -273,6 +288,10 @@ const CANDIDATE_TABLES = [
 ];
 const CAMPAIGN_TABLE = '#|Venue Name|Location|Status|Sent Date|Last Response Snippet';
 const SKIPPED_TABLE = '#|Venue Name|Reason Skipped';
+// The columns whose cells have their own class. Every other cell is a plain one.
+const COLUMN_CELLS = new Map([['#', 'td.num-col'], ['Venue Name', 'td.venue-name'], ['Last Response Snippet', 'td.snippet-cell']]);
+// A name has a letter or digit left once its encoded characters are taken out.
+const isVenueName = (text: string): boolean => /[\p{L}\p{N}]/u.test(text.replaceAll(/&[^;]*;/g, ''));
 
 // The sections the writer has shown, by heading: what each holds directly, in order, every element
 // anywhere inside it, and the tables it may show. Headings are escaped: two carry an invisible
@@ -346,7 +365,10 @@ const TEXT = new Map(Object.entries({
   'p.section-note': /^(?:Eligible list|Email drafts) ID:$/,
   code: /^(?:[\da-f]{12}|\/book-gig)$/,
   p: FIXED_PARAGRAPH,
-  strong: /^(?:Dispatched|Subject|Response Snippet|AI Suggestion|Detected Intent|Notes):$/,
+  // A fixed label is known only in its own place, because the writer shows a public value after it.
+  'p strong': /^Dispatched:$/,
+  'div.pitch-subject strong': /^(?:Subject|Response Snippet):$/,
+  'div strong': /^(?:AI Suggestion|Detected Intent|Notes):$/,
   'td.num-col': /^\d+$/,
   'td.venue-name strong': ANY,
   'td.snippet-cell': ANY,
@@ -416,6 +438,8 @@ const ATTRIBUTES = new Map(Object.entries<Record<string, RegExp>>({
   'pre.pitch-body-raw': { id: /^pitch-body-\d{1,3}-plain$/, style: /^display: none;$/ },
 }).map(([name, attributes]) => [name, new Map(Object.entries(attributes))]));
 
+const CONFIDENCE = /^\(Confidence: (?:-?\d+%|NaN%|\u{2014})\)$/u;
+
 const TABLES = new Set([...CANDIDATE_TABLES, CAMPAIGN_TABLE, SKIPPED_TABLE]);
 const EMPTY_TABLE = /^No (?:venues found matching criteria|active outreach campaigns recorded)$/;
 
@@ -451,7 +475,8 @@ class ReportPage {
 
   private columns: string[] = [];
 
-  private cells = 0;
+  // The open row's cells, by name.
+  private cells: string[] = [];
 
   private isMessageRow = false;
 
@@ -469,6 +494,9 @@ class ReportPage {
   private hasDrafts = false;
 
   private readonly statLabels: string[] = [];
+
+  // The fixed labels the open card has shown.
+  private cardLabels: string[] = [];
 
   constructor(html: string) {
     this.html = html;
@@ -508,7 +536,15 @@ class ReportPage {
     if (!this.isKnownText(text)) refuse('unknown-text');
     if (this.parent === 'h2.section-title') this.section!.title = text;
     if (this.parent === 'span.stat-label') this.statLabels.push(text);
+    if (this.parent === 'strong') this.readStrong(text);
     this.held.add('');
+  }
+
+  // A card's fixed label, or the venue a table row names.
+  private readStrong(text: string): void {
+    const place = this.open.at(-2)!.name;
+    if (place === 'div.pitch-subject' || place === 'div') this.cardLabels.push(text);
+    if (place === 'td.venue-name' && isVenueName(text)) this.section!.hasVenueRow = true;
   }
 
   private isKnownText(text: string): boolean {
@@ -519,9 +555,9 @@ class ReportPage {
         if (this.isMessageRow) return EMPTY_TABLE.test(text);
         // Beside its badge, a status cell holds only another label, such as the date already
         // pitched. Any other cell holds its text alone.
-        return this.columns[this.cells - 1]?.endsWith('Status') ? isStatusLabel(text) : this.held.size === 0;
+        return this.columns[this.cells.length - 1]?.endsWith('Status') ? isStatusLabel(text) : this.held.size === 0;
       }
-      case 'div': return this.held.has('strong');
+      case 'div': return this.held.has('strong') && (this.cardLabels.at(-1) !== 'AI Suggestion:' || CONFIDENCE.test(text));
       default: return (TEXT.get(`${this.open.at(-2)?.name} ${this.parent}`) ?? TEXT.get(this.parent))?.test(text) ?? false;
     }
   }
@@ -532,7 +568,7 @@ class ReportPage {
     this.checkPlace(tag, name);
     if (tag === 'script') this.readScript(name);
     else if (tag === 'style') { if (!isStyleSheet(this.readRawText('style'))) refuse('unknown-markup'); } else {
-      this.trackTable(tag, attributeText.includes(' colspan="'));
+      this.trackTable(tag, name, attributeText.includes(' colspan="'));
       if (!VOID_ELEMENTS.has(tag)) this.open.push({ name: tag === 'tr' ? `${this.parent} tr` : name, held: new Set() });
     }
   }
@@ -566,15 +602,16 @@ class ReportPage {
   // Notes parts that came with or after the data block, and what the open section holds.
   private track(name: string): void {
     this.needsData ||= DATA_ERA.has(name);
+    if (name === 'section.pitch-card') this.cardLabels = [];
     if (name === 'section.section-block') this.section = { title: '', tables: new Set(), holds: new Set(), hasVenueRow: false };
     else this.section?.holds.add(name);
   }
 
-  private trackTable(tag: string, isMessage: boolean): void {
+  private trackTable(tag: string, name: string, isMessage: boolean): void {
     if (tag === 'table') this.columns = [];
     if (tag === 'tbody') this.checkColumns();
-    if (tag === 'tr') { this.cells = 0; this.isMessageRow = false; }
-    if (tag === 'td') { this.cells += 1; this.isMessageRow ||= isMessage; }
+    if (tag === 'tr') { this.cells = []; this.isMessageRow = false; }
+    if (tag === 'td') { this.cells.push(name); this.isMessageRow ||= isMessage; }
   }
 
   private checkColumns(): void {
@@ -587,14 +624,20 @@ class ReportPage {
     const { name, held } = this.open.length > 1 ? this.open.pop()! : this.open[0];
     if (name.split(' ').at(-1)!.split('.')[0] !== tag) refuse('unknown-markup');
     if (tag === 'thead') this.checkColumns();
-    if (name === 'tbody tr' && this.cells !== (this.isMessageRow ? 1 : this.columns.length)) refuse('unknown-table');
-    if (name === 'tbody tr' && !this.isMessageRow && this.section) this.section.hasVenueRow = true;
+    if (name === 'tbody tr') this.checkRow();
     this.checkHeld(name, held);
+  }
+
+  // A row has one cell for each column, in order, or the one cell that says the table is empty.
+  private checkRow(): void {
+    const expected = this.isMessageRow ? ['td'] : this.columns.map((column) => COLUMN_CELLS.get(column) ?? 'td');
+    if (this.cells.join(' ') !== expected.join(' ')) refuse('unknown-table');
   }
 
   // What a closed element held, against what the writer puts in it.
   private checkHeld(name: string, held: Set<string>): void {
-    if (!(SHAPES.get(name)?.test([...held].join(' ')) ?? true)) refuse('unknown-layout');
+    const shown = name === 'section.pitch-card' ? [...this.cardLabels, ...held] : [...held];
+    if (!(SHAPES.get(name)?.test(shown.join(' ')) ?? true)) refuse('unknown-layout');
     if (name === 'div.hero-grid' && !STAT_LABELS.has(this.statLabels.join('|'))) refuse('unknown-layout');
     if (name !== 'section.section-block') return;
     const section = SECTIONS.get(this.section!.title);

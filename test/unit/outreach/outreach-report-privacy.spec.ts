@@ -376,6 +376,11 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
     const legacyReplies = sectionsOf(legacy).parts.slice(0, 2);
     const withDraftNote = (part: string) => swap(part, '<pre class="pitch-body" id="pitch-body-1">', '<pre class="pitch-body" id="pitch-body-1">PRIVATE-H ');
 
+    const SUBJECT = /<strong>Subject:<\/strong> <span>[^<]*<\/span>/;
+    const candidateRow = (name: string) => `<tr><td class="num-col">1</td><td class="venue-name">${name}</td>${'<td>x</td>'.repeat(5)}<td></td></tr>`;
+    // The legacy page with one candidate row in place of its own, beside its drafts.
+    const withCandidateRow = (row: string) => withSections(legacy, (p) => [...p.slice(0, 3), onlyRow(p[3], row), withDraftNote(p[4])]);
+
     const neverWritten: [string, ReportProblem, string][] = [
       ['an unknown section on the current page', 'unknown-text', venueNotes(safeCurrent)],
       ['an unknown section on a legacy page', 'unknown-text', venueNotes(legacy)],
@@ -416,6 +421,34 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
       ['drafts beside an empty candidate table on a legacy page', 'unknown-layout',
         withSections(legacy, (p) => [onlyRow(p[3], messageRow(8, 'No venues found matching criteria')), withDraftNote(p[4])])],
       ['drafts beside campaigns but no candidates on a legacy page', 'unknown-layout', withSections(legacy, (p) => [p[1], withDraftNote(p[4])])],
+      // Each fixed label belongs to one place.
+      ...[['the current page', safeCurrent], ['a legacy page', legacy]].flatMap(([where, page]): [string, ReportProblem, string][] => [
+        [`a draft subject labelled as notes on ${where}`, 'unknown-text',
+          swap(page, SUBJECT, '<strong>Notes:</strong> <span>PRIVATE-A</span>')],
+        [`a draft subject labelled as a reply on ${where}`, 'unknown-layout',
+          swap(page, SUBJECT, '<strong>Response Snippet:</strong> <span>PRIVATE-A</span>')],
+        [`a draft subject with an empty label on ${where}`, 'unknown-layout', swap(page, SUBJECT, '<strong></strong> <span>PRIVATE-A</span>')],
+        [`a draft subject with no label on ${where}`, 'unknown-layout', swap(page, SUBJECT, '<span>PRIVATE-A</span>')],
+        [`a draft without its recipient on ${where}`, 'unknown-layout',
+          swap(page, /<span class="to-label">To:<\/span>\s*<a [^>]*>[^<]*<\/a>/, '')],
+        [`a draft without its body on ${where}`, 'unknown-layout',
+          swap(page, /(?<=<\/button>\s*<\/div>)[\s\S]*?(?=\s*<\/div>\s*<\/section>)/, '')],
+      ]),
+      ['a reply labelled as a draft subject', 'unknown-layout', swap(legacy, '<strong>Response Snippet:</strong>', '<strong>Subject:</strong>')],
+      ['a reply labelled as notes', 'unknown-text', swap(legacy, '<strong>Response Snippet:</strong>', '<strong>Notes:</strong>')],
+      ['a dispatch count labelled as notes', 'unknown-text', swap(legacy, '<strong>Dispatched:</strong>', '<strong>Notes:</strong>')],
+      ['a suggestion holding only notes', 'unknown-layout',
+        swap(legacy, /(?<=<div class="suggestion-box">)[\s\S]*?(?=<div><strong>Notes:)/, '')],
+      ['a suggestion with two notes', 'unknown-layout', swap(legacy, '<div><strong>Notes:', '<div><strong>Notes:</strong> PRIVATE-A</div><div><strong>Notes:')],
+      ['a note in place of the confidence', 'unknown-text', swap(legacy, /\(Confidence: [^)]*\)/, 'PRIVATE-A')],
+      // A candidate row names its venue in the venue column.
+      ['drafts beside a row of empty cells', 'unknown-table', withCandidateRow(`<tr>${'<td></td>'.repeat(8)}</tr>`)],
+      ['drafts beside a row naming a venue in another column', 'unknown-table',
+        withCandidateRow(`<tr><td class="num-col">1</td><td></td><td class="venue-name"><strong>Example Hall</strong></td>${'<td></td>'.repeat(5)}</tr>`)],
+      ['drafts beside a row with an empty venue cell', 'unknown-layout', withCandidateRow(candidateRow(''))],
+      ['drafts beside a row with an empty venue name', 'unknown-layout', withCandidateRow(candidateRow('<strong> </strong>'))],
+      ['drafts beside a row with an invisible venue name', 'unknown-layout', withCandidateRow(candidateRow('<strong>&nbsp;&#8203;</strong>'))],
+      ['a campaign row of empty cells', 'unknown-table', withSections(legacy, (p) => [p[0], onlyRow(p[1], `<tr>${'<td></td>'.repeat(6)}</tr>`), ...p.slice(2)])],
       ['a section note on a legacy page', 'missing-data', swap(legacy, `${PITCHES}</h2>`,
         `${PITCHES}</h2><p class="section-note">Email drafts ID: <code>0123456789ab</code></p>`)],
       ['the candidates table ID on a legacy page', 'missing-data', swap(legacy,
@@ -440,6 +473,10 @@ describe('cleanReportHtml (web-jam-back#1313)', () => {
       ['no active campaigns', withSections(legacy, (p) => [p[0], onlyRow(p[1], messageRow(6, 'No active outreach campaigns recorded')), ...p.slice(2)])],
       ['a dispatch with nothing skipped', withSections(legacy, (p) => [p[0], p[1], bannerOnly(p[2]), ...p.slice(3)])],
       ['a reply with no suggestion', swap(legacy, /\s*<div class="suggestion-box">[\s\S]*?<\/div>\s*<\/div>(?=\s*<\/section>)/, '')],
+      ['a reply suggestion without notes', swap(legacy, /<div><strong>Notes:<\/strong>[^<]*<\/div>/, '')],
+      ['a reply suggestion of unknown confidence', swap(legacy, /\(Confidence: [^)]*\)/, '(Confidence: \u{2014})')],
+      ['a venue named in another script', withSections(legacy, (p) => [...p.slice(0, 3), onlyRow(p[3], candidateRow('<strong>\u{5C45}\u{9152}\u{5C4B}</strong>')), p[4]])],
+      ['a draft with an empty subject', swap(legacy, SUBJECT, '<strong>Subject:</strong> <span></span>')],
       ['the three reply figures', swap(legacy, /<div class="stat-item">\s*<span class="stat-label">Replies Matched<\/span>[\s\S]*?<\/div>/, '')],
       ['the dispatch figures', swap(legacy, HERO_GRID, figures(['Target Location', 'Batch Sent', 'Skipped', 'Dispatched']))],
       ['the default figures', swap(legacy, HERO_GRID, figures(['Target Location', 'Candidates', 'Pitches Ready', 'Generated']))],

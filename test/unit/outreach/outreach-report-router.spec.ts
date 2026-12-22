@@ -38,6 +38,15 @@ const pendingAndPitches = (html: string): string => withLegacySections(html, par
 const emptyCandidatesAndPitches = (html: string): string => withLegacySections(html, parts => [
   parts[3].replace(/<tbody>[\s\S]*<\/tbody>/, () => NO_VENUES), withDraftNote(parts[4], 'PRIVATE-Q'),
 ]);
+// A draft's subject line relabelled as a note, with a note as its value.
+const withDraftLabelledNotes = (html: string): string => html.replace(
+  /<strong>Subject:<\/strong> <span>[^<]*<\/span>/, () => '<strong>Notes:</strong> <span>PRIVATE-R</span>',
+);
+// The legacy page with one row of eight empty cells for its candidates, and a note in a draft.
+const blankCandidateAndPitches = (html: string): string => withLegacySections(html, parts => [
+  ...parts.slice(0, 3), parts[3].replace(/<tbody>[\s\S]*<\/tbody>/, () => `<tbody><tr>${'<td></td>'.repeat(8)}</tr></tbody>`),
+  withDraftNote(parts[4], 'PRIVATE-S'),
+]);
 // Pages the reader refuses. Most still hold a note.
 const UNREADABLE_PAGES: [string, string, string][] = [
   ['a page cut off inside its data', 'truncated-page', PRIVATE_PAGE.slice(0, PRIVATE_PAGE.indexOf('PRIVATE-C'))],
@@ -49,6 +58,9 @@ const UNREADABLE_PAGES: [string, string, string][] = [
   ['a current page with its drafts section shown twice', 'unknown-layout', SAFE_PAGE.replace('</main>', () => `${lastSection(SAFE_PAGE)}</main>`)],
   ['a legacy page cut to its pending replies and drafts', 'unknown-layout', pendingAndPitches(LEGACY_PAGE)],
   ['a legacy page cut to an empty candidate table and drafts', 'unknown-layout', emptyCandidatesAndPitches(LEGACY_PAGE)],
+  ['a current page with a draft subject labelled as notes', 'unknown-text', withDraftLabelledNotes(SAFE_PAGE)],
+  ['a legacy page with a draft subject labelled as notes', 'unknown-text', withDraftLabelledNotes(LEGACY_PAGE)],
+  ['a legacy page with drafts beside a blank candidate row', 'unknown-table', blankCandidateAndPitches(LEGACY_PAGE)],
 ];
 
 type StoredToken = { publishToken?: string | null };
