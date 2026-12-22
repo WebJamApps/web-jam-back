@@ -1,12 +1,30 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import fs from 'node:fs';
+import path from 'node:path';
 import mongoose from 'mongoose';
+
+// The real page check, which one test makes fail outright (web-jam-back#1314).
+vi.mock('#src/model/outreach/outreach-report-privacy.js', async importOriginal => {
+  const reader = await importOriginal<typeof import('#src/model/outreach/outreach-report-privacy.js')>();
+  return { ...reader, cleanReportHtml: vi.fn(reader.cleanReportHtml) };
+});
 
 const { default: controller, TABLE_SORT_JS } = await import('#src/model/outreach/outreach-controller.js');
 const { default: userModel } = await import('#src/model/user/user-facade.js');
 const { default: reportModel } = await import('#src/model/outreach/outreach-report-facade.js');
+const { cleanReportHtml } = await import('#src/model/outreach/outreach-report-privacy.js');
+const { default: routeUtils } = await import('#src/lib/routeUtils.js');
+const { default: authUtils } = await import('#src/auth/authUtils.js');
 
 const c = controller as any;
 const oid = () => new mongoose.Types.ObjectId().toString();
+
+// A page the report writer rendered from fictional records with no private notes. Any other HTML is
+// refused (web-jam-back#1314); outreach-report-router.spec.ts covers what is refused and cleaned.
+const SAFE_PAGE = fs.readFileSync(
+  path.resolve(import.meta.dirname, '../../fixtures/outreach-reports/table-only-with-pay.html'),
+  'utf8',
+);
 
 describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
   let status = 0;
@@ -111,7 +129,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
         body: {
           weekend: '2026-10-16-to-2026-10-18',
           title: 'October 16-18 Weekend Run',
-          htmlContent: '<html><body>Report Content</body></html>',
+          htmlContent: SAFE_PAGE,
           candidatesCount: 15,
           dispatchedCount: 10,
           metadata: { metro: 'salem-roanoke' },
@@ -123,7 +141,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
       expect(payload._id).toBe(reportId);
       expect(payload.weekend).toBe('2026-10-16-to-2026-10-18');
       expect(payload.title).toBe('October 16-18 Weekend Run');
-      expect(payload.htmlContent).toBe('<html><body>Report Content</body></html>');
+      expect(payload.htmlContent).toBe(SAFE_PAGE);
       expect(payload.candidatesCount).toBe(15);
       expect(payload.dispatchedCount).toBe(10);
       expect((reportModel as any).create).toHaveBeenCalledWith(expect.objectContaining({
@@ -142,7 +160,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
         user: oid(),
         body: {
           weekend: '2026-10-16-to-2026-10-18',
-          htmlContent: '<html><body>Report Content</body></html>',
+          htmlContent: SAFE_PAGE,
         },
       };
 
@@ -164,7 +182,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
         body: {
           weekend: '2026-10-16-to-2026-10-18',
           title: 'Updated Title',
-          htmlContent: '<html><body>Updated Body</body></html>',
+          htmlContent: SAFE_PAGE,
         },
       };
 
@@ -186,13 +204,35 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
         user: oid(),
         body: {
           weekend: '2026-10-16-to-2026-10-18',
-          htmlContent: '<p>Report</p>',
+          htmlContent: SAFE_PAGE,
         },
       };
 
       await c.saveReport(req, resStub);
       expect(status).toBe(500);
-      expect(payload.message).toBe('Mongo connection drop');
+      expect(payload).toEqual({ message: 'This outreach report could not be saved' });
+    });
+
+    it('answers a page check that fails outright with a 500 naming nothing inside, not a 401 from the route', async () => {
+      asAgent();
+      vi.mocked(cleanReportHtml).mockImplementationOnce(() => { throw new Error('reader failed at PRIVATE-X'); });
+      const findOne = vi.fn<typeof reportModel.findOne>();
+      reportModel.findOne = findOne;
+      const req = { user: oid(), headers: {}, body: { weekend: '2026-10-16-to-2026-10-18', htmlContent: SAFE_PAGE } };
+
+      // The route wrapper answers 401 with the message of anything the handler throws.
+      await routeUtils.makeAction(
+        req as unknown as Parameters<typeof routeUtils.makeAction>[0],
+        resStub,
+        'saveReport',
+        c,
+        { ...authUtils, ensureAuthenticated: () => Promise.resolve() },
+      )();
+
+      expect(cleanReportHtml).toHaveBeenCalledWith(SAFE_PAGE);
+      expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'This outreach report could not be saved' });
+      expect(findOne).not.toHaveBeenCalled();
     });
   });
 
@@ -212,18 +252,19 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
       expect(payload.message).toContain("Outreach report for weekend '2026-10-16-to-2026-10-18' not found");
     });
 
-    it('returns 404 when report document has empty htmlContent', async () => {
+    it('withholds a report document with empty htmlContent as an uncached 503', async () => {
       (reportModel as any).findOne = vi.fn(() => Promise.resolve({ weekend: '2026-10-16-to-2026-10-18', htmlContent: '' }));
       const req: any = { params: { weekend: '2026-10-16-to-2026-10-18' } };
       await c.getReport(req, resStub);
-      expect(status).toBe(404);
+      expect(status).toBe(503);
+      expect(headers['Cache-Control']).toBe('no-store');
+      expect(payload).toEqual({ message: 'This outreach report is temporarily unavailable' });
     });
 
     it('serves HTML report with Content-Type: text/html and 200 status', async () => {
-      const html = '<!DOCTYPE html><html><body><h1>Gig Outreach Review</h1></body></html>';
       (reportModel as any).findOne = vi.fn(() => Promise.resolve({
         weekend: '2026-10-16-to-2026-10-18',
-        htmlContent: html,
+        htmlContent: SAFE_PAGE,
       }));
 
       const req: any = { params: { weekend: '2026-10-16-to-2026-10-18' } };
@@ -231,7 +272,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
       expect(status).toBe(200);
       expect(headers['Content-Type']).toBe('text/html; charset=utf-8');
       expect(headers['Cache-Control']).toBe('public, max-age=300');
-      expect(rawBody).toBe(html);
+      expect(rawBody).toBe(SAFE_PAGE);
     });
 
     it('returns 500 when database throws on retrieval', async () => {
@@ -239,7 +280,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
       const req: any = { params: { weekend: '2026-10-16-to-2026-10-18' } };
       await c.getReport(req, resStub);
       expect(status).toBe(500);
-      expect(payload.message).toBe('Mongo read error');
+      expect(payload).toEqual({ message: 'This outreach report could not be read' });
     });
   });
 
@@ -505,10 +546,10 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
   // Closed report publish-token case list, design "Publish-token check on report links" (D-113).
   describe('publish token on report links (D-113)', () => {
     const WEEKEND = '2027-04-02-to-2027-04-04';
-    const HTML = '<!DOCTYPE html><html><body><h1>Run tok-1</h1></body></html>';
+    const HTML = SAFE_PAGE;
 
     // The stored report as the controller reads it, and the request shapes it takes.
-    interface StoredReport { _id?: string; weekend: string; htmlContent: string; publishToken?: string | null }
+    interface StoredReport { _id?: string; weekend: string; htmlContent?: unknown; publishToken?: string | null }
     type GetReq = Parameters<typeof controller.getReport>[0];
     type SaveReq = Parameters<typeof controller.saveReport>[0];
     type SaveBody = { weekend: string; htmlContent: string; publishToken?: unknown };
@@ -581,6 +622,23 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
       expect(status).toBe(404);
       expect(payload.message).toContain(`Outreach report for weekend '${WEEKEND}' not found`);
     });
+
+    it.each<[string, unknown]>([['empty', ''], ['null', null], ['missing', undefined], ['a number', 42], ['an object', { notes: 'PRIVATE-O' }]])(
+      'row 10: a stored page that is %s is an uncached 503 on a bare or matching link, and 410 on a stale one',
+      async (_name, htmlContent) => {
+        reportModel.findOne = vi.fn<FindOne>(() => Promise.resolve(asFound({ htmlContent, weekend: WEEKEND, publishToken: 'tok-1' })));
+        for (const query of [{}, { v: 'tok-1' }]) {
+          headers = {};
+          await get(query);
+          expect(status).toBe(503);
+          expect(payload).toEqual({ message: 'This outreach report is temporarily unavailable' });
+          expect(headers['Cache-Control']).toBe('no-store');
+        }
+        headers = {};
+        await get({ v: 'tok-2' });
+        expectReplaced();
+      },
+    );
 
     it('row 8: an overwrite without a token clears it, so the earlier ?v= link is refused', async () => {
       asAgent();

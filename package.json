@@ -1,6 +1,6 @@
 {
   "name": "web-jam-back",
-  "version": "2.57.0",
+  "version": "2.58.0",
   "description": "web-jam.com",
   "type": "module",
   "main": "build/src/index.js",
@@ -108,7 +108,6 @@
     "nodemailer": "^10.5.0",
     "rimraf": "^6.1.4",
     "sharp": "^0.35.5",
-    "snyk": "^1.1308.4",
     "typescript": "^7.0.2"
   },
   "devDependencies": {

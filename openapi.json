@@ -5222,7 +5222,7 @@
         ],
         "operationId": "saveOutreachReport",
         "summary": "Save or replace a run report",
-        "description": "One report per weekend key; saving the same key again replaces it. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
+        "description": "One report per weekend key; saving the same key again replaces it. A page that holds private venue notes, has a heading, section or layout the report writer never produced, or cannot otherwise be checked for notes, is refused and the stored report stays as it was. A page without the data block must show a candidate or campaign table, and its drafts need a candidate table that lists a venue. Requires any one of outreach:create, outreach:approve, or JaM-admin or Developer when the privileges list is empty.",
         "security": [
           {
             "bearerAuth": []
@@ -5264,7 +5264,7 @@
             }
           },
           "400": {
-            "description": "\"weekend is required\", \"htmlContent is required\" or \"publishToken must be a string\".",
+            "description": "\"weekend is required\", \"htmlContent is required\", \"publishToken must be a string\", \"htmlContent holds private venue notes\" or \"htmlContent cannot be checked for private venue notes\" with a code in parentheses that names the problem (for example unknown-text for a heading the writer never wrote, or unknown-layout for a page or section that matches none of its layouts). No message quotes the page.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5280,7 +5280,14 @@
             "$ref": "#/components/responses/OutreachForbidden"
           },
           "500": {
-            "$ref": "#/components/responses/ServerError"
+            "description": "\"This outreach report could not be saved\": the page check or the database failed. The message never quotes the page or the error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
           }
         }
       }
@@ -5303,7 +5310,7 @@
         ],
         "operationId": "getOutreachReport",
         "summary": "Read a run report page",
-        "description": "Public. Serves the stored HTML, cacheable for 300 seconds, when the request has no v parameter or v equals the stored publishToken.",
+        "description": "Public. Serves the stored HTML without private venue notes, cacheable for 300 seconds, when the request has no v parameter or v equals the stored publishToken. A missing report is checked first, then the v parameter, then the stored page.",
         "security": [],
         "responses": {
           "200": {
@@ -5327,7 +5334,7 @@
             }
           },
           "404": {
-            "description": "No report, or no HTML, for the weekend.",
+            "description": "No report for the weekend.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5347,7 +5354,24 @@
             }
           },
           "500": {
-            "$ref": "#/components/responses/ServerError"
+            "description": "\"This outreach report could not be read\": the database or the page check failed. The message never quotes the page or the error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "\"This outreach report is temporarily unavailable\": the stored page is missing, empty or not text, has a heading, section or layout the report writer never produced, or cannot be checked for private venue notes. The report stays stored for repair. Sent with Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
           }
         },
         "parameters": [
