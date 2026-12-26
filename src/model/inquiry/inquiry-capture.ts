@@ -11,8 +11,11 @@ export function createInquiryCapture(): InquiryTransport | undefined {
   const directory = process.env.E2E_INQUIRY_CAPTURE_DIR;
   if (process.env.NODE_ENV !== 'test' || directory === undefined) return undefined;
 
+  if (!path.isAbsolute(directory)) {
+    throw new Error('Inquiry capture requires a private directory');
+  }
   const stat = lstatSync(directory);
-  if (!path.isAbsolute(directory) || !stat.isDirectory() || (stat.mode & 0o077) !== 0) {
+  if (!stat.isDirectory() || (stat.mode & 0o077) !== 0) {
     throw new Error('Inquiry capture requires a private directory');
   }
   const transport = nodemailer.createTransport({

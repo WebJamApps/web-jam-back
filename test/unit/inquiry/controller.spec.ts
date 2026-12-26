@@ -1,4 +1,7 @@
 import { vi } from 'vitest';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import nodemailer from 'nodemailer';
 import type { Request, Response } from 'express';
 import InquiryController, { googlePlacesKeyForArtist, senderForArtist } from '#src/model/inquiry/InquiryController.js';
@@ -753,6 +756,42 @@ describe('Inquiry capture selection', () => {
     await controller.sendEmail('synthetic', 'test@example.invalid', 'subject', res);
     expect(res.statusCode).toBe(200);
     expect(create).not.toHaveBeenCalled();
+  });
+
+  it('rejects a relative capture directory before probing the filesystem', () => {
+    process.env.NODE_ENV = 'test';
+    process.env.E2E_INQUIRY_CAPTURE_DIR = `missing-inquiry-capture-${process.pid}`;
+
+    expect(() => createInquiryCapture()).toThrow('Inquiry capture requires a private directory');
+  });
+
+  it('rejects a symlink as the capture directory', () => {
+    process.env.NODE_ENV = 'test';
+    const root = mkdtempSync(path.join(os.tmpdir(), 'inquiry-capture-link-'));
+    try {
+      const target = path.join(root, 'target');
+      const link = path.join(root, 'link');
+      mkdirSync(target, { mode: 0o700 });
+      symlinkSync(target, link);
+      process.env.E2E_INQUIRY_CAPTURE_DIR = link;
+
+      expect(() => createInquiryCapture()).toThrow('Inquiry capture requires a private directory');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a capture directory with group or other permissions', () => {
+    process.env.NODE_ENV = 'test';
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'inquiry-capture-mode-'));
+    try {
+      chmodSync(directory, 0o755);
+      process.env.E2E_INQUIRY_CAPTURE_DIR = directory;
+
+      expect(() => createInquiryCapture()).toThrow('Inquiry capture requires a private directory');
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
 
