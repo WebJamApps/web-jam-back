@@ -246,6 +246,7 @@ interface FollowUp { sentAt?: Date; type?: string; messageId?: string; eventId?:
 export interface OutreachDoc {
   _id?: unknown; venueId?: unknown; sentAt?: Date; step?: number; targetDates?: string; followUps?: FollowUp[];
   status?: string; templateUsed?: string; bookingPeriod?: string; targetWeekend?: TargetWeekend;
+  replyKind?: 'bounce' | null; outcomeAt?: Date; outcomeBy?: string;
 }
 
 // #923 — extends the enum with the outcome values a human (or #898's
@@ -731,14 +732,12 @@ function targetWeekendOverlapClause(tw: TargetWeekend): Record<string, unknown> 
   };
 }
 
-// #898 — the outcome values recordOutcome accepts. Deliberately narrower than
-// the full OUTREACH_STATUSES enum below: this endpoint records a HUMAN (or
-// /handle-gmails or auto-flip) DECISION about a pitch, not the sent/no-response
-// lifecycle states, which stay on updateOutreach.
-export const OUTCOME_VALUES = ['replied', 'interested', 'not-interested', 'booked', 'target-filled'];
+// Ordinary silence stays on updateOutreach. Only a confirmed bounce is an outcome.
+export const OUTCOME_VALUES = OUTREACH_STATUSES.filter(status => status !== 'sent');
 
 export interface OutcomeBody {
   status?: string;
+  reason?: string;
   bookedDate?: string;
   actor?: string;
   targetWeekend?: RawTargetWeekend;
@@ -1493,6 +1492,9 @@ class OutreachController extends Controller {
     if (!body.status || OUTCOME_VALUES.indexOf(body.status) === -1) {
       return `status must be one of ${OUTCOME_VALUES.join(', ')}`;
     }
+    if ((body.status === 'no-response') !== (body.reason === 'bounce')) {
+      return 'no-response and reason bounce must be supplied together';
+    }
     if (body.status === 'booked' && (!body.bookedDate || Number.isNaN(new Date(body.bookedDate).getTime()))) {
       return 'bookedDate (valid date) is required for a booked outcome';
     }
@@ -1502,11 +1504,60 @@ class OutreachController extends Controller {
     return '';
   }
 
-  // The venue-side effects of recording an outcome (#898) — split out of
-  // recordOutcome to keep its cognitive complexity down. All best-effort
-  // (mirrors recordBounce elsewhere in this file): the outreach status change
-  // already committed by the caller is the critical write; a venue hiccup
-  // here shouldn't undo it.
+  // Save the venue changes together. Compare the original notes at write time
+  // so a concurrent edit survives. The saved pitch stamp makes retries stable.
+  static async saveBounceVenue(id: string, record: OutreachDoc): Promise<boolean> {
+    const venueId = String(record.venueId);
+    const venue = await venueModel.findById(venueId);
+    if (!venue || !record.outcomeAt) return false;
+    const date = record.outcomeAt;
+    const line = `[${date.toISOString().slice(0, 10)}] Email delivery failed (bounce) for outreach ${id}. Outreach disabled.`;
+    const notes = String(venue.notes ?? '');
+    const touch: TouchRecord = {
+      date, type: 'outcome', outcome: 'no-response', outreachId: id, actor: record.outcomeBy,
+      targetWeekend: record.targetWeekend,
+    };
+    const saved = await venueModel.findOneAndUpdate(
+      { _id: venueId, notes: venue.notes ?? null },
+      {
+        $set: {
+          outreachEligible: false, lastModifiedBy: record.outcomeBy,
+          notes: notes.split('\n').includes(line) ? notes : [notes, line].filter(Boolean).join('\n'),
+        },
+        $addToSet: { touches: touch },
+      },
+    ) ?? await venueModel.findById(venueId);
+    if (saved?.outreachEligible !== false || !String(saved.notes).split('\n').includes(line)) return false;
+    return Array.isArray(saved.touches) && saved.touches.some((entry: TouchRecord) => {
+      if (entry.type !== touch.type || entry.outcome !== touch.outcome) return false;
+      return String(entry.outreachId) === id && entry.date?.getTime() === date.getTime() && entry.actor === touch.actor;
+    });
+  }
+
+  async recordBounce(id: string, update: Record<string, unknown>, res: Response): Promise<unknown> {
+    let record: OutreachDoc | null;
+    const unconfirmed = { message: 'Could not confirm the bounce outcome' };
+    try {
+      // A lost response or failed venue write must not stamp the pitch twice.
+      record = await this.model.findOneAndUpdate(
+        { _id: id, $nor: [{
+          status: 'no-response', replyKind: 'bounce', outcomeAt: { $type: 'date' }, outcomeBy: { $type: 'string' },
+        }] },
+        { ...update, replyKind: 'bounce' },
+      ) ?? await this.model.findById(id);
+    } catch {
+      return res.status(500).json(unconfirmed);
+    }
+    if (record?.status !== 'no-response' || record.replyKind !== 'bounce' || !record.outcomeBy) {
+      return res.status(500).json(unconfirmed);
+    }
+    try {
+      if (await OutreachController.saveBounceVenue(id, record)) return res.status(200).json(record);
+    } catch { /* Report the incomplete venue update without exposing database errors. */ }
+    return res.status(500).json({ message: 'Bounce recorded but venue eligibility, notes and timeline could not be confirmed. Retry the outcome.' });
+  }
+
+  // The other venue-side effects of recording an outcome (#898) are best-effort.
   //   - not-interested → venue.outreachEligible = false (PERMANENT — #980
   //     folded the old doNotContact flag into outreachEligible, now the SOLE
   //     stop/go gate) + a dated line appended to the venue's notes (never
@@ -1548,8 +1599,7 @@ class OutreachController extends Controller {
   }
 
   // POST /outreach/:id/outcome — the single choke point for recording an
-  // outcome on a pitch (#898, per #923's design). Sets status (interested /
-  // not-interested / booked / target-filled), stamps outcomeAt + outcomeBy,
+  // outcome on a pitch (#898, per #923's design). Sets status, stamps outcomeAt + outcomeBy,
   // clears the legacy next-touch date, writes the corresponding venue
   // timeline event, and runs the status-specific side effects documented on
   // applyOutcomeSideEffects above. Distinct from the generic updateOutreach
@@ -1581,10 +1631,13 @@ class OutreachController extends Controller {
     const parsedTargetWeekend = body.targetWeekend ? parseTargetWeekend(body.targetWeekend) : null;
     const existingTw = existing.targetWeekend ? parseTargetWeekend(existing.targetWeekend as RawTargetWeekend) : null;
     const update: Record<string, unknown> = {
-      status: body.status, outcomeAt, outcomeBy: actor, nextTouchDue: null, lastModifiedBy: actor,
+      outcomeAt, status: body.status, outcomeBy: actor, nextTouchDue: null, lastModifiedBy: actor,
     };
     if (bookedDate) update.bookedDate = bookedDate;
     if (!existingTw && parsedTargetWeekend) update.targetWeekend = parsedTargetWeekend;
+    if (body.reason === 'bounce') return this.recordBounce(req.params.id.toLowerCase(), update, res);
+    // A correction should leave the bounce queue without re-enabling outreach.
+    update.replyKind = null;
 
     let updated: OutreachDoc | null;
     try { updated = await this.model.findByIdAndUpdate(req.params.id, update) as unknown as OutreachDoc | null; } catch (e) {

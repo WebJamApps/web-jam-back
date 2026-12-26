@@ -39,7 +39,7 @@ const locationSchema = new Schema({
 //     for), so the UI can show "pitched for Sept 26" vs "pitched for Oct 10"
 //     distinctly per the rescope's example.
 //   - 'outcome': a recorded outcome (replied / interested / not-interested / booked /
-//     target-filled). Carries `outcome` (the recorded value), `targetWeekend`
+//     target-filled / no-response for a bounce). Carries `outcome`, `targetWeekend`
 //     (which pitch this outcome answers), and `bookedDate` when the outcome is
 //     'booked' (the actual gig date, distinct from the weekend range pitched).
 // `outreachId` links a touch back to the outreach record that generated it,
@@ -62,7 +62,7 @@ const touchSchema = new Schema({
   outcome: {
     type: String,
     required: false,
-    enum: ['replied', 'interested', 'not-interested', 'booked', 'target-filled'],
+    enum: ['replied', 'interested', 'not-interested', 'booked', 'target-filled', 'no-response'],
   },
   bookedDate: { type: Date, required: false },
   outreachId: { type: Schema.Types.ObjectId, ref: 'Outreach', required: false },
