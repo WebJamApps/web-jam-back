@@ -227,11 +227,11 @@ describe('Gate 2 binding to the run', () => {
   const body = { ...run, approver: 'Josh', draftFingerprints: [{ venueId, fingerprint: 'fp' }] };
 
   it('refuses (500) when the Gate 1 lookup fails, writing nothing', async () => {
-    vi.spyOn(venueApprovalModel, 'findOne').mockRejectedValue(new Error('connection reset'));
+    vi.spyOn(venueApprovalModel, 'findOne').mockRejectedValue(new Error('PRIVATE-X'));
     const write = vi.spyOn(draftApprovalModel, 'findOne');
     const result = await invoke('recordDraftApproval', { ...body, venueApprovalRevision: 'r1' });
     expect(result.status).toBe(500);
-    expect(result.payload.message).toContain('connection reset');
+    expect(result.payload).toEqual({ message: 'The Gate 1 venue approval could not be read.' });
     expect(write).not.toHaveBeenCalled();
   });
 
@@ -563,7 +563,7 @@ describe('a dispatch whose approval changes before a send', () => {
       dispatchId: 'x', batchId: 'april', targetWeekend: weekend, targetDates: run.targetDates, venueIds, attemptedVenueIds: [],
       venueApprovalId: 'v', draftApprovalId: 'd', venueApprovalRevision: 'r1', draftApprovalRevision: 'd1', status: 'pending',
     });
-    vi.spyOn(dispatchModel, 'findOneAndUpdate').mockResolvedValue(null);
+    vi.spyOn(dispatchModel, 'findOneAndUpdate').mockResolvedValue({});
   });
 
   it('sends nothing when the approval changes while the first recipient is resolved', async () => {
@@ -613,10 +613,11 @@ describe('a dispatch whose approval changes before a send', () => {
   });
 
   it('pauses (502) without sending when the approvals cannot be read before the first send', async () => {
-    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValueOnce({ ...approval }).mockRejectedValue(new Error('connection reset'));
+    vi.spyOn(venueApprovalModel, 'findOne').mockResolvedValueOnce({ ...approval }).mockRejectedValue(new Error('PRIVATE-X'));
     const result = await invoke('sendBatch', { dispatchId: 'x' });
     expect(result.status).toBe(502);
-    expect(result.payload.message).toContain('cannot read approval records: connection reset');
+    expect(result.payload.message).toContain('The batch approvals could not be checked.');
+    expect(JSON.stringify(result.payload)).not.toContain('PRIVATE-X');
     expect(dispatchModel.findOneAndUpdate).not.toHaveBeenCalledWith({ dispatchId: 'x' }, { $set: expect.objectContaining({ status: 'aborted' }) });
     expect(sendMail).not.toHaveBeenCalled();
   });
