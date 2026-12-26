@@ -16,7 +16,7 @@ import {
   type StripeEvent,
 } from './stripe-client.js';
 
-const SUBSCRIPTION_ID_RE = /^sub_[A-Za-z0-9_]{4,120}$/;
+const SUBSCRIPTION_ID_RE = /^sub_\w{4,120}$/;
 const ATTEMPT_COOKIE_NAME = 'webjam_supporter_attempt';
 
 function isValidStripeEvent(value: unknown): value is StripeEvent {

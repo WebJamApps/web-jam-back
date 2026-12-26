@@ -377,6 +377,55 @@ function invoiceMatchesCharge(
   return invoiceIds.has(inv.invoiceId);
 }
 
+function versionOf(doc: MusicMembershipRecord | null): number | null {
+  if (!doc) return null;
+  return typeof doc.docVersion === 'number' ? doc.docVersion : 0;
+}
+
+function paidInvoicePatch(
+  doc: MusicMembershipRecord, confirmed: ConfirmedInvoiceRecord, event: StripeEvent,
+  verifiedSub: StripeSubscription, priceId: string, email: string | null,
+): { patch: Record<string, unknown>; result: 'applied' | 'duplicate-invoice' } {
+  const docEventCreated = doc.lastEventCreated ?? 0;
+  const { inserted, invoices } = mergeConfirmedInvoice(doc.confirmedInvoices ?? [], confirmed);
+  const patch: Record<string, unknown> = {
+    confirmedInvoices: invoices,
+    currentPeriodEnd: effectivePaidThrough(invoices),
+    processedEventIds: appendBounded(doc.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS),
+    lastEventCreated: Math.max(docEventCreated, event.created),
+  };
+  if (event.created >= docEventCreated) patch.lastEventId = event.id;
+  if (email && !doc.email) patch.email = email;
+  const subStatus = normalizeMembershipStatus(verifiedSub.status, doc.status);
+  const itemPeriod = extractSubscriptionItemPeriod(verifiedSub, priceId);
+  patch.status = subStatus;
+  patch.cancelAtPeriodEnd = Boolean(verifiedSub.cancel_at_period_end);
+  patch.canceledAt = unixToDate(verifiedSub.canceled_at) ?? doc.canceledAt ?? null;
+  patch.endedAt = unixToDate(verifiedSub.ended_at) ?? doc.endedAt ?? null;
+  patch.currentPeriodStart = unixToDate(itemPeriod.start) ?? doc.currentPeriodStart ?? confirmed.periodStart;
+  if (subStatus === 'active') {
+    patch.paymentFailedAt = null;
+    patch.lastFailureInvoiceId = null;
+  }
+  return { patch, result: inserted ? 'applied' : 'duplicate-invoice' };
+}
+
+function applyRefundToInvoice(target: ConfirmedInvoiceRecord, charge: StripeCharge, eventDate: Date, paymentIntentId: string | null): void {
+  let amountRefunded = charge.refunded ? target.amountPaid : 0;
+  if (typeof charge.amount_refunded === 'number' && charge.amount_refunded >= 0) amountRefunded = charge.amount_refunded;
+  target.refundedAmount = Math.max(target.refundedAmount ?? 0, amountRefunded);
+  if (target.refundedAmount > 0 || charge.refunded) target.refundedAt ??= eventDate;
+  if (charge.refunded === true || target.refundedAmount >= target.amountPaid) target.fullyRefunded = true;
+  target.chargeIds = mergeUniqueStrings(target.chargeId ? [target.chargeId] : [], target.chargeIds, [charge.id]);
+  target.chargeId ??= charge.id;
+  if (paymentIntentId) {
+    target.paymentIntentIds = mergeUniqueStrings(
+      target.paymentIntentId ? [target.paymentIntentId] : [], target.paymentIntentIds, [paymentIntentId],
+    );
+    target.paymentIntentId ??= paymentIntentId;
+  }
+}
+
 function applyChargeRefundToInvoices(
   existingInvoices: readonly ConfirmedInvoiceRecord[],
   charge: StripeCharge,
@@ -400,26 +449,7 @@ function applyChargeRefundToInvoices(
   for (const target of invoices) {
     if (!invoiceMatchesCharge(target, chargeId, paymentIntentId, invoiceIdSet)) continue;
     matched = true;
-    const amountRefunded = typeof charge.amount_refunded === 'number' && charge.amount_refunded >= 0
-      ? charge.amount_refunded
-      : (charge.refunded ? target.amountPaid : 0);
-    target.refundedAmount = Math.max(target.refundedAmount ?? 0, amountRefunded);
-    if (target.refundedAmount > 0 || charge.refunded) {
-      target.refundedAt ??= eventDate;
-    }
-    if (charge.refunded === true || target.refundedAmount >= target.amountPaid) {
-      target.fullyRefunded = true;
-    }
-    target.chargeIds = mergeUniqueStrings(target.chargeId ? [target.chargeId] : [], target.chargeIds, [chargeId]);
-    target.chargeId ??= chargeId;
-    if (paymentIntentId) {
-      target.paymentIntentIds = mergeUniqueStrings(
-        target.paymentIntentId ? [target.paymentIntentId] : [],
-        target.paymentIntentIds,
-        [paymentIntentId],
-      );
-      target.paymentIntentId ??= paymentIntentId;
-    }
+    applyRefundToInvoice(target, charge, eventDate, paymentIntentId);
   }
   return { matched, invoices };
 }
@@ -430,6 +460,16 @@ function blocksNewSignup(liveStatus: MembershipStatus, doc: MusicMembershipRecor
   return isOverlappingSubscriptionStatus(liveStatus)
     || hasCurrentPaidMembership(doc, now)
     || isOverlappingSubscriptionStatus(doc.status);
+}
+
+function looksBlockingSignup(doc: MusicMembershipRecord, now: Date): boolean {
+  return hasCurrentPaidMembership(doc, now) || isOverlappingSubscriptionStatus(doc.status);
+}
+
+function reconciliationBlocksSignup(
+  status: MembershipStatus | null, reconciled: ReconciledSubscription | null, email: string, now: Date,
+): boolean {
+  return Boolean(status && reconciled?.doc && reconciled.liveEmail === email && blocksNewSignup(status, reconciled.doc, now));
 }
 
 function applyCustomerFieldsToPatch(
@@ -635,6 +675,197 @@ export class MembershipService {
     return { ok: true, url: safeUrl };
   }
 
+  private async hasBlockingLocalMembership(
+    verifiedEmail: string, client: StripeMembershipClient, config: SupporterConfig, now: Date,
+    decidedStatusBySubId: Map<string, MembershipStatus>,
+  ): Promise<boolean> {
+    const localDocs = await this.model.find({ email: verifiedEmail }).lean().exec() as MusicMembershipRecord[];
+    for (const localDoc of localDocs) {
+      const looksBlocking = looksBlockingSignup(localDoc, now);
+      if (!looksBlocking) continue;
+
+      // eslint-disable-next-line no-await-in-loop
+      const liveSub = await this.retrieveSubscriptionIfPresent(client, localDoc.stripeSubscriptionId);
+      if (!liveSub) continue;
+      if (!matchesMembershipPrice(extractSubscriptionPriceIds(liveSub), config.membershipPriceId)) {
+        continue;
+      }
+      // Do not pass verifiedEmail as fallback when refreshing a potentially stale
+      // local email match — verify the live customer email from Stripe first.
+      // eslint-disable-next-line no-await-in-loop
+      const reconciled = await this.reconcileSubscriptionRecord(liveSub, { now });
+      const refreshedStatus = reconciled?.subscription ? normalizeMembershipStatus(reconciled.subscription.status) : null;
+      // The stored email can be stale or a caller's fallback: block only on the email
+      // Stripe returned for the customer during this reconciliation.
+      if (!refreshedStatus || !reconciled?.doc || reconciled.liveEmail !== verifiedEmail) {
+        continue;
+      }
+      if (blocksNewSignup(refreshedStatus, reconciled.doc, now)) return true;
+      decidedStatusBySubId.set(liveSub.id, refreshedStatus);
+    }
+
+    return false;
+  }
+
+  private async retrieveSubscriptionIfPresent(client: StripeMembershipClient, id: string): Promise<StripeSubscription | null> {
+    try {
+      return await client.retrieveSubscription(id);
+    } catch (err) {
+      if (isNotFoundStripeError(err)) return null;
+      throw err;
+    }
+  }
+
+  private async inspectCheckoutCustomer(
+    customer: StripeCustomer, verifiedEmail: string, client: StripeMembershipClient,
+    config: SupporterConfig, now: Date, decidedStatusBySubId: Map<string, MembershipStatus>,
+  ): Promise<{ alreadyActive: boolean; customerHadMembershipSub: boolean }> {
+    const subs = await client.listSubscriptionsByCustomer(customer.id);
+    let customerHadMembershipSub = false;
+    for (const sub of subs) {
+      if (!matchesMembershipPrice(extractSubscriptionPriceIds(sub), config.membershipPriceId)) continue;
+      let refreshedStatus: MembershipStatus | null;
+      const firstLoopStatus = decidedStatusBySubId.get(sub.id);
+      if (firstLoopStatus !== undefined && firstLoopStatus === normalizeMembershipStatus(sub.status)) {
+        // The first loop's refresh and this listing agree on price and status, and that
+        // refresh already found it not blocking.
+        refreshedStatus = firstLoopStatus;
+      } else {
+        // Not decided by the first loop, or the listing disagrees with its refresh
+        // (another status, or back on the membership price): refresh again and decide.
+        // eslint-disable-next-line no-await-in-loop
+        const reconciled = await this.reconcileSubscriptionRecord(sub, {
+          fallbackEmail: verifiedEmail,
+          liveCustomer: customer,
+          now,
+        });
+        refreshedStatus = reconciled?.subscription ? normalizeMembershipStatus(reconciled.subscription.status) : null;
+        if (reconciliationBlocksSignup(refreshedStatus, reconciled, verifiedEmail, now)) {
+          return { alreadyActive: true, customerHadMembershipSub };
+        }
+      }
+      // Only a subscription still on the membership price after its refresh makes the
+      // customer a prior member.
+      if (refreshedStatus) customerHadMembershipSub = true;
+    }
+    return { alreadyActive: false, customerHadMembershipSub };
+  }
+
+  private async findCheckoutCustomer(
+    verifiedEmail: string, client: StripeMembershipClient, config: SupporterConfig, now: Date,
+  ): Promise<{ alreadyActive: boolean; customerId?: string }> {
+    // Refreshed status of each subscription the first loop decided not to block: still on
+    // the membership price, with the live Stripe customer holding the verified email. The
+    // customer loop reuses that decision only while its own listing agrees on the status.
+    const decidedStatusBySubId = new Map<string, MembershipStatus>();
+    if (await this.hasBlockingLocalMembership(verifiedEmail, client, config, now, decidedStatusBySubId)) {
+      return { alreadyActive: true };
+    }
+
+    const customers = await client.listCustomersByEmail(verifiedEmail);
+    const sortedCustomers = [...customers].sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
+    const priorMembershipCustomerIds: string[] = [];
+
+    for (const customer of sortedCustomers) {
+      // eslint-disable-next-line no-await-in-loop
+      const result = await this.inspectCheckoutCustomer(customer, verifiedEmail, client, config, now, decidedStatusBySubId);
+      if (result.alreadyActive) return { alreadyActive: true };
+      if (result.customerHadMembershipSub) priorMembershipCustomerIds.push(customer.id);
+    }
+
+    const customerId = await this.firstCustomerStillOwnedBy(client, priorMembershipCustomerIds, verifiedEmail);
+    return { alreadyActive: false, customerId };
+  }
+
+  private readCheckoutAttempt(
+    input: CheckoutInput, callerUserId: string | null, secret: string, now: Date,
+  ): { ok: true; token: ParsedAttemptToken | null } | { ok: false; error: CheckoutResult } {
+    let explicitAttemptToken: ParsedAttemptToken | null = null;
+    const rawExplicitAttempt = input.attemptToken;
+    const hasExplicitAttempt = rawExplicitAttempt !== undefined
+      && rawExplicitAttempt !== null
+      && String(rawExplicitAttempt).trim() !== '';
+    if (hasExplicitAttempt) {
+      if (typeof rawExplicitAttempt !== 'string') {
+        return { ok: false, error: { outcome: 'invalid', message: 'Invalid or expired checkout attemptToken' } };
+      }
+      const verifiedToken = verifySignedAttemptToken(rawExplicitAttempt, callerUserId, secret, now);
+      if (!verifiedToken.ok) {
+        const error: CheckoutResult = verifiedToken.reason === 'forbidden'
+          ? { outcome: 'forbidden', message: 'Checkout attemptToken does not match the signed-in account' }
+          : { outcome: 'invalid', message: 'Invalid or expired checkout attemptToken' };
+        return { ok: false, error };
+      }
+      explicitAttemptToken = verifiedToken.token;
+    }
+
+    let cookieAttemptToken: ParsedAttemptToken | null = null;
+    if (!explicitAttemptToken && input.cookieAttemptToken) {
+      const verifiedCookie = verifySignedAttemptToken(input.cookieAttemptToken, callerUserId, secret, now);
+      if (verifiedCookie.ok) {
+        cookieAttemptToken = verifiedCookie.token;
+      }
+    }
+    return { ok: true, token: explicitAttemptToken ?? cookieAttemptToken };
+  }
+
+  private prepareCheckoutAttempt(
+    input: CheckoutInput, callerUserId: string | null, secret: string, now: Date, rawIdempotencyKey: string,
+  ): { ok: true; idempotencyBinding: string; responseAttemptToken: ParsedAttemptToken } | { ok: false; error: CheckoutResult } {
+    const attempt = this.readCheckoutAttempt(input, callerUserId, secret, now);
+    if (!attempt.ok) return attempt;
+
+    // Anonymous checkout MUST carry a stable server-issued attemptToken (from
+    // POST /supporter/membership/attempt or the signed cookie) so simultaneous
+    // double-submissions share one Stripe Idempotency-Key while independent
+    // visitors always receive distinct Checkout Sessions.
+    // A verified caller's own idempotencyKey binds to their userId, so the attempt
+    // token may arrive in the body, in the cookie or not at all (and be echoed back
+    // from the first response) without changing the Stripe Idempotency-Key.
+    const activeAttemptToken = attempt.token;
+    let idempotencyBinding: string;
+    if (callerUserId && rawIdempotencyKey) {
+      idempotencyBinding = `user:${callerUserId}`;
+    } else if (activeAttemptToken) {
+      idempotencyBinding = `attempt:${activeAttemptToken.scope}:${activeAttemptToken.nonce}`;
+    } else if (!callerUserId) {
+      return { ok: false, error: {
+        outcome: 'invalid',
+        message: 'A server-issued attemptToken is required for anonymous checkout',
+      } };
+    } else {
+      return { ok: false, error: { outcome: 'invalid', message: 'A valid attemptToken or idempotencyKey is required' } };
+    }
+    const responseAttemptToken = activeAttemptToken ?? createSignedAttemptToken(callerUserId, secret, now);
+
+    return { ok: true, idempotencyBinding, responseAttemptToken };
+  }
+
+  private readCheckoutIdentity(input: CheckoutInput):
+    | { ok: true; rawIdempotencyKey: string; providedEmail: string | null; verifiedEmail: string | null; callerUserId: string | null }
+    | { ok: false; error: CheckoutResult } {
+    const rawIdempotencyKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
+    if (input.idempotencyKey !== undefined && input.idempotencyKey !== null && (!rawIdempotencyKey || !IDEMPOTENCY_KEY_RE.test(rawIdempotencyKey))) {
+      return { ok: false, error: { outcome: 'invalid', message: 'A valid idempotencyKey is required when provided' } };
+    }
+
+    let providedEmail: string | null = null;
+    if (input.email !== undefined && input.email !== null && String(input.email).trim() !== '') {
+      providedEmail = normalizeEmail(input.email);
+      if (!providedEmail) {
+        return { ok: false, error: { outcome: 'invalid', message: 'A valid email address is required when email is provided' } };
+      }
+    }
+
+    const verifiedEmail = normalizeEmail(input.verifiedEmail);
+    const callerUserId = verifiedEmail && input.callerUserId ? input.callerUserId : null;
+    if (verifiedEmail && providedEmail && providedEmail !== verifiedEmail) {
+      return { ok: false, error: { outcome: 'forbidden', message: 'Email does not match the verified signed-in account' } };
+    }
+
+    return { ok: true, rawIdempotencyKey, providedEmail, verifiedEmail, callerUserId };
+  }
+
   async startMembershipCheckout(input: CheckoutInput, allowedOrigins: readonly string[]): Promise<CheckoutResult> {
     const config = this.getConfig();
     const secret = attemptSigningSecret(config);
@@ -656,165 +887,28 @@ export class MembershipService {
       return { outcome: 'invalid', message: 'Valid successUrl and cancelUrl on an allowed artist-site origin are required' };
     }
 
-    const rawIdempotencyKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
-    if (input.idempotencyKey !== undefined && input.idempotencyKey !== null && (!rawIdempotencyKey || !IDEMPOTENCY_KEY_RE.test(rawIdempotencyKey))) {
-      return { outcome: 'invalid', message: 'A valid idempotencyKey is required when provided' };
-    }
-
-    let providedEmail: string | null = null;
-    if (input.email !== undefined && input.email !== null && String(input.email).trim() !== '') {
-      providedEmail = normalizeEmail(input.email);
-      if (!providedEmail) {
-        return { outcome: 'invalid', message: 'A valid email address is required when email is provided' };
-      }
-    }
-
-    const verifiedEmail = normalizeEmail(input.verifiedEmail);
-    const callerUserId = verifiedEmail && input.callerUserId ? input.callerUserId : null;
-    if (verifiedEmail && providedEmail && providedEmail !== verifiedEmail) {
-      return { outcome: 'forbidden', message: 'Email does not match the verified signed-in account' };
-    }
+    const identity = this.readCheckoutIdentity(input);
+    if (!identity.ok) return identity.error;
+    const { rawIdempotencyKey, providedEmail, verifiedEmail, callerUserId } = identity;
 
     const now = this.nowFn();
-    let explicitAttemptToken: ParsedAttemptToken | null = null;
-    const rawExplicitAttempt = input.attemptToken;
-    const hasExplicitAttempt = rawExplicitAttempt !== undefined
-      && rawExplicitAttempt !== null
-      && String(rawExplicitAttempt).trim() !== '';
-    if (hasExplicitAttempt) {
-      if (typeof rawExplicitAttempt !== 'string') {
-        return { outcome: 'invalid', message: 'Invalid or expired checkout attemptToken' };
-      }
-      const verifiedToken = verifySignedAttemptToken(rawExplicitAttempt, callerUserId, secret, now);
-      if (!verifiedToken.ok) {
-        return verifiedToken.reason === 'forbidden'
-          ? { outcome: 'forbidden', message: 'Checkout attemptToken does not match the signed-in account' }
-          : { outcome: 'invalid', message: 'Invalid or expired checkout attemptToken' };
-      }
-      explicitAttemptToken = verifiedToken.token;
-    }
-
-    let cookieAttemptToken: ParsedAttemptToken | null = null;
-    if (!explicitAttemptToken && input.cookieAttemptToken) {
-      const verifiedCookie = verifySignedAttemptToken(input.cookieAttemptToken, callerUserId, secret, now);
-      if (verifiedCookie.ok) {
-        cookieAttemptToken = verifiedCookie.token;
-      }
-    }
-
-    // Anonymous checkout MUST carry a stable server-issued attemptToken (from
-    // POST /supporter/membership/attempt or the signed cookie) so simultaneous
-    // double-submissions share one Stripe Idempotency-Key while independent
-    // visitors always receive distinct Checkout Sessions.
-    // A verified caller's own idempotencyKey binds to their userId, so the attempt
-    // token may arrive in the body, in the cookie or not at all (and be echoed back
-    // from the first response) without changing the Stripe Idempotency-Key.
-    const activeAttemptToken: ParsedAttemptToken | null = explicitAttemptToken ?? cookieAttemptToken;
-    let idempotencyBinding: string;
-    if (callerUserId && rawIdempotencyKey) {
-      idempotencyBinding = `user:${callerUserId}`;
-    } else if (activeAttemptToken) {
-      idempotencyBinding = `attempt:${activeAttemptToken.scope}:${activeAttemptToken.nonce}`;
-    } else if (!callerUserId) {
-      return {
-        outcome: 'invalid',
-        message: 'A server-issued attemptToken is required for anonymous checkout',
-      };
-    } else {
-      return { outcome: 'invalid', message: 'A valid attemptToken or idempotencyKey is required' };
-    }
-    const responseAttemptToken = activeAttemptToken ?? createSignedAttemptToken(callerUserId, secret, now);
+    const attempt = this.prepareCheckoutAttempt(input, callerUserId, secret, now, rawIdempotencyKey);
+    if (!attempt.ok) return attempt.error;
+    const { idempotencyBinding, responseAttemptToken } = attempt;
 
     const manageUrl = isSafePortalUrl(config.portalUrl);
     let reusedCustomerId: string | undefined;
-
-    // Customer lookup, stale-local-conflict refresh, overlapping-subscription detection,
-    // and customer reuse run ONLY when the caller proved ownership of the email address.
+    // Customer lookup and reuse require a verified email address.
     if (verifiedEmail) {
-      const alreadyActive: CheckoutResult = {
-        outcome: 'already_active',
-        message: 'An active or recoverable monthly membership already exists for your account. Use the portal to manage it.',
-        manageUrl,
-      };
-      // Refreshed status of each subscription the first loop decided not to block: still on
-      // the membership price, with the live Stripe customer holding the verified email. The
-      // customer loop reuses that decision only while its own listing agrees on the status.
-      const decidedStatusBySubId = new Map<string, MembershipStatus>();
-      const localDocs = await this.model.find({ email: verifiedEmail }).lean().exec() as MusicMembershipRecord[];
-      for (const localDoc of localDocs) {
-        const looksBlocking = hasCurrentPaidMembership(localDoc, now) || isOverlappingSubscriptionStatus(localDoc.status);
-        if (!looksBlocking) continue;
-
-        let liveSub: StripeSubscription | null = null;
-        try {
-          // eslint-disable-next-line no-await-in-loop
-          liveSub = await client.retrieveSubscription(localDoc.stripeSubscriptionId);
-        } catch (err) {
-          if (isNotFoundStripeError(err)) continue;
-          throw err;
-        }
-        if (!matchesMembershipPrice(extractSubscriptionPriceIds(liveSub), config.membershipPriceId)) {
-          continue;
-        }
-        // Do not pass verifiedEmail as fallback when refreshing a potentially stale
-        // local email match — verify the live customer email from Stripe first.
-        // eslint-disable-next-line no-await-in-loop
-        const reconciled = await this.reconcileSubscriptionRecord(liveSub, { now });
-        const refreshedStatus = reconciled?.subscription ? normalizeMembershipStatus(reconciled.subscription.status) : null;
-        // The stored email can be stale or a caller's fallback: block only on the email
-        // Stripe returned for the customer during this reconciliation.
-        if (!refreshedStatus || !reconciled?.doc || reconciled.liveEmail !== verifiedEmail) {
-          continue;
-        }
-        if (blocksNewSignup(refreshedStatus, reconciled.doc, now)) return alreadyActive;
-        decidedStatusBySubId.set(liveSub.id, refreshedStatus);
+      const customer = await this.findCheckoutCustomer(verifiedEmail, client, config, now);
+      if (customer.alreadyActive) {
+        return {
+          outcome: 'already_active',
+          message: 'An active or recoverable monthly membership already exists for your account. Use the portal to manage it.',
+          manageUrl,
+        };
       }
-
-      const customers = await client.listCustomersByEmail(verifiedEmail);
-      const sortedCustomers = [...customers].sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
-      const priorMembershipCustomerIds: string[] = [];
-
-      for (const customer of sortedCustomers) {
-        // eslint-disable-next-line no-await-in-loop
-        const subs = await client.listSubscriptionsByCustomer(customer.id);
-        let customerHadMembershipSub = false;
-        for (const sub of subs) {
-          if (!matchesMembershipPrice(extractSubscriptionPriceIds(sub), config.membershipPriceId)) continue;
-          let refreshedStatus: MembershipStatus | null;
-          const firstLoopStatus = decidedStatusBySubId.get(sub.id);
-          if (firstLoopStatus !== undefined && firstLoopStatus === normalizeMembershipStatus(sub.status)) {
-            // The first loop's refresh and this listing agree on price and status, and that
-            // refresh already found it not blocking.
-            refreshedStatus = firstLoopStatus;
-          } else {
-            // Not decided by the first loop, or the listing disagrees with its refresh
-            // (another status, or back on the membership price): refresh again and decide.
-            // eslint-disable-next-line no-await-in-loop
-            const reconciled = await this.reconcileSubscriptionRecord(sub, {
-              fallbackEmail: verifiedEmail,
-              liveCustomer: customer,
-              now,
-            });
-            refreshedStatus = reconciled?.subscription ? normalizeMembershipStatus(reconciled.subscription.status) : null;
-            if (
-              refreshedStatus
-              && reconciled?.doc
-              && reconciled.liveEmail === verifiedEmail
-              && blocksNewSignup(refreshedStatus, reconciled.doc, now)
-            ) {
-              return alreadyActive;
-            }
-          }
-          // Only a subscription still on the membership price after its refresh makes the
-          // customer a prior member.
-          if (refreshedStatus) customerHadMembershipSub = true;
-        }
-        if (customerHadMembershipSub) {
-          priorMembershipCustomerIds.push(customer.id);
-        }
-      }
-
-      reusedCustomerId = await this.firstCustomerStillOwnedBy(client, priorMembershipCustomerIds, verifiedEmail);
+      reusedCustomerId = customer.customerId;
     }
 
     const stripeIdempotencyKey = deriveStripeIdempotencyKey(
@@ -927,9 +1021,7 @@ export class MembershipService {
     // failure committed during retrieveSubscription or enrichInvoicePaymentLinks
     // triggers a live refresh inside the versioned update loop.
     const preExisting = await this.model.findOne({ stripeSubscriptionId: subscriptionId }).lean().exec() as MusicMembershipRecord | null;
-    let snapshotVersion: number | null = preExisting
-      ? (typeof preExisting.docVersion === 'number' ? preExisting.docVersion : 0)
-      : null;
+    let snapshotVersion = versionOf(preExisting);
     let snapshotEventCreated = preExisting?.lastEventCreated ?? 0;
 
     let liveSub: StripeSubscription | null;
@@ -989,33 +1081,7 @@ export class MembershipService {
         return null;
       }
 
-      const { inserted, invoices } = mergeConfirmedInvoice(doc.confirmedInvoices ?? [], confirmed);
-      const paidThrough = effectivePaidThrough(invoices);
-      const processedEventIds = appendBounded(doc.processedEventIds ?? [], event.id, MAX_PROCESSED_EVENTS);
-
-      const patch: Record<string, unknown> = {
-        confirmedInvoices: invoices,
-        currentPeriodEnd: paidThrough,
-        processedEventIds,
-        lastEventCreated: Math.max(docEventCreated, event.created),
-      };
-      if (event.created >= docEventCreated) {
-        patch.lastEventId = event.id;
-      }
-      if (email && !doc.email) patch.email = email;
-
-      const subStatus = normalizeMembershipStatus(verifiedSub.status, doc.status);
-      const itemPeriod = extractSubscriptionItemPeriod(verifiedSub, priceId);
-      patch.status = subStatus;
-      patch.cancelAtPeriodEnd = Boolean(verifiedSub.cancel_at_period_end);
-      patch.canceledAt = unixToDate(verifiedSub.canceled_at) ?? doc.canceledAt ?? null;
-      patch.endedAt = unixToDate(verifiedSub.ended_at) ?? doc.endedAt ?? null;
-      patch.currentPeriodStart = unixToDate(itemPeriod.start) ?? doc.currentPeriodStart ?? confirmed.periodStart;
-      if (subStatus === 'active') {
-        patch.paymentFailedAt = null;
-        patch.lastFailureInvoiceId = null;
-      }
-      return { patch, result: inserted ? 'applied' : 'duplicate-invoice' };
+      return paidInvoicePatch(doc, confirmed, event, verifiedSub, priceId, email);
     });
 
     if (verificationLost) {
@@ -1235,35 +1301,7 @@ export class MembershipService {
     const doc = await this.model.findOne({ $or: orFilters }).lean().exec() as MusicMembershipRecord | null;
     const eventDate = unixToDate(event.created) ?? this.nowFn();
 
-    if (!doc) {
-      const client = this.stripe();
-      if (!client) {
-        throw new StripeApiError(503, 'Stripe API client is not configured to resolve refunded charge');
-      }
-      const invoiceIds = await this.resolveInvoiceIdsForCharge(charge, client);
-      for (const invoiceId of invoiceIds) {
-        let invoice: StripeInvoice;
-        try {
-          // eslint-disable-next-line no-await-in-loop
-          invoice = await client.retrieveInvoice(invoiceId);
-        } catch (err) {
-          if (isNotFoundStripeError(err)) continue;
-          throw err;
-        }
-        const subId = extractInvoiceSubscriptionId(invoice);
-        if (!subId) continue;
-        // eslint-disable-next-line no-await-in-loop
-        const reconciled = await this.reconcileSubscription(subId, {
-          eventId: event.id,
-          refundedCharge: charge,
-          matchedInvoiceIds: [invoiceId],
-        });
-        if (reconciled.matched) {
-          return { handled: true, outcome: 'reconciled', subscriptionId: subId };
-        }
-      }
-      return { handled: false, outcome: 'ignored' };
-    }
+    if (!doc) return this.reconcileRefundedCharge(event, charge);
 
     const updated = await this.updateMembershipVersioned<'applied' | 'ignored'>(doc.stripeSubscriptionId, (latest) => {
       if (latest.processedEventIds.includes(event.id)) return null;
@@ -1288,6 +1326,30 @@ export class MembershipService {
       return { handled: true, outcome: 'duplicate-event', subscriptionId: doc.stripeSubscriptionId };
     }
     return { handled: true, outcome: updated.result === 'ignored' ? 'ignored' : 'applied', subscriptionId: doc.stripeSubscriptionId };
+  }
+
+  private async reconcileRefundedCharge(event: StripeEvent, charge: StripeCharge): Promise<WebhookProcessResult> {
+    const client = this.stripe();
+    if (!client) throw new StripeApiError(503, 'Stripe API client is not configured to resolve refunded charge');
+    const invoiceIds = await this.resolveInvoiceIdsForCharge(charge, client);
+    for (const invoiceId of invoiceIds) {
+      let invoice: StripeInvoice;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        invoice = await client.retrieveInvoice(invoiceId);
+      } catch (err) {
+        if (isNotFoundStripeError(err)) continue;
+        throw err;
+      }
+      const subId = extractInvoiceSubscriptionId(invoice);
+      if (!subId) continue;
+      // eslint-disable-next-line no-await-in-loop
+      const reconciled = await this.reconcileSubscription(subId, {
+        eventId: event.id, refundedCharge: charge, matchedInvoiceIds: [invoiceId],
+      });
+      if (reconciled.matched) return { handled: true, outcome: 'reconciled', subscriptionId: subId };
+    }
+    return { handled: false, outcome: 'ignored' };
   }
 
   private async handleCustomerUpdated(event: StripeEvent): Promise<WebhookProcessResult> {
@@ -1346,12 +1408,80 @@ export class MembershipService {
       }
     }
 
-    const outcome = !appliedAny ? 'duplicate-event' : (reconciledAny ? 'reconciled' : 'applied');
+    let outcome: 'duplicate-event' | 'reconciled' | 'applied' = 'duplicate-event';
+    if (appliedAny) outcome = reconciledAny ? 'reconciled' : 'applied';
     return {
       handled: true,
       outcome,
       subscriptionId: docs[0].stripeSubscriptionId,
     };
+  }
+
+  private async enrichReconciledInvoice(
+    rawConfirmed: ConfirmedInvoiceRecord, client: StripeMembershipClient,
+    opts: { now: Date; refundedCharge?: StripeCharge; matchedInvoiceIds?: readonly string[] },
+  ): Promise<ConfirmedInvoiceRecord> {
+    let enriched = await this.enrichInvoicePaymentLinks(rawConfirmed, client);
+
+    const chargeIdsToInspect = new Set<string>(enriched.chargeIds);
+    if (chargeIdsToInspect.size === 0 && (enriched.paymentIntentIds?.length ?? 0) > 0) {
+      for (const piId of enriched.paymentIntentIds ?? []) {
+        // eslint-disable-next-line no-await-in-loop
+        const pi = await client.retrievePaymentIntent(piId);
+        const latestChargeId = extractStripeId(pi.latest_charge);
+        if (latestChargeId) {
+          chargeIdsToInspect.add(latestChargeId);
+          enriched = {
+            ...enriched,
+            chargeId: enriched.chargeId ?? latestChargeId,
+            chargeIds: mergeUniqueStrings(enriched.chargeIds, [latestChargeId]),
+          };
+        }
+      }
+    }
+
+    for (const chargeId of chargeIdsToInspect) {
+      // Propagate transient Stripe errors instead of swallowing them as null.
+      // eslint-disable-next-line no-await-in-loop
+      const charge = await client.retrieveCharge(chargeId);
+      if ((charge.amount_refunded ?? 0) > 0 || charge.refunded) {
+        const applied = applyChargeRefundToInvoices([enriched], charge, opts.now, [enriched.invoiceId]);
+        enriched = applied.invoices[0];
+      }
+    }
+
+    if (opts.refundedCharge) {
+      const applied = applyChargeRefundToInvoices(
+        [enriched],
+        opts.refundedCharge,
+        opts.now,
+        opts.matchedInvoiceIds ?? [],
+      );
+      enriched = applied.invoices[0];
+    }
+
+    return enriched;
+  }
+
+  private async collectReconciliationInvoices(
+    subscriptionId: string, client: StripeMembershipClient, priceId: string,
+    opts: { now: Date; refundedCharge?: StripeCharge; matchedInvoiceIds?: readonly string[] },
+  ): Promise<{ historicalInvoiceEmail: string | null; confirmedInvoices: ConfirmedInvoiceRecord[] }> {
+    const invoices = await client.listInvoicesBySubscription(subscriptionId);
+    let historicalInvoiceEmail: string | null = null;
+    const confirmedInvoices: ConfirmedInvoiceRecord[] = [];
+
+    for (const inv of invoices) {
+      const invEmail = normalizeEmail(inv.customer_email);
+      if (!historicalInvoiceEmail && invEmail) historicalInvoiceEmail = invEmail;
+      const rawConfirmed = buildConfirmedInvoice(inv, priceId, opts.now);
+      if (!rawConfirmed) continue;
+      // eslint-disable-next-line no-await-in-loop
+      const enriched = await this.enrichReconciledInvoice(rawConfirmed, client, opts);
+      confirmedInvoices.push(enriched);
+    }
+
+    return { historicalInvoiceEmail, confirmedInvoices };
   }
 
   private async reconcileSubscriptionRecord(
@@ -1391,9 +1521,7 @@ export class MembershipService {
       snapshotCustomerEventCreated = opts.preExistingCustomerEventCreated ?? 0;
     } else {
       const preExisting = await this.model.findOne({ stripeSubscriptionId: sub.id }).lean().exec() as MusicMembershipRecord | null;
-      snapshotVersion = preExisting
-        ? (typeof preExisting.docVersion === 'number' ? preExisting.docVersion : 0)
-        : null;
+      snapshotVersion = versionOf(preExisting);
       snapshotCustomerEventCreated = preExisting?.lastCustomerEventCreated ?? 0;
     }
 
@@ -1418,98 +1546,54 @@ export class MembershipService {
       normalizeMembershipStatus(sub.status),
     );
 
-    const invoices = await client.listInvoicesBySubscription(sub.id);
-    let historicalInvoiceEmail: string | null = null;
-    const confirmedInvoices: ConfirmedInvoiceRecord[] = [];
-
-    for (const inv of invoices) {
-      const invEmail = normalizeEmail(inv.customer_email);
-      if (!historicalInvoiceEmail && invEmail) historicalInvoiceEmail = invEmail;
-      const rawConfirmed = buildConfirmedInvoice(inv, config.membershipPriceId, opts.now);
-      if (!rawConfirmed) continue;
-      // eslint-disable-next-line no-await-in-loop
-      let enriched = await this.enrichInvoicePaymentLinks(rawConfirmed, client);
-
-      const chargeIdsToInspect = new Set<string>(enriched.chargeIds);
-      if (chargeIdsToInspect.size === 0 && (enriched.paymentIntentIds?.length ?? 0) > 0) {
-        for (const piId of enriched.paymentIntentIds ?? []) {
-          // eslint-disable-next-line no-await-in-loop
-          const pi = await client.retrievePaymentIntent(piId);
-          const latestChargeId = extractStripeId(pi.latest_charge);
-          if (latestChargeId) {
-            chargeIdsToInspect.add(latestChargeId);
-            enriched = {
-              ...enriched,
-              chargeId: enriched.chargeId ?? latestChargeId,
-              chargeIds: mergeUniqueStrings(enriched.chargeIds, [latestChargeId]),
-            };
-          }
-        }
-      }
-
-      for (const chargeId of chargeIdsToInspect) {
-        // Propagate transient Stripe errors instead of swallowing them as null.
-        // eslint-disable-next-line no-await-in-loop
-        const charge = await client.retrieveCharge(chargeId);
-        if ((charge.amount_refunded ?? 0) > 0 || charge.refunded) {
-          const applied = applyChargeRefundToInvoices([enriched], charge, opts.now, [enriched.invoiceId]);
-          enriched = applied.invoices[0];
-        }
-      }
-
-      if (opts.refundedCharge) {
-        const applied = applyChargeRefundToInvoices(
-          [enriched],
-          opts.refundedCharge,
-          opts.now,
-          opts.matchedInvoiceIds ?? [],
-        );
-        enriched = applied.invoices[0];
-      }
-
-      confirmedInvoices.push(enriched);
-    }
+    const { historicalInvoiceEmail, confirmedInvoices } = await this.collectReconciliationInvoices(
+      sub.id, client, config.membershipPriceId, opts,
+    );
 
     let activeSub: StripeSubscription | null = sub;
-    const updated = await this.updateMembershipVersioned<'reconciled'>(sub.id, async (doc, attempt) => {
-      const currentVersion = typeof doc.docVersion === 'number' ? doc.docVersion : 0;
-      const docCustomerEventCreated = doc.lastCustomerEventCreated ?? 0;
-      const customerAdvanced = docCustomerEventCreated > snapshotCustomerEventCreated;
-      const racedBeforeWrite = snapshotVersion === null
-        ? (currentVersion > 0 || (doc.lastEventCreated ?? 0) > 0 || docCustomerEventCreated > 0 || doc.processedEventIds.length > 0)
-        : (currentVersion !== snapshotVersion || customerAdvanced);
-
-      let customerRefreshed = false;
-      if (attempt > 0 || racedBeforeWrite || inputsPredateBaseline) {
-        try {
-          const refreshedSub = await client.retrieveSubscription(sub.id);
-          activeSub = matchesMembershipPrice(extractSubscriptionPriceIds(refreshedSub), config.membershipPriceId)
-            ? refreshedSub
-            : null;
-        } catch (err) {
-          if (isNotFoundStripeError(err)) {
-            activeSub = null;
-          } else {
-            throw err;
-          }
+    const applyPaymentMethod = (doc: MusicMembershipRecord, active: StripeSubscription, patch: Record<string, unknown>) => {
+      const subPaymentMethodId = extractStripeId(active.default_payment_method);
+      if (subPaymentMethodId) {
+        patch.defaultPaymentMethodId = subPaymentMethodId;
+        if (subPaymentMethodId !== doc.defaultPaymentMethodId) {
+          patch.paymentMethodUpdatedAt = opts.now;
         }
-        try {
-          activeCustomer = await client.retrieveCustomer(customerId);
-          customerRefreshed = true;
-        } catch (err) {
-          if (isNotFoundStripeError(err)) {
-            activeCustomer = null;
-          } else {
-            throw err;
-          }
+      } else if (
+        activeCustomer?.invoice_settings
+        && Object.prototype.hasOwnProperty.call(activeCustomer.invoice_settings, 'default_payment_method')
+      ) {
+        const custPm = extractStripeId(activeCustomer.invoice_settings.default_payment_method);
+        if (custPm !== (doc.defaultPaymentMethodId ?? null)) {
+          patch.defaultPaymentMethodId = custPm;
+          patch.paymentMethodUpdatedAt = opts.now;
         }
-        liveEmail = (activeSub ? extractCustomerEmail(activeSub.customer) : null)
-          ?? normalizeEmail(activeCustomer?.email);
-        authoritativeEmail = liveEmail ?? normalizeEmail(opts.fallbackEmail);
-        snapshotVersion = currentVersion;
-        snapshotCustomerEventCreated = docCustomerEventCreated;
       }
-
+    };
+    const applyFailureStatus = (
+      doc: MusicMembershipRecord, active: StripeSubscription, nextStatus: MembershipStatus, patch: Record<string, unknown>,
+    ) => {
+      if (nextStatus === 'active') {
+        patch.paymentFailedAt = null;
+        patch.lastFailureInvoiceId = null;
+      } else if ((nextStatus === 'past_due' || nextStatus === 'unpaid') && opts.failedInvoice) {
+        // While Stripe confirms the subscription is failing, record a late failure only
+        // when it is no older than the stored one and is for the invoice Stripe lists as
+        // the subscription's latest, so an older failure never replaces a newer one.
+        const { failedAt, invoiceId } = opts.failedInvoice;
+        const storedFailedAt = doc.paymentFailedAt ? new Date(doc.paymentFailedAt).getTime() : Number.NaN;
+        const latestInvoiceId = extractStripeId(active.latest_invoice);
+        if (
+          (Number.isNaN(storedFailedAt) || failedAt.getTime() >= storedFailedAt)
+          && (!latestInvoiceId || latestInvoiceId === invoiceId)
+        ) {
+          patch.paymentFailedAt = failedAt;
+          patch.lastFailureInvoiceId = invoiceId;
+        }
+      }
+    };
+    const buildReconciliationPatch = (
+      doc: MusicMembershipRecord, customerAdvancedWithoutRefresh: boolean,
+    ): { patch: Record<string, unknown>; result: 'reconciled' } => {
       let mergedInvoices = [...(doc.confirmedInvoices ?? [])];
       // A subscription that a refresh found deleted or off the membership price gains no
       // new paid invoice, but invoices already stored still take the refunds read from
@@ -1538,7 +1622,6 @@ export class MembershipService {
 
       // Only write email/payment-method from customer when authoritative or refreshed,
       // never reverting a newer customer.updated commit with stale pre-lookup fields.
-      const customerAdvancedWithoutRefresh = !customerRefreshed && customerAdvanced;
       if (!customerAdvancedWithoutRefresh) {
         if (authoritativeEmail) {
           patch.email = authoritativeEmail;
@@ -1556,48 +1639,60 @@ export class MembershipService {
         patch.canceledAt = unixToDate(activeSub.canceled_at) ?? doc.canceledAt ?? null;
         patch.endedAt = unixToDate(activeSub.ended_at) ?? doc.endedAt ?? null;
 
-        if (!customerAdvancedWithoutRefresh) {
-          const subPaymentMethodId = extractStripeId(activeSub.default_payment_method);
-          if (subPaymentMethodId) {
-            patch.defaultPaymentMethodId = subPaymentMethodId;
-            if (subPaymentMethodId !== doc.defaultPaymentMethodId) {
-              patch.paymentMethodUpdatedAt = opts.now;
-            }
-          } else if (
-            activeCustomer?.invoice_settings
-            && Object.prototype.hasOwnProperty.call(activeCustomer.invoice_settings, 'default_payment_method')
-          ) {
-            const custPm = extractStripeId(activeCustomer.invoice_settings.default_payment_method);
-            if (custPm !== (doc.defaultPaymentMethodId ?? null)) {
-              patch.defaultPaymentMethodId = custPm;
-              patch.paymentMethodUpdatedAt = opts.now;
-            }
-          }
-        }
+        if (!customerAdvancedWithoutRefresh) applyPaymentMethod(doc, activeSub, patch);
 
-        if (nextStatus === 'active') {
-          patch.paymentFailedAt = null;
-          patch.lastFailureInvoiceId = null;
-        } else if ((nextStatus === 'past_due' || nextStatus === 'unpaid') && opts.failedInvoice) {
-          // While Stripe confirms the subscription is failing, record a late failure only
-          // when it is no older than the stored one and is for the invoice Stripe lists as
-          // the subscription's latest, so an older failure never replaces a newer one.
-          const { failedAt, invoiceId } = opts.failedInvoice;
-          const storedFailedAt = doc.paymentFailedAt ? new Date(doc.paymentFailedAt).getTime() : Number.NaN;
-          const latestInvoiceId = extractStripeId(activeSub.latest_invoice);
-          if (
-            (Number.isNaN(storedFailedAt) || failedAt.getTime() >= storedFailedAt)
-            && (!latestInvoiceId || latestInvoiceId === invoiceId)
-          ) {
-            patch.paymentFailedAt = failedAt;
-            patch.lastFailureInvoiceId = invoiceId;
-          }
-        }
+        applyFailureStatus(doc, activeSub, nextStatus, patch);
       }
       if (opts.eventId) {
         patch.processedEventIds = appendBounded(doc.processedEventIds ?? [], opts.eventId, MAX_PROCESSED_EVENTS);
       }
       return { patch, result: 'reconciled' };
+    };
+    const refreshReconciliation = async (currentVersion: number, docCustomerEventCreated: number): Promise<boolean> => {
+      let refreshed = false;
+      try {
+        const refreshedSub = await client.retrieveSubscription(sub.id);
+        activeSub = matchesMembershipPrice(extractSubscriptionPriceIds(refreshedSub), config.membershipPriceId)
+          ? refreshedSub
+          : null;
+      } catch (err) {
+        if (isNotFoundStripeError(err)) {
+          activeSub = null;
+        } else {
+          throw err;
+        }
+      }
+      try {
+        activeCustomer = await client.retrieveCustomer(customerId);
+        refreshed = true;
+      } catch (err) {
+        if (isNotFoundStripeError(err)) {
+          activeCustomer = null;
+        } else {
+          throw err;
+        }
+      }
+      liveEmail = (activeSub ? extractCustomerEmail(activeSub.customer) : null)
+        ?? normalizeEmail(activeCustomer?.email);
+      authoritativeEmail = liveEmail ?? normalizeEmail(opts.fallbackEmail);
+      snapshotVersion = currentVersion;
+      snapshotCustomerEventCreated = docCustomerEventCreated;
+      return refreshed;
+    };
+    const updated = await this.updateMembershipVersioned<'reconciled'>(sub.id, async (doc, attempt) => {
+      const currentVersion = typeof doc.docVersion === 'number' ? doc.docVersion : 0;
+      const docCustomerEventCreated = doc.lastCustomerEventCreated ?? 0;
+      const customerAdvanced = docCustomerEventCreated > snapshotCustomerEventCreated;
+      const racedBeforeWrite = snapshotVersion === null
+        ? (currentVersion > 0 || (doc.lastEventCreated ?? 0) > 0 || docCustomerEventCreated > 0 || doc.processedEventIds.length > 0)
+        : (currentVersion !== snapshotVersion || customerAdvanced);
+
+      let customerRefreshed = false;
+      if (attempt > 0 || racedBeforeWrite || inputsPredateBaseline) {
+        customerRefreshed = await refreshReconciliation(currentVersion, docCustomerEventCreated);
+      }
+
+      return buildReconciliationPatch(doc, !customerRefreshed && customerAdvanced);
     });
 
     return { doc: updated.doc, subscription: activeSub, liveEmail };
@@ -1616,9 +1711,7 @@ export class MembershipService {
     if (!client) throw new Error('Stripe client is not configured');
     const now = this.nowFn();
     const preExisting = await this.model.findOne({ stripeSubscriptionId: subscriptionId }).lean().exec() as MusicMembershipRecord | null;
-    const preExistingVersion = preExisting
-      ? (typeof preExisting.docVersion === 'number' ? preExisting.docVersion : 0)
-      : null;
+    const preExistingVersion = versionOf(preExisting);
     const preExistingCustomerEventCreated = preExisting?.lastCustomerEventCreated ?? 0;
 
     const sub = await client.retrieveSubscription(subscriptionId);
