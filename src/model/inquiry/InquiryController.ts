@@ -1,5 +1,5 @@
 import { reportFailure } from '#src/lib/private-errors.js';
-import nodemailer, { Transporter } from 'nodemailer';
+import nodemailer, { type SendMailOptions, type Transporter } from 'nodemailer';
 import { Request, Response } from 'express';
 import { DEFAULT_ARTIST, normalizeArtist } from '#src/lib/artist.js';
 import { isAllowedOrigin, readStaticOrigins } from '#src/lib/cors.js';
@@ -66,14 +66,18 @@ export function googlePlacesKeyForArtist(artist: unknown): string | undefined {
     : process.env.GOOGLE_PLACES_API_KEY;
 }
 
+export interface InquiryTransport {
+  sendMail(message: SendMailOptions): Promise<unknown>;
+}
+
 export interface InquiryControllerOptions {
-  transporter?: Transporter;
+  transporter?: InquiryTransport;
 }
 
 class InquiryController {
   private transporters = new Map<string, Transporter>();
 
-  private testTransporter?: Transporter;
+  private testTransporter?: InquiryTransport;
 
   constructor(options: InquiryControllerOptions = {}) {
     this.testTransporter = options.transporter;
