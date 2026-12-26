@@ -1,7 +1,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import fs from 'node:fs';
 import path from 'node:path';
+import express from 'express';
 import mongoose from 'mongoose';
+import request from '../../helpers/api.js';
 
 // The real page check, which one test makes fail outright (web-jam-back#1314).
 vi.mock('#src/model/outreach/outreach-report-privacy.js', async importOriginal => {
@@ -15,9 +17,11 @@ const { default: reportModel } = await import('#src/model/outreach/outreach-repo
 const { cleanReportHtml } = await import('#src/model/outreach/outreach-report-privacy.js');
 const { default: routeUtils } = await import('#src/lib/routeUtils.js');
 const { default: authUtils } = await import('#src/auth/authUtils.js');
+const { default: router } = await import('#src/model/outreach/outreach-router.js');
 
 const c = controller as any;
 const oid = () => new mongoose.Types.ObjectId().toString();
+const MISSING_USER = { message: 'user not found' };
 
 // A page the report writer rendered from fictional records with no private notes. Any other HTML is
 // refused (web-jam-back#1314); outreach-report-router.spec.ts covers what is refused and cleaned.
@@ -284,13 +288,34 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
     });
   });
 
+  describe('report permission lookups through the signed-in routes', () => {
+    const app = express().use('/outreach', router);
+
+    it.each(['get', 'delete'] as const)('stops %s before report storage if the user lookup fails', async method => {
+      const userId = oid();
+      vi.spyOn(authUtils, 'ensureAuthenticated').mockImplementation(async req => { req.user = userId; });
+      vi.spyOn(userModel, 'findById').mockRejectedValue(new Error('PRIVATE-X'));
+      const list = vi.spyOn(reportModel, 'listIndex').mockResolvedValue([]);
+      const remove = vi.spyOn(reportModel, 'findOneAndDelete').mockResolvedValue(null);
+
+      const response = method === 'get'
+        ? await request(app).get('/outreach/report')
+        : await request(app).delete('/outreach/report/2026-10-16-to-2026-10-18');
+      expect(userModel.findById).toHaveBeenCalledWith(userId);
+      expect(response.status).toBe(500);
+      expect(response.body).toEqual({ message: 'Outreach permissions could not be checked.' });
+      expect(list).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+    });
+  });
+
   describe('GET /outreach/report (listReports, web-jam-back#1084)', () => {
-    it('rejects unauthenticated requests (401)', async () => {
+    it('rejects a missing user (401)', async () => {
       (userModel as any).findById = vi.fn(() => Promise.resolve(null));
       const req: any = { user: oid() };
       await c.listReports(req, resStub);
       expect(status).toBe(401);
-      expect(payload.message).toContain('user not found');
+      expect(payload).toEqual(MISSING_USER);
     });
 
     it('rejects a non-administrator holding outreach:* capabilities (403) — an agent capability is not an admin login', async () => {
@@ -298,7 +323,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
       const req: any = { user: oid() };
       await c.listReports(req, resStub);
       expect(status).toBe(403);
-      expect(payload.message).toContain('administrator login required');
+      expect(payload).toEqual({ message: 'administrator login required' });
     });
 
     it('rejects a plain user with no admin role (403)', async () => {
@@ -306,7 +331,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
       const req: any = { user: oid() };
       await c.listReports(req, resStub);
       expect(status).toBe(403);
-      expect(payload.message).toContain('administrator login required');
+      expect(payload).toEqual({ message: 'administrator login required' });
     });
 
     it('allows a JaM-admin login and returns records without htmlContent, newest updated_at first', async () => {
@@ -338,11 +363,11 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
 
     it('returns 500 when the database throws', async () => {
       asAdmin();
-      reportModel.listIndex = vi.fn(() => Promise.reject(new Error('Mongo read error')));
+      vi.spyOn(reportModel, 'listIndex').mockRejectedValue(new Error('PRIVATE-X'));
       const req: any = { user: oid() };
       await c.listReports(req, resStub);
       expect(status).toBe(500);
-      expect(payload.message).toBe('Mongo read error');
+      expect(payload).toEqual({ message: 'Outreach reports could not be listed.' });
     });
   });
 
@@ -433,11 +458,12 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
   });
 
   describe('DELETE /outreach/report/:weekend (deleteReport)', () => {
-    it('rejects unauthenticated requests (401)', async () => {
+    it('rejects a missing user (401)', async () => {
       (userModel as any).findById = vi.fn(() => Promise.resolve(null));
       const req: any = { user: oid(), params: { weekend: '2026-10-16-to-2026-10-18' } };
       await c.deleteReport(req, resStub);
       expect(status).toBe(401);
+      expect(payload).toEqual(MISSING_USER);
     });
 
     it('rejects unauthorized users without outreach privileges (403)', async () => {
@@ -445,6 +471,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
       const req: any = { user: oid(), params: { weekend: '2026-10-16-to-2026-10-18' } };
       await c.deleteReport(req, resStub);
       expect(status).toBe(403);
+      expect(payload).toEqual({ message: 'missing outreach:create/outreach:edit/outreach:delete/outreach:approve capability' });
     });
 
     it('returns 400 when weekend param is missing/empty', async () => {
@@ -452,7 +479,7 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
       const req: any = { user: oid(), params: { weekend: '   ' } };
       await c.deleteReport(req, resStub);
       expect(status).toBe(400);
-      expect(payload.message).toContain('weekend parameter is required');
+      expect(payload).toEqual({ message: 'weekend parameter is required' });
     });
 
     it('returns 404 when report to delete is not found', async () => {
@@ -476,11 +503,11 @@ describe('Outreach Report Endpoints (web-jam-back#1052)', () => {
 
     it('returns 500 when database throws on delete', async () => {
       asAgent();
-      (reportModel as any).findOneAndDelete = vi.fn(() => Promise.reject(new Error('Mongo delete error')));
+      vi.spyOn(reportModel, 'findOneAndDelete').mockRejectedValue(new Error('PRIVATE-X'));
       const req: any = { user: oid(), params: { weekend: '2026-10-16-to-2026-10-18' } };
       await c.deleteReport(req, resStub);
       expect(status).toBe(500);
-      expect(payload.message).toBe('Mongo delete error');
+      expect(payload).toEqual({ message: 'The outreach report could not be deleted.' });
     });
 
     // web-jam-back#1084 acceptance criterion: "the index holds no record of

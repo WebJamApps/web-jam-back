@@ -69,6 +69,8 @@ const VERIFICATION_FAILURE = 'The approved drafts could not be verified.';
 const WEEKEND_HISTORY_FAILURE = 'Pitch history for this weekend could not be checked.';
 const GATE_ONE_READ_FAILURE = 'The Gate 1 venue approval could not be read.';
 const UNRECORDED_PITCH = 'The mail service accepted this pitch, but its outreach record could not be saved. Check Sent mail before any resend.';
+const PERMISSION_CHECK_FAILED = 'Outreach permissions could not be checked.';
+const RECORD_READ_FAILED = 'The outreach record could not be read.';
 
 const ALLOWED_ROLES = ['JaM-admin', 'Developer'];
 // Read/list endpoints: any outreach capability (incl. a pure approver) gets in.
@@ -1322,8 +1324,8 @@ class OutreachController extends Controller {
   // (web-jam-back#1109) — used by the send gate, never by read/draft paths.
   async authorize(req: AuthRequest, required: string[], refuseAgents = false): Promise<AuthzResult> { // eslint-disable-line class-methods-use-this
     let user: AuthedUser | null;
-    try { user = await userModel.findById(req.user || '') as unknown as AuthedUser | null; } catch (e) {
-      return { status: 500, message: (e as Error).message };
+    try { user = await userModel.findById(req.user || '') as unknown as AuthedUser | null; } catch {
+      return { status: 500, message: PERMISSION_CHECK_FAILED };
     }
     if (!user) return { status: 401, message: 'user not found' };
     if (refuseAgents && isAiAgentAccount(user)) return { status: 403, message: 'AI agents may draft but never send' };
@@ -1339,8 +1341,8 @@ class OutreachController extends Controller {
   // ALLOWED_ROLES admin fallback venue/template/gig/promo controllers use.
   async authorizeAdmin(req: AuthRequest): Promise<AuthzResult> { // eslint-disable-line class-methods-use-this
     let user: AuthedUser | null;
-    try { user = await userModel.findById(req.user || '') as unknown as AuthedUser | null; } catch (e) {
-      return { status: 500, message: (e as Error).message };
+    try { user = await userModel.findById(req.user || '') as unknown as AuthedUser | null; } catch {
+      return { status: 500, message: PERMISSION_CHECK_FAILED };
     }
     if (!user) return { status: 401, message: 'user not found' };
     if (ALLOWED_ROLES.indexOf(user.userType || '') === -1) {
@@ -1372,8 +1374,8 @@ class OutreachController extends Controller {
     if (guardErr) return res.status(guardErr.status).json({ message: guardErr.message });
     const query = (req.query || {}) as Record<string, unknown>;
     let records: Record<string, unknown>[];
-    try { records = await this.model.find(OutreachController.buildListFilter(query)); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { records = await this.model.find(OutreachController.buildListFilter(query)); } catch {
+      return res.status(500).json({ message: 'Outreach records could not be listed.' });
     }
     return res.status(200).json(records);
   }
@@ -1384,7 +1386,9 @@ class OutreachController extends Controller {
     if (guardErr) return res.status(guardErr.status).json({ message: guardErr.message });
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ message: 'Find id is invalid' });
     let doc;
-    try { doc = await this.model.findById(req.params.id); } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    try { doc = await this.model.findById(req.params.id); } catch {
+      return res.status(500).json({ message: RECORD_READ_FAILED });
+    }
     if (!doc) return res.status(400).json({ message: 'nothing found with id provided' });
     return res.status(200).json(doc);
   }
@@ -1411,8 +1415,8 @@ class OutreachController extends Controller {
     if (body.status !== undefined && body.status !== 'sent') update.nextTouchDue = null;
     if (body.gmailThreadId !== undefined) update.gmailThreadId = body.gmailThreadId;
     let doc;
-    try { doc = await this.model.findByIdAndUpdate(req.params.id, update); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { doc = await this.model.findByIdAndUpdate(req.params.id, update); } catch {
+      return res.status(500).json({ message: 'The outreach record could not be updated.' });
     }
     if (!doc) return res.status(400).json({ message: 'Id Not Found' });
     return res.status(200).json(doc);
@@ -1636,8 +1640,8 @@ class OutreachController extends Controller {
     const bookedDate = body.status === 'booked' ? new Date(body.bookedDate as string) : undefined;
 
     let existing: OutreachDoc | null;
-    try { existing = await this.model.findById(req.params.id) as unknown as OutreachDoc | null; } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { existing = await this.model.findById(req.params.id) as unknown as OutreachDoc | null; } catch {
+      return res.status(500).json({ message: RECORD_READ_FAILED });
     }
     if (!existing) return res.status(400).json({ message: 'Id Not Found' });
 
@@ -1658,8 +1662,8 @@ class OutreachController extends Controller {
     update.replyKind = null;
 
     let updated: OutreachDoc | null;
-    try { updated = await this.model.findByIdAndUpdate(req.params.id, update) as unknown as OutreachDoc | null; } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { updated = await this.model.findByIdAndUpdate(req.params.id, update) as unknown as OutreachDoc | null; } catch {
+      return res.status(500).json({ message: 'The outreach outcome could not be saved.' });
     }
     if (!updated) return res.status(400).json({ message: 'Id Not Found' });
 
@@ -1678,8 +1682,8 @@ class OutreachController extends Controller {
       return res.status(400).json({ message: 'Delete id is invalid' });
     }
     let doc;
-    try { doc = await this.model.findByIdAndDelete(req.params.id); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { doc = await this.model.findByIdAndDelete(req.params.id); } catch {
+      return res.status(500).json({ message: 'The outreach record could not be deleted.' });
     }
     if (!doc) return res.status(400).json({ message: 'Id Not Found' });
     return res.status(200).json(doc);
@@ -2688,12 +2692,16 @@ class OutreachController extends Controller {
       // Stored exact pins only; MongoDB excludes venues without a location.
       if (radius.location) filter.location = radius.location;
       venues = await venueModel.find(filter);
-    } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    } catch {
+      return res.status(500).json({ message: 'Candidate venues could not be listed.' });
+    }
 
     let states: Map<string, PitchEligibility>;
     try {
       states = await this.pitchStatesForWeekend(venues.map((venue) => String(venue._id)), tw);
-    } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    } catch {
+      return res.status(500).json({ message: 'Pitch history for candidate venues could not be checked.' });
+    }
     let candidates = venues.filter((v) => states.get(String(v._id))?.open);
 
     // #958/#980 — one extra gig query total (not per-venue): feeds both the
@@ -2702,7 +2710,9 @@ class OutreachController extends Controller {
     let gigs: LinkableGig[];
     try {
       gigs = await gigModel.find(JOSH_GIGS_FILTER) as unknown as LinkableGig[];
-    } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    } catch {
+      return res.status(500).json({ message: 'Gigs for candidate venues could not be checked.' });
+    }
     candidates = OutreachController.excludeUpcomingGigVenues(
       candidates as unknown as (LinkableVenue & { gigInterval?: number })[],
       gigs,
@@ -2864,7 +2874,9 @@ class OutreachController extends Controller {
           { replyKind: 'bounce' },
         ],
       });
-    } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    } catch {
+      return res.status(500).json({ message: 'Pending outreach replies could not be listed.' });
+    }
     const pending: Record<string, unknown>[] = [];
     for (const r of records) {
       if (r.replyKind !== 'bounce') { pending.push(r); continue; }
@@ -2893,8 +2905,8 @@ class OutreachController extends Controller {
     const venueUpdate: Record<string, unknown> = { lastModifiedBy: actor };
     if (bookingStatus !== undefined && bookingStatus !== null) venueUpdate.bookingStatus = bookingStatus;
     if (Object.keys(venueUpdate).length === 1) return null;
-    try { await venueModel.findByIdAndUpdate(String(o.venueId), venueUpdate); } catch (e) {
-      return { status: 500, message: (e as Error).message };
+    try { await venueModel.findByIdAndUpdate(String(o.venueId), venueUpdate); } catch {
+      return { status: 500, message: 'The suggested venue changes could not be saved.' };
     }
     return null;
   }
@@ -2913,8 +2925,8 @@ class OutreachController extends Controller {
       lastModifiedBy: actor,
     };
     let updated;
-    try { updated = await this.model.findByIdAndUpdate(id, update); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { updated = await this.model.findByIdAndUpdate(id, update); } catch {
+      return res.status(500).json({ message: 'The outreach record could not be reopened.' });
     }
     return res.status(200).json(updated);
   }
@@ -2936,8 +2948,8 @@ class OutreachController extends Controller {
       bookingStatus?: string; dismiss?: boolean; reopen?: boolean; actor?: string;
     };
     let o: OutreachDoc | null;
-    try { o = await this.model.findById(req.params.id) as unknown as OutreachDoc | null; } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { o = await this.model.findById(req.params.id) as unknown as OutreachDoc | null; } catch {
+      return res.status(500).json({ message: RECORD_READ_FAILED });
     }
     if (!o) return res.status(400).json({ message: 'Id Not Found' });
     const actor = resolveActor(req, body);
@@ -2955,7 +2967,9 @@ class OutreachController extends Controller {
     let updated;
     try {
       updated = await this.model.findByIdAndUpdate(req.params.id, { 'suggestion.reviewed': true, lastModifiedBy: actor });
-    } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    } catch {
+      return res.status(500).json({ message: 'The suggestion could not be marked as reviewed.' });
+    }
     return res.status(200).json(updated);
   }
 
@@ -3030,8 +3044,8 @@ class OutreachController extends Controller {
     try {
       const records = await outreachReportModel.listIndex();
       return res.status(200).json(records);
-    } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    } catch {
+      return res.status(500).json({ message: 'Outreach reports could not be listed.' });
     }
   }
 
@@ -3094,8 +3108,8 @@ class OutreachController extends Controller {
         return res.status(404).json({ message: `Outreach report for weekend '${trimmedWeekend}' not found` });
       }
       return res.status(200).json({ message: `Outreach report for weekend '${trimmedWeekend}' deleted successfully` });
-    } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    } catch {
+      return res.status(500).json({ message: 'The outreach report could not be deleted.' });
     }
   }
 

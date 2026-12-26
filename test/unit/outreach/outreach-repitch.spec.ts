@@ -272,6 +272,7 @@ describe('candidates, single pitches and batches share the weekend policy (#1170
     vi.mocked(outreachModel.find).mockRejectedValue(new Error('PRIVATE-X'));
     const candidates = await invoke(c.getCandidates, {}, { targetWeekend: weekend });
     expect(candidates.status).toBe(500);
+    expect(candidates.payload).toEqual({ message: 'Pitch history for candidate venues could not be checked.' });
 
     const pitch = await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] });
     expect(pitch.status).toBe(500);
