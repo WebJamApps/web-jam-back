@@ -92,6 +92,8 @@ export interface StripeSubscriptionItem {
   current_period_end?: number | null;
 }
 
+type StripeIdReference = string | { id: string } | null;
+
 export interface StripeSubscription {
   id: string;
   customer: string | { id: string; email?: string | null };
@@ -101,8 +103,8 @@ export interface StripeSubscription {
   current_period_end?: number | null;
   canceled_at?: number | null;
   ended_at?: number | null;
-  default_payment_method?: string | { id: string } | null;
-  latest_invoice?: string | { id: string } | null;
+  default_payment_method?: StripeIdReference;
+  latest_invoice?: StripeIdReference;
   metadata?: Record<string, string>;
   items?: { data?: StripeSubscriptionItem[] };
 }
@@ -115,33 +117,33 @@ export interface StripeInvoiceLine {
 
 export interface StripePaymentIntent {
   id: string;
-  latest_charge?: string | { id: string } | null;
+  latest_charge?: StripeIdReference;
 }
 
 export interface StripeInvoicePayment {
   id: string;
-  invoice?: string | { id: string } | null;
+  invoice?: StripeIdReference;
   status?: string | null;
   payment?: {
     type?: string | null;
     payment_intent?: string | StripePaymentIntent | null;
-    charge?: string | { id: string } | null;
+    charge?: StripeIdReference;
   } | null;
 }
 
 export interface StripeInvoice {
   id: string;
-  customer?: string | { id: string } | null;
+  customer?: StripeIdReference;
   customer_email?: string | null;
-  subscription?: string | { id: string } | null;
-  parent?: { subscription_details?: { subscription?: string | { id: string } | null } | null } | null;
+  subscription?: StripeIdReference;
+  parent?: { subscription_details?: { subscription?: StripeIdReference } | null } | null;
   status?: string | null;
   amount_paid?: number | null;
   currency?: string | null;
   period_start?: number | null;
   period_end?: number | null;
-  charge?: string | { id: string } | null;
-  payment_intent?: string | { id: string } | null;
+  charge?: StripeIdReference;
+  payment_intent?: StripeIdReference;
   payments?: { data?: StripeInvoicePayment[] } | null;
   status_transitions?: { paid_at?: number | null } | null;
   lines?: { data?: StripeInvoiceLine[] };
@@ -150,19 +152,19 @@ export interface StripeInvoice {
 export interface StripeCheckoutSession {
   id: string;
   mode?: string | null;
-  customer?: string | { id: string } | null;
+  customer?: StripeIdReference;
   customer_email?: string | null;
   customer_details?: { email?: string | null } | null;
-  subscription?: string | { id: string } | null;
+  subscription?: StripeIdReference;
   payment_status?: string | null;
   metadata?: Record<string, string>;
 }
 
 export interface StripeCharge {
   id: string;
-  customer?: string | { id: string } | null;
-  invoice?: string | { id: string } | null;
-  payment_intent?: string | { id: string } | null;
+  customer?: StripeIdReference;
+  invoice?: StripeIdReference;
+  payment_intent?: StripeIdReference;
   amount?: number | null;
   amount_refunded?: number | null;
   refunded?: boolean | null;
@@ -174,7 +176,7 @@ export interface StripeCustomer {
   email?: string | null;
   created?: number | null;
   invoice_settings?: {
-    default_payment_method?: string | { id: string } | null;
+    default_payment_method?: StripeIdReference;
   } | null;
 }
 
