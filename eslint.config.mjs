@@ -28,12 +28,11 @@ const unicorn = (await import('eslint-plugin-unicorn')).default;
 const promise = (await import('eslint-plugin-promise')).default;
 const globals = (await import('globals')).default;
 
-// Take the SonarJS recommended ruleset but downgrade every rule to 'warn'
-// (preserving any per-rule options) so it surfaces issues without failing CI.
+// Keep the recommended enabled rules at warning level, preserving their options.
 const sonarjsWarn = Object.fromEntries(
-  Object.entries(sonarjs.configs.recommended.rules).map(([name, val]) => [
-    name, Array.isArray(val) ? ['warn', ...val.slice(1)] : 'warn',
-  ]),
+  Object.entries(sonarjs.configs.recommended.rules)
+    .filter(([, val]) => ![0, 'off'].includes(Array.isArray(val) ? val[0] : val))
+    .map(([name, val]) => [name, Array.isArray(val) ? ['warn', ...val.slice(1)] : 'warn']),
 );
 
 export default [
