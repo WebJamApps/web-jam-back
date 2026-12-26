@@ -1,10 +1,97 @@
 import { vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import express from 'express';
+import nodemailer from 'nodemailer';
 import app from '#src/index.js';
 import InquiryController from '#src/model/inquiry/InquiryController.js';
 import { UNVERIFIED_ADDRESS_MESSAGE } from '#src/model/inquiry/inquiry-checks.js';
 import request from '../../helpers/api.js';
 
 const realFetch = globalThis.fetch.bind(globalThis);
+
+describe('Inquiry router with release mail capture', () => {
+  let directory: string;
+  const file = (name: string) => path.join(directory, name);
+  const receipts = () => readFileSync(file('receipts.jsonl'), 'utf8');
+  const origin = 'http://127.0.0.1:7000';
+  const marker = () => `e2e-inquiry-${randomUUID()}`;
+
+  beforeEach(() => {
+    directory = mkdtempSync(path.join(os.tmpdir(), 'inquiry-'));
+    vi.stubEnv('E2E_INQUIRY_CAPTURE_DIR', directory);
+    vi.stubEnv('AllowUrl', JSON.stringify({ urls: [origin] }));
+    vi.resetModules(); // The router selects its transport once, at backend startup.
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  async function start() {
+    const { default: router } = await import('#src/model/inquiry/index.js');
+    const backend = express().use(express.json()).use('/inquiry', router);
+    expect(readFileSync(file('ready'), 'utf8')).toBe('ready\n');
+    expect(receipts()).toBe('');
+    return (comments: string, website = '') => request(backend)
+      .post('/inquiry')
+      .set('Origin', origin)
+      .send({
+        form: 'webjam-homepage', formLoadedAt: Date.now() - 5000, website, comments,
+        emailaddress: 'synthetic@example.invalid', firstname: 'Private',
+      });
+  }
+
+  it('records only the delivered marker and count before success and drops the trapped control', async () => {
+    const create = vi.spyOn(nodemailer, 'createTransport');
+    const submit = await start();
+    const valid = marker();
+    const control = marker();
+    const success = { status: 200, body: { message: 'email sent' } };
+    expect(await submit(valid)).toMatchObject(success);
+    const expected = `${JSON.stringify({ marker: valid, count: 1 })}\n`;
+    expect(receipts()).toBe(expected);
+    expect(await submit(control, 'trap')).toMatchObject(success);
+    expect(receipts()).toBe(expected);
+    expect(create).toHaveBeenCalledExactlyOnceWith({
+      jsonTransport: true, disableFileAccess: true, disableUrlAccess: true,
+    });
+  });
+
+  it('counts distinct attempts independently and reports a duplicate as a failure', async () => {
+    const submit = await start();
+    const first = marker();
+    const retry = marker();
+    expect((await submit(first)).status).toBe(200);
+    expect((await submit(retry)).status).toBe(200);
+    expect((await submit(first)).status).toBe(502);
+    expect(receipts().trim().split('\n').map((line) => JSON.parse(line))).toEqual([
+      { marker: first, count: 1 }, { marker: retry, count: 1 }, { marker: first, count: 2 },
+    ]);
+  });
+
+  it.each(['ready', 'receipts.jsonl'])('refuses stale %s at startup', async (name) => {
+    writeFileSync(file(name), 'previous run');
+    await expect(start()).rejects.toThrow('EEXIST');
+    expect(readFileSync(file(name), 'utf8')).toBe('previous run');
+  });
+
+  it.each(['ready', 'receipts.jsonl'])('fails delivery when %s disappears', async (name) => {
+    const submit = await start();
+    rmSync(file(name));
+    expect(await submit(marker())).toMatchObject({ status: 502, body: { message: 'email provider error' } });
+  });
+
+  it('does not record ordinary text or malformed markers', async () => {
+    const submit = await start();
+    expect((await submit('e2e-inquiry-private text')).status).toBe(502);
+    expect(receipts()).toBe('');
+  });
+});
 
 describe('Inquiry Router', () => {
   const origEnv = { ...process.env };

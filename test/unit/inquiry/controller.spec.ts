@@ -1,14 +1,11 @@
 import { vi } from 'vitest';
-import nodemailer, { type Transporter } from 'nodemailer';
+import nodemailer from 'nodemailer';
 import type { Request, Response } from 'express';
 import InquiryController, { googlePlacesKeyForArtist, senderForArtist } from '#src/model/inquiry/InquiryController.js';
+import { createInquiryCapture } from '#src/model/inquiry/inquiry-capture.js';
 import { hasValidFormLoadTime, MIN_FORM_FILL_MS } from '#src/model/inquiry/inquiry-checks.js';
 
-// NODE_ENV is 'test' for the whole suite (see test/setup), so sendEmail never
-// hits the real Gmail transporter — it always short-circuits to the 200
-// response. These tests exercise handleInquiry's wiring into
-// formatInquiryEmail (subject/html/text) and sendEmail's text-vs-html
-// fallback, using a minimal Response stub.
+// In test mode sendEmail uses only explicitly injected transports.
 function mockRes() {
   const res = {} as Response & { body?: unknown };
   res.status = (s: number) => { res.statusCode = s; return res; };
@@ -733,6 +730,32 @@ describe('InquiryController.handleInquiry', () => {
   });
 });
 
+describe('Inquiry capture selection', () => {
+  const origEnv = { ...process.env };
+  afterEach(() => {
+    vi.restoreAllMocks();
+    process.env = { ...origEnv };
+  });
+
+  it.each(['production', 'development'])('ignores the capture directory in %s', (mode) => {
+    process.env.NODE_ENV = mode;
+    process.env.E2E_INQUIRY_CAPTURE_DIR = '/nonexistent';
+    const create = vi.spyOn(nodemailer, 'createTransport');
+    expect(createInquiryCapture()).toBeUndefined();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('keeps the default test path free of provider calls without a capture directory', async () => {
+    delete process.env.E2E_INQUIRY_CAPTURE_DIR;
+    const create = vi.spyOn(nodemailer, 'createTransport');
+    const controller = new InquiryController({ transporter: createInquiryCapture() });
+    const res = mockRes();
+    await controller.sendEmail('synthetic', 'test@example.invalid', 'subject', res);
+    expect(res.statusCode).toBe(200);
+    expect(create).not.toHaveBeenCalled();
+  });
+});
+
 describe('InquiryController test mail transport (#1340)', () => {
   const origEnv = { ...process.env };
   const ALLOWED_ORIGINS = [
@@ -894,7 +917,7 @@ describe('InquiryController test mail transport (#1340)', () => {
   it('returns a generic 502 when the mail transport rejects', async () => {
     const transporter = {
       sendMail: vi.fn().mockRejectedValue(Object.assign(new Error('smtp down'), { code: 'ECONNREFUSED' })),
-    } as unknown as Transporter;
+    };
     const controller = new InquiryController({ transporter });
     const res = mockRes();
 
