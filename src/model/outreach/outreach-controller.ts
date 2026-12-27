@@ -7,11 +7,12 @@ import crypto from 'crypto';
 import Controller from '#src/lib/controller.js';
 import { Icontroller } from '#src/lib/routeUtils.js';
 import { sendMail } from '#src/lib/mailer.js';
-import { mustStopDispatch } from '#src/lib/mail-failure.js';
+import { MailDeliveryError } from '#src/lib/mail-failure.js';
 import { EMAIL_RE, isValidEmail } from '#src/lib/email.js';
 import { isAiAgentAccount } from '#src/auth/capabilities.js';
 import outreachModel from './outreach-facade.js';
 import outreachReportModel from './outreach-report-facade.js';
+import { cleanReportHtml } from './outreach-report-privacy.js';
 import outreachVenueApprovalModel, {
   preserveVenueApprovalTimes, runVenueIds, VenueApprovalConflictError, VenueApprovalRevisionError, venueApprovalRequestHash,
 } from './outreach-venue-approval-facade.js';
@@ -61,6 +62,16 @@ export const DISPATCH_VERIFY_CONCURRENCY = 15;
 // frontend always renders venueName, so this field is never omitted.
 export const UNKNOWN_VENUE_NAME = '(unknown venue)';
 
+const PITCH_HISTORY_FAILURE = 'The venue’s pitch history could not be checked.';
+const RENDER_FAILURE = 'The pitch could not be rendered.';
+const APPROVAL_FAILURE = 'The batch approvals could not be checked.';
+const VERIFICATION_FAILURE = 'The approved drafts could not be verified.';
+const WEEKEND_HISTORY_FAILURE = 'Pitch history for this weekend could not be checked.';
+const GATE_ONE_READ_FAILURE = 'The Gate 1 venue approval could not be read.';
+const UNRECORDED_PITCH = 'The mail service accepted this pitch, but its outreach record could not be saved. Check Sent mail before any resend.';
+const PERMISSION_CHECK_FAILED = 'Outreach permissions could not be checked.';
+const RECORD_READ_FAILED = 'The outreach record could not be read.';
+
 const ALLOWED_ROLES = ['JaM-admin', 'Developer'];
 // Read/list endpoints: any outreach capability (incl. a pure approver) gets in.
 const OUTREACH_ANY_CAPS = ['outreach:create', 'outreach:edit', 'outreach:delete', 'outreach:approve'];
@@ -88,7 +99,7 @@ interface PitchContext {
 // pitch must pass Gate 1 and Gate 2 (D-84, D-100), which only the batch path checks.
 interface ResolveOpts { skipDedup?: boolean; requireEligible?: boolean; approvedAt?: number | null; refuseRepeatPitch?: boolean }
 // `stop` is set only when sendMail threw and the failure is the mail account or connection
-// (mustStopDispatch), so a dispatch loop stops instead of skipping every remaining venue.
+// (MailDeliveryError.stop), so a dispatch loop stops instead of skipping every remaining venue.
 type SendResult = { ok: true; record: unknown } | { ok: false; status: number; message: string; stop?: boolean };
 
 // #923 — the canonical target-weekend identity a pitch is sent against. Raw
@@ -245,6 +256,7 @@ interface FollowUp { sentAt?: Date; type?: string; messageId?: string; eventId?:
 export interface OutreachDoc {
   _id?: unknown; venueId?: unknown; sentAt?: Date; step?: number; targetDates?: string; followUps?: FollowUp[];
   status?: string; templateUsed?: string; bookingPeriod?: string; targetWeekend?: TargetWeekend;
+  replyKind?: 'bounce' | null; outcomeAt?: Date; outcomeBy?: string;
 }
 
 // #923 — extends the enum with the outcome values a human (or #898's
@@ -730,14 +742,12 @@ function targetWeekendOverlapClause(tw: TargetWeekend): Record<string, unknown> 
   };
 }
 
-// #898 — the outcome values recordOutcome accepts. Deliberately narrower than
-// the full OUTREACH_STATUSES enum below: this endpoint records a HUMAN (or
-// /handle-gmails or auto-flip) DECISION about a pitch, not the sent/no-response
-// lifecycle states, which stay on updateOutreach.
-export const OUTCOME_VALUES = ['replied', 'interested', 'not-interested', 'booked', 'target-filled'];
+// Ordinary silence stays on updateOutreach. Only a confirmed bounce is an outcome.
+export const OUTCOME_VALUES = OUTREACH_STATUSES.filter(status => status !== 'sent');
 
 export interface OutcomeBody {
   status?: string;
+  reason?: string;
   bookedDate?: string;
   actor?: string;
   targetWeekend?: RawTargetWeekend;
@@ -816,8 +826,8 @@ export function resolveFooterAsset(ref: string): string | null {
       path.resolve(process.cwd(), 'src/model/template/assets', `${ref}.jpg`),
     ];
     return candidates.find((p) => fs.existsSync(p)) || null;
-  } catch (e) {
-    throw new Error(`failed to resolve footer asset '${ref}': ${(e as Error).message}`);
+  } catch {
+    return null;
   }
 }
 
@@ -924,14 +934,7 @@ function appendFooterPhoto(
   templateStage: string,
   photoRef?: string,
 ): { html: string; attachments: { filename: string; path: string; cid: string }[] } {
-  let assetPath: string | null = null;
-  try {
-    assetPath = photoRef ? resolveFooterAsset(photoRef) : null;
-  } catch (e) {
-    throw new MissingFooterError(
-      `missing photo footer for template '${templateType}' (stage: ${templateStage}): ${(e as Error).message}`,
-    );
-  }
+  const assetPath = photoRef ? resolveFooterAsset(photoRef) : null;
   if (!assetPath) {
     throw new MissingFooterError(
       `missing photo footer for template '${templateType}' (stage: ${templateStage})`,
@@ -1279,6 +1282,23 @@ export async function getUnsentVenueNames(unsentIds: string[]): Promise<string[]
   }
 }
 
+async function updateDispatch(dispatchId: string, change: Parameters<typeof outreachDispatchModel.findOneAndUpdate>[1]): Promise<boolean> {
+  try {
+    return Boolean(await outreachDispatchModel.findOneAndUpdate({ dispatchId }, change));
+  } catch {
+    return false;
+  }
+}
+
+// The mailer may already have accepted a pitch. Keep this call's results even
+// when the dispatch record can no longer reliably identify attempted venues.
+function dispatchUpdateFailed(res: Response, progress?: { sent: number; skipped: unknown[]; records: unknown[] }): unknown {
+  return res.status(500).json({
+    message: 'Dispatch progress could not be saved. Check Sent mail before any resend.',
+    ...(progress && { sent: progress.sent, skipped: progress.skipped, records: progress.records }),
+  });
+}
+
 function validateVenueSendability(venue: VenueDoc, requireEligible: boolean): AuthzError | null {
   const venueName = venue.name || UNKNOWN_VENUE_NAME;
   if (venue.status === 'archived') return { status: 400, message: 'venue is archived', venueName };
@@ -1304,8 +1324,8 @@ class OutreachController extends Controller {
   // (web-jam-back#1109) — used by the send gate, never by read/draft paths.
   async authorize(req: AuthRequest, required: string[], refuseAgents = false): Promise<AuthzResult> { // eslint-disable-line class-methods-use-this
     let user: AuthedUser | null;
-    try { user = await userModel.findById(req.user || '') as unknown as AuthedUser | null; } catch (e) {
-      return { status: 500, message: (e as Error).message };
+    try { user = await userModel.findById(req.user || '') as unknown as AuthedUser | null; } catch {
+      return { status: 500, message: PERMISSION_CHECK_FAILED };
     }
     if (!user) return { status: 401, message: 'user not found' };
     if (refuseAgents && isAiAgentAccount(user)) return { status: 403, message: 'AI agents may draft but never send' };
@@ -1321,8 +1341,8 @@ class OutreachController extends Controller {
   // ALLOWED_ROLES admin fallback venue/template/gig/promo controllers use.
   async authorizeAdmin(req: AuthRequest): Promise<AuthzResult> { // eslint-disable-line class-methods-use-this
     let user: AuthedUser | null;
-    try { user = await userModel.findById(req.user || '') as unknown as AuthedUser | null; } catch (e) {
-      return { status: 500, message: (e as Error).message };
+    try { user = await userModel.findById(req.user || '') as unknown as AuthedUser | null; } catch {
+      return { status: 500, message: PERMISSION_CHECK_FAILED };
     }
     if (!user) return { status: 401, message: 'user not found' };
     if (ALLOWED_ROLES.indexOf(user.userType || '') === -1) {
@@ -1354,8 +1374,8 @@ class OutreachController extends Controller {
     if (guardErr) return res.status(guardErr.status).json({ message: guardErr.message });
     const query = (req.query || {}) as Record<string, unknown>;
     let records: Record<string, unknown>[];
-    try { records = await this.model.find(OutreachController.buildListFilter(query)); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { records = await this.model.find(OutreachController.buildListFilter(query)); } catch {
+      return res.status(500).json({ message: 'Outreach records could not be listed.' });
     }
     return res.status(200).json(records);
   }
@@ -1366,7 +1386,9 @@ class OutreachController extends Controller {
     if (guardErr) return res.status(guardErr.status).json({ message: guardErr.message });
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ message: 'Find id is invalid' });
     let doc;
-    try { doc = await this.model.findById(req.params.id); } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    try { doc = await this.model.findById(req.params.id); } catch {
+      return res.status(500).json({ message: RECORD_READ_FAILED });
+    }
     if (!doc) return res.status(400).json({ message: 'nothing found with id provided' });
     return res.status(200).json(doc);
   }
@@ -1393,8 +1415,8 @@ class OutreachController extends Controller {
     if (body.status !== undefined && body.status !== 'sent') update.nextTouchDue = null;
     if (body.gmailThreadId !== undefined) update.gmailThreadId = body.gmailThreadId;
     let doc;
-    try { doc = await this.model.findByIdAndUpdate(req.params.id, update); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { doc = await this.model.findByIdAndUpdate(req.params.id, update); } catch {
+      return res.status(500).json({ message: 'The outreach record could not be updated.' });
     }
     if (!doc) return res.status(400).json({ message: 'Id Not Found' });
     return res.status(200).json(doc);
@@ -1492,6 +1514,9 @@ class OutreachController extends Controller {
     if (!body.status || OUTCOME_VALUES.indexOf(body.status) === -1) {
       return `status must be one of ${OUTCOME_VALUES.join(', ')}`;
     }
+    if ((body.status === 'no-response') !== (body.reason === 'bounce')) {
+      return 'no-response and reason bounce must be supplied together';
+    }
     if (body.status === 'booked' && (!body.bookedDate || Number.isNaN(new Date(body.bookedDate).getTime()))) {
       return 'bookedDate (valid date) is required for a booked outcome';
     }
@@ -1501,11 +1526,60 @@ class OutreachController extends Controller {
     return '';
   }
 
-  // The venue-side effects of recording an outcome (#898) — split out of
-  // recordOutcome to keep its cognitive complexity down. All best-effort
-  // (mirrors recordBounce elsewhere in this file): the outreach status change
-  // already committed by the caller is the critical write; a venue hiccup
-  // here shouldn't undo it.
+  // Save the venue changes together. Compare the original notes at write time
+  // so a concurrent edit survives. The saved pitch stamp makes retries stable.
+  static async saveBounceVenue(id: string, record: OutreachDoc): Promise<boolean> {
+    const venueId = String(record.venueId);
+    const venue = await venueModel.findById(venueId);
+    if (!venue || !record.outcomeAt) return false;
+    const date = record.outcomeAt;
+    const line = `[${date.toISOString().slice(0, 10)}] Email delivery failed (bounce) for outreach ${id}. Outreach disabled.`;
+    const notes = String(venue.notes ?? '');
+    const touch: TouchRecord = {
+      date, type: 'outcome', outcome: 'no-response', outreachId: id, actor: record.outcomeBy,
+      targetWeekend: record.targetWeekend,
+    };
+    const saved = await venueModel.findOneAndUpdate(
+      { _id: venueId, notes: venue.notes ?? null },
+      {
+        $set: {
+          outreachEligible: false, lastModifiedBy: record.outcomeBy,
+          notes: notes.split('\n').includes(line) ? notes : [notes, line].filter(Boolean).join('\n'),
+        },
+        $addToSet: { touches: touch },
+      },
+    ) ?? await venueModel.findById(venueId);
+    if (saved?.outreachEligible !== false || !String(saved.notes).split('\n').includes(line)) return false;
+    return Array.isArray(saved.touches) && saved.touches.some((entry: TouchRecord) => {
+      if (entry.type !== touch.type || entry.outcome !== touch.outcome) return false;
+      return String(entry.outreachId) === id && entry.date?.getTime() === date.getTime() && entry.actor === touch.actor;
+    });
+  }
+
+  async recordBounce(id: string, update: Record<string, unknown>, res: Response): Promise<unknown> {
+    let record: OutreachDoc | null;
+    const unconfirmed = { message: 'Could not confirm the bounce outcome' };
+    try {
+      // A lost response or failed venue write must not stamp the pitch twice.
+      record = await this.model.findOneAndUpdate(
+        { _id: id, $nor: [{
+          status: 'no-response', replyKind: 'bounce', outcomeAt: { $type: 'date' }, outcomeBy: { $type: 'string' },
+        }] },
+        { ...update, replyKind: 'bounce' },
+      ) ?? await this.model.findById(id);
+    } catch {
+      return res.status(500).json(unconfirmed);
+    }
+    if (record?.status !== 'no-response' || record.replyKind !== 'bounce' || !record.outcomeBy) {
+      return res.status(500).json(unconfirmed);
+    }
+    try {
+      if (await OutreachController.saveBounceVenue(id, record)) return res.status(200).json(record);
+    } catch { /* Report the incomplete venue update without exposing database errors. */ }
+    return res.status(500).json({ message: 'Bounce recorded but venue eligibility, notes and timeline could not be confirmed. Retry the outcome.' });
+  }
+
+  // The other venue-side effects of recording an outcome (#898) are best-effort.
   //   - not-interested → venue.outreachEligible = false (PERMANENT — #980
   //     folded the old doNotContact flag into outreachEligible, now the SOLE
   //     stop/go gate) + a dated line appended to the venue's notes (never
@@ -1547,8 +1621,7 @@ class OutreachController extends Controller {
   }
 
   // POST /outreach/:id/outcome — the single choke point for recording an
-  // outcome on a pitch (#898, per #923's design). Sets status (interested /
-  // not-interested / booked / target-filled), stamps outcomeAt + outcomeBy,
+  // outcome on a pitch (#898, per #923's design). Sets status, stamps outcomeAt + outcomeBy,
   // clears the legacy next-touch date, writes the corresponding venue
   // timeline event, and runs the status-specific side effects documented on
   // applyOutcomeSideEffects above. Distinct from the generic updateOutreach
@@ -1567,8 +1640,8 @@ class OutreachController extends Controller {
     const bookedDate = body.status === 'booked' ? new Date(body.bookedDate as string) : undefined;
 
     let existing: OutreachDoc | null;
-    try { existing = await this.model.findById(req.params.id) as unknown as OutreachDoc | null; } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { existing = await this.model.findById(req.params.id) as unknown as OutreachDoc | null; } catch {
+      return res.status(500).json({ message: RECORD_READ_FAILED });
     }
     if (!existing) return res.status(400).json({ message: 'Id Not Found' });
 
@@ -1580,14 +1653,17 @@ class OutreachController extends Controller {
     const parsedTargetWeekend = body.targetWeekend ? parseTargetWeekend(body.targetWeekend) : null;
     const existingTw = existing.targetWeekend ? parseTargetWeekend(existing.targetWeekend as RawTargetWeekend) : null;
     const update: Record<string, unknown> = {
-      status: body.status, outcomeAt, outcomeBy: actor, nextTouchDue: null, lastModifiedBy: actor,
+      outcomeAt, status: body.status, outcomeBy: actor, nextTouchDue: null, lastModifiedBy: actor,
     };
     if (bookedDate) update.bookedDate = bookedDate;
     if (!existingTw && parsedTargetWeekend) update.targetWeekend = parsedTargetWeekend;
+    if (body.reason === 'bounce') return this.recordBounce(req.params.id.toLowerCase(), update, res);
+    // A correction should leave the bounce queue without re-enabling outreach.
+    update.replyKind = null;
 
     let updated: OutreachDoc | null;
-    try { updated = await this.model.findByIdAndUpdate(req.params.id, update) as unknown as OutreachDoc | null; } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { updated = await this.model.findByIdAndUpdate(req.params.id, update) as unknown as OutreachDoc | null; } catch {
+      return res.status(500).json({ message: 'The outreach outcome could not be saved.' });
     }
     if (!updated) return res.status(400).json({ message: 'Id Not Found' });
 
@@ -1606,8 +1682,8 @@ class OutreachController extends Controller {
       return res.status(400).json({ message: 'Delete id is invalid' });
     }
     let doc;
-    try { doc = await this.model.findByIdAndDelete(req.params.id); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { doc = await this.model.findByIdAndDelete(req.params.id); } catch {
+      return res.status(500).json({ message: 'The outreach record could not be deleted.' });
     }
     if (!doc) return res.status(400).json({ message: 'Id Not Found' });
     return res.status(200).json(doc);
@@ -1670,7 +1746,7 @@ class OutreachController extends Controller {
     try {
       const state = knownState ?? (await this.pitchStatesForWeekend([venueId || ''], tw)).get(venueId || '')!;
       return state.open ? null : { status: 409, message: state.reason || 'this venue is not open to a pitch for this target weekend' };
-    } catch (e) { return { status: 500, message: (e as Error).message }; }
+    } catch { return { status: 500, message: PITCH_HISTORY_FAILURE }; }
   }
 
   private async pitchGuard(body: SendBody, state: PitchEligibility, opts: ResolveOpts): Promise<AuthzError | null> {
@@ -1701,8 +1777,8 @@ class OutreachController extends Controller {
   async resolvePitch(body: SendBody, opts: ResolveOpts = {}): Promise<PitchContext> {
     const { requireEligible = true } = opts;
     let venue: VenueDoc | null;
-    try { venue = await venueModel.findById(body.venueId || '') as unknown as VenueDoc | null; } catch (e) {
-      return { error: { status: 500, message: (e as Error).message, venueName: UNKNOWN_VENUE_NAME } };
+    try { venue = await venueModel.findById(body.venueId || '') as unknown as VenueDoc | null; } catch {
+      return { error: { status: 500, message: 'The venue could not be loaded.', venueName: UNKNOWN_VENUE_NAME } };
     }
     if (!venue) return { error: { status: 400, message: 'venue not found', venueName: UNKNOWN_VENUE_NAME } };
     const sendabilityError = validateVenueSendability(venue, requireEligible);
@@ -1716,8 +1792,8 @@ class OutreachController extends Controller {
         return { error: { status: 400, message: 'targetWeekend {start, end} is required to check pitch eligibility', venueName } };
       }
       pitchState = (await this.pitchStatesForWeekend([body.venueId || ''], tw)).get(body.venueId || '')!;
-    } catch (e) {
-      return { error: { status: 500, message: (e as Error).message, venueName } };
+    } catch {
+      return { error: { status: 500, message: PITCH_HISTORY_FAILURE, venueName } };
     }
     const pitchError = await this.pitchGuard(body, pitchState, opts);
     if (pitchError) return { error: { ...pitchError, venueName } };
@@ -1738,9 +1814,13 @@ class OutreachController extends Controller {
       const info = await this.resolveStageInfo(venue, { throwOnError: isSecondPitch });
       stage = isSecondPitch ? FOLLOW_UP_STAGE[info.stage] : info.stage;
       nextGigDate = info.nextGigDate;
+    } catch {
+      return { error: { status: 500, message: 'The venue’s gig history could not be checked.', venueName } };
+    }
+    try {
       template = await this.findTemplate(type, stage);
-    } catch (e) {
-      return { error: { status: 500, message: (e as Error).message, venueName } };
+    } catch {
+      return { error: { status: 500, message: 'The pitch template could not be loaded.', venueName } };
     }
     if (!template) {
       const stageName = SECOND_PITCH_STAGES.has(stage) ? `${stage} ` : '';
@@ -1769,8 +1849,8 @@ class OutreachController extends Controller {
       try {
         rendered = buildPitchEmail(venue, template, body);
       } catch (e) {
-        if (!(e instanceof MissingFooterError)) throw e;
-        return { ok: false, status: 400, message: e.message };
+        if (e instanceof MissingFooterError) return { ok: false, status: 400, message: e.message };
+        return { ok: false, status: 500, message: RENDER_FAILURE };
       }
     }
     const { subject, html, attachments } = rendered;
@@ -1780,7 +1860,8 @@ class OutreachController extends Controller {
         to: venue.email || '', cc: resolveCc(venue, body.cc || PITCH_CC), subject, html, attachments,
       });
     } catch (e) {
-      return { ok: false, status: 502, message: `email send failed: ${(e as Error).message}`, stop: mustStopDispatch(e) };
+      const failure = new MailDeliveryError(e);
+      return { ok: false, status: 502, message: failure.message, stop: failure.stop };
     }
 
     const sentAt = new Date();
@@ -1792,7 +1873,7 @@ class OutreachController extends Controller {
       step: 1, nextTouchDue: null,
     };
     let record;
-    try { record = await this.model.create(fields); } catch (e) { return { ok: false, status: 500, message: (e as Error).message }; }
+    try { record = await this.model.create(fields); } catch { return { ok: false, status: 500, message: UNRECORDED_PITCH }; }
 
     // Best-effort: stamp the venue's lastContacted (non-critical, swallow errors).
     try {
@@ -2010,8 +2091,8 @@ class OutreachController extends Controller {
         status: 'pending',
         createdBy: resolveActor(req, body),
       });
-    } catch (e) {
-      return res.status(500).json({ message: `dispatch refused: failed to store dispatch record: ${(e as Error).message}` });
+    } catch {
+      return res.status(500).json({ message: 'The dispatch record could not be saved.' });
     }
 
     return res.status(200).json({ dispatchId, venueCount: venueIds.length });
@@ -2034,11 +2115,11 @@ class OutreachController extends Controller {
       }
       try {
         return await this.verifyVenueRenderedCopy(venueId, expectedFp, batchParams);
-      } catch (e) {
+      } catch {
         return {
           ok: false as const,
           status: 500,
-          message: `dispatch refused: error during draft fingerprint verification: ${(e as Error).message}`,
+          message: VERIFICATION_FAILURE,
         };
       }
     };
@@ -2076,6 +2157,7 @@ class OutreachController extends Controller {
     newlyAttempted: string[];
     stopped?: { venueId: string; venueName: string; reason: string };
     superseded?: 'missing' | 'changed';
+    updateFailed?: boolean;
   }> {
     const result = {
       sent: 0,
@@ -2084,6 +2166,11 @@ class OutreachController extends Controller {
       newlyAttempted: [] as string[],
       stopped: undefined as { venueId: string; venueName: string; reason: string } | undefined,
       superseded: undefined as 'missing' | 'changed' | undefined,
+    };
+
+    const markAttempted = (venueId: string) => {
+      result.newlyAttempted.push(venueId);
+      return updateDispatch(dispatchId, { $addToSet: { attemptedVenueIds: venueId }, $set: { status: 'in_progress' } });
     };
 
     for (const venueId of unsentIds) {
@@ -2096,21 +2183,17 @@ class OutreachController extends Controller {
       const item = await this.resolveBatchPitchItem(venueId, batchParams, sendBody, verifiedMap, venueApproval);
       if (!item.ok) {
         result.skipped.push({ venueId, venueName: item.venueName, reason: item.reason });
-        result.newlyAttempted.push(venueId);
         // eslint-disable-next-line no-await-in-loop
-        await outreachDispatchModel.findOneAndUpdate(
-          { dispatchId },
-          { $addToSet: { attemptedVenueIds: venueId }, $set: { status: 'in_progress' } },
-        );
+        if (!await markAttempted(venueId)) return { ...result, updateFailed: true };
         continue;
       }
 
       // The last check before the mailer: either approval can change while the
       // venue is resolved, and a superseded dispatch sends nothing more (web-jam-back#1299).
       // eslint-disable-next-line no-await-in-loop
-      const approvals = await confirmApprovals().catch((e: Error) => e);
-      if (approvals instanceof Error) {
-        result.stopped = { venueId, venueName: item.venue.name || UNKNOWN_VENUE_NAME, reason: `cannot read approval records: ${approvals.message}` };
+      const approvals = await confirmApprovals().catch(() => null);
+      if (approvals === null) {
+        result.stopped = { venueId, venueName: item.venue.name || UNKNOWN_VENUE_NAME, reason: APPROVAL_FAILURE };
         break;
       }
       if (approvals !== 'current') {
@@ -2129,23 +2212,12 @@ class OutreachController extends Controller {
       }
       if (!r.ok) {
         result.skipped.push({ venueId, venueName: item.venue.name || UNKNOWN_VENUE_NAME, reason: r.message });
-        result.newlyAttempted.push(venueId);
-        // eslint-disable-next-line no-await-in-loop
-        await outreachDispatchModel.findOneAndUpdate(
-          { dispatchId },
-          { $addToSet: { attemptedVenueIds: venueId }, $set: { status: 'in_progress' } },
-        );
-        continue;
+      } else {
+        result.sent += 1;
+        result.records.push(r.record);
       }
-
-      result.sent += 1;
-      result.records.push(r.record);
-      result.newlyAttempted.push(venueId);
       // eslint-disable-next-line no-await-in-loop
-      await outreachDispatchModel.findOneAndUpdate(
-        { dispatchId },
-        { $addToSet: { attemptedVenueIds: venueId }, $set: { status: 'in_progress' } },
-      );
+      if (!await markAttempted(venueId)) return { ...result, updateFailed: true };
     }
 
     return result;
@@ -2160,8 +2232,8 @@ class OutreachController extends Controller {
     let dispatch: Record<string, unknown> | null = null;
     try {
       dispatch = await outreachDispatchModel.findOne({ dispatchId });
-    } catch (e) {
-      return res.status(500).json({ message: `dispatch refused: failed to read dispatch record: ${(e as Error).message}` });
+    } catch {
+      return res.status(500).json({ message: 'The dispatch record could not be read.' });
     }
     if (!dispatch) {
       return res.status(404).json({ message: `dispatch refused: unknown dispatchId '${dispatchId}'` });
@@ -2185,8 +2257,8 @@ class OutreachController extends Controller {
         this.getVenueSetApproval(dispatch.batchId as string, dispatch.weekend as string),
         this.getDraftFingerprintsApproval(dispatch.batchId as string, dispatch.weekend as string),
       ]);
-    } catch (e) {
-      return res.status(500).json({ message: `dispatch refused: failed to read approval records: ${(e as Error).message}` });
+    } catch {
+      return res.status(500).json({ message: APPROVAL_FAILURE });
     }
 
     const storedVenueIds = ((dispatch.venueIds as unknown[]) || []).map((id) => String(id).trim());
@@ -2199,9 +2271,9 @@ class OutreachController extends Controller {
     let states: Map<string, PitchEligibility>;
     try {
       states = await this.pitchStatesForWeekend(storedVenueIds, tw);
-    } catch (e) {
+    } catch {
       return res.status(500).json({
-        message: `dispatch refused: failed to read the venues already pitched for this weekend: ${(e as Error).message}`,
+        message: WEEKEND_HISTORY_FAILURE,
       });
     }
 
@@ -2243,7 +2315,7 @@ class OutreachController extends Controller {
         return res.status(500).json({ message: renderCheck.message });
       }
       const unsentNames = await getUnsentVenueNames(unsentIds);
-      await outreachDispatchModel.findOneAndUpdate({ dispatchId }, { $set: { status: 'aborted' } });
+      if (!await updateDispatch(dispatchId, { $set: { status: 'aborted' } })) return dispatchUpdateFailed(res);
       return res.status(403).json({
         message: `${renderCheck.message}. Unsent venues: ${unsentNames.join(', ')}`,
         unsentVenues: unsentNames,
@@ -2262,6 +2334,7 @@ class OutreachController extends Controller {
       startTime,
       () => this.approvalsStillCurrent(dispatch!, storedVenueIds),
     );
+    if (result.updateFailed) return dispatchUpdateFailed(res, result);
     if (result.superseded) {
       const unsentIds = pendingIds.filter((id) => !result.newlyAttempted.includes(id));
       if (result.sent === 0 && result.skipped.length === 0) {
@@ -2277,9 +2350,8 @@ class OutreachController extends Controller {
         venueId, venueName: names[index], reason: states.get(venueId)?.reason || 'venue is no longer due a pitch from its Gate 1 approval',
       })));
       result.newlyAttempted.push(...noLongerDue);
-      await outreachDispatchModel.findOneAndUpdate(
-        { dispatchId }, { $addToSet: { attemptedVenueIds: { $each: noLongerDue } } },
-      );
+      const saved = await updateDispatch(dispatchId, { $addToSet: { attemptedVenueIds: { $each: noLongerDue } } });
+      if (!saved) return dispatchUpdateFailed(res, result);
     }
     return this.replyAfterDispatchLoop(res, dispatchId, result, unsentIds, storedVenueIds, attemptedSet);
   }
@@ -2302,7 +2374,8 @@ class OutreachController extends Controller {
     reason: 'missing' | 'changed',
   ): Promise<unknown> {
     const unsentNames = await getUnsentVenueNames(unsentIds);
-    await outreachDispatchModel.findOneAndUpdate({ dispatchId }, { $set: { status: 'aborted', abortReason: approvalChangeReason(reason) } });
+    const saved = await updateDispatch(dispatchId, { $set: { status: 'aborted', abortReason: approvalChangeReason(reason) } });
+    if (!saved) return dispatchUpdateFailed(res);
     return res.status(403).json({
       message: `dispatch refused: ${approvalChangeReason(reason)}. Sent before the change: 0. `
         + `Unsent venues: ${unsentNames.join(', ')}`,
@@ -2325,7 +2398,8 @@ class OutreachController extends Controller {
   ): Promise<unknown> {
     const reason = approvalChangeReason(result.superseded!);
     const unsentNames = await getUnsentVenueNames(unsentIds);
-    await outreachDispatchModel.findOneAndUpdate({ dispatchId }, { $set: { status: 'aborted', abortReason: reason } });
+    const saved = await updateDispatch(dispatchId, { $set: { status: 'aborted', abortReason: reason } });
+    if (!saved) return dispatchUpdateFailed(res, result);
     const attempted = new Set([...attemptedSet, ...result.newlyAttempted]);
     return res.status(200).json({
       sent: result.sent,
@@ -2350,8 +2424,9 @@ class OutreachController extends Controller {
     if (result.stopped && result.sent === 0 && result.skipped.length === 0) {
       // The failing venue was the first one this call handled: no progress, so report it as an error.
       const unsentNames = await getUnsentVenueNames(unsentIds);
+      const reason = result.stopped.reason.replace(/\.$/, '');
       return res.status(502).json({
-        message: `dispatch paused: ${result.stopped.venueName}: ${result.stopped.reason}. ${unsentIds.length} venue(s) remain unsent; `
+        message: `dispatch paused: ${result.stopped.venueName}: ${reason}. ${unsentIds.length} venue(s) remain unsent; `
           + 'check Gmail Sent for that venue before calling this dispatch again',
         unsentVenues: unsentNames,
       });
@@ -2360,10 +2435,7 @@ class OutreachController extends Controller {
     const updatedAttemptedSet = new Set([...attemptedSet, ...result.newlyAttempted]);
     const remaining = storedVenueIds.filter((id) => !updatedAttemptedSet.has(id)).length;
     if (remaining === 0) {
-      await outreachDispatchModel.findOneAndUpdate(
-        { dispatchId },
-        { $set: { status: 'completed' } },
-      );
+      if (!await updateDispatch(dispatchId, { $set: { status: 'completed' } })) return dispatchUpdateFailed(res, result);
     }
 
     return res.status(200).json({
@@ -2425,7 +2497,8 @@ class OutreachController extends Controller {
       customIntro: body.customIntro, customBody: body.customBody,
     };
 
-    const footerErrors = await this.batchFooterErrors(body.venueIds, body, sendBody, verifiedMap);
+    const footerErrors = await this.batchFooterErrors(body.venueIds, body, sendBody, verifiedMap).catch(() => null);
+    if (!footerErrors) return res.status(500).json({ message: RENDER_FAILURE });
     if (footerErrors.length > 0) {
       const uniqueErrors = Array.from(new Set(footerErrors));
       return res.status(403).json({
@@ -2619,12 +2692,16 @@ class OutreachController extends Controller {
       // Stored exact pins only; MongoDB excludes venues without a location.
       if (radius.location) filter.location = radius.location;
       venues = await venueModel.find(filter);
-    } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    } catch {
+      return res.status(500).json({ message: 'Candidate venues could not be listed.' });
+    }
 
     let states: Map<string, PitchEligibility>;
     try {
       states = await this.pitchStatesForWeekend(venues.map((venue) => String(venue._id)), tw);
-    } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    } catch {
+      return res.status(500).json({ message: 'Pitch history for candidate venues could not be checked.' });
+    }
     let candidates = venues.filter((v) => states.get(String(v._id))?.open);
 
     // #958/#980 — one extra gig query total (not per-venue): feeds both the
@@ -2633,7 +2710,9 @@ class OutreachController extends Controller {
     let gigs: LinkableGig[];
     try {
       gigs = await gigModel.find(JOSH_GIGS_FILTER) as unknown as LinkableGig[];
-    } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    } catch {
+      return res.status(500).json({ message: 'Gigs for candidate venues could not be checked.' });
+    }
     candidates = OutreachController.excludeUpcomingGigVenues(
       candidates as unknown as (LinkableVenue & { gigInterval?: number })[],
       gigs,
@@ -2728,7 +2807,9 @@ class OutreachController extends Controller {
     // BATCH form: venueIds (plural, comma-separated) → array of preview objects.
     if (q.venueIds) {
       const ids = q.venueIds.split(',').map((s) => s.trim()).filter(Boolean);
-      const { results, footerErrors } = await this.previewBatchVenues(ids, q);
+      const previews = await this.previewBatchVenues(ids, q).catch(() => null);
+      if (!previews) return res.status(500).json({ message: RENDER_FAILURE });
+      const { results, footerErrors } = previews;
       if (footerErrors.length > 0) {
         const uniqueErrors = Array.from(new Set(footerErrors));
         return res.status(400).json({ message: uniqueErrors.join('; ') });
@@ -2748,8 +2829,8 @@ class OutreachController extends Controller {
       const { subject, html } = this.renderPreviewPitch(venue, template, q, ctx.nextGigDate, ctx.firstPitchDate);
       return res.status(200).json({ to: venue.email, cc: PITCH_CC, subject, html });
     } catch (e) {
-      if (!(e instanceof MissingFooterError)) throw e;
-      return res.status(400).json({ message: e.message });
+      if (e instanceof MissingFooterError) return res.status(400).json({ message: e.message });
+      return res.status(500).json({ message: RENDER_FAILURE });
     }
   }
 
@@ -2793,7 +2874,9 @@ class OutreachController extends Controller {
           { replyKind: 'bounce' },
         ],
       });
-    } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    } catch {
+      return res.status(500).json({ message: 'Pending outreach replies could not be listed.' });
+    }
     const pending: Record<string, unknown>[] = [];
     for (const r of records) {
       if (r.replyKind !== 'bounce') { pending.push(r); continue; }
@@ -2822,8 +2905,8 @@ class OutreachController extends Controller {
     const venueUpdate: Record<string, unknown> = { lastModifiedBy: actor };
     if (bookingStatus !== undefined && bookingStatus !== null) venueUpdate.bookingStatus = bookingStatus;
     if (Object.keys(venueUpdate).length === 1) return null;
-    try { await venueModel.findByIdAndUpdate(String(o.venueId), venueUpdate); } catch (e) {
-      return { status: 500, message: (e as Error).message };
+    try { await venueModel.findByIdAndUpdate(String(o.venueId), venueUpdate); } catch {
+      return { status: 500, message: 'The suggested venue changes could not be saved.' };
     }
     return null;
   }
@@ -2842,8 +2925,8 @@ class OutreachController extends Controller {
       lastModifiedBy: actor,
     };
     let updated;
-    try { updated = await this.model.findByIdAndUpdate(id, update); } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { updated = await this.model.findByIdAndUpdate(id, update); } catch {
+      return res.status(500).json({ message: 'The outreach record could not be reopened.' });
     }
     return res.status(200).json(updated);
   }
@@ -2865,8 +2948,8 @@ class OutreachController extends Controller {
       bookingStatus?: string; dismiss?: boolean; reopen?: boolean; actor?: string;
     };
     let o: OutreachDoc | null;
-    try { o = await this.model.findById(req.params.id) as unknown as OutreachDoc | null; } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    try { o = await this.model.findById(req.params.id) as unknown as OutreachDoc | null; } catch {
+      return res.status(500).json({ message: RECORD_READ_FAILED });
     }
     if (!o) return res.status(400).json({ message: 'Id Not Found' });
     const actor = resolveActor(req, body);
@@ -2884,11 +2967,15 @@ class OutreachController extends Controller {
     let updated;
     try {
       updated = await this.model.findByIdAndUpdate(req.params.id, { 'suggestion.reviewed': true, lastModifiedBy: actor });
-    } catch (e) { return res.status(500).json({ message: (e as Error).message }); }
+    } catch {
+      return res.status(500).json({ message: 'The suggestion could not be marked as reviewed.' });
+    }
     return res.status(200).json(updated);
   }
 
   // POST /outreach/report — save or update an outreach HTML run report (web-jam-back#1052).
+  // Anyone can read a stored page, so one that holds private venue notes, or that cannot be
+  // checked for them, is refused before the stored report is touched (web-jam-back#1314).
   async saveReport(req: AuthRequest, res: Response): Promise<unknown> {
     const guardErr = await this.authorize(req, OUTREACH_SEND_CAPS);
     if (guardErr) return res.status(guardErr.status).json({ message: guardErr.message });
@@ -2927,6 +3014,11 @@ class OutreachController extends Controller {
       publishToken: publishToken?.trim() || null,
     };
     try {
+      const page = cleanReportHtml(htmlContent);
+      if (page.status === 'cleaned') return res.status(400).json({ message: 'htmlContent holds private venue notes' });
+      if (page.status === 'unreadable') {
+        return res.status(400).json({ message: `htmlContent cannot be checked for private venue notes (${page.problem})` });
+      }
       const existing = await outreachReportModel.findOne({ weekend: trimmedWeekend }) as { _id?: unknown } | null;
       let saved;
       if (existing && existing._id) {
@@ -2935,8 +3027,9 @@ class OutreachController extends Controller {
         saved = await outreachReportModel.create(docData);
       }
       return res.status(existing ? 200 : 201).json(saved);
-    } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    } catch {
+      // A failed check or write may hold page or database text, so neither is passed on.
+      return res.status(500).json({ message: 'This outreach report could not be saved' });
     }
   }
 
@@ -2951,8 +3044,8 @@ class OutreachController extends Controller {
     try {
       const records = await outreachReportModel.listIndex();
       return res.status(200).json(records);
-    } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    } catch {
+      return res.status(500).json({ message: 'Outreach reports could not be listed.' });
     }
   }
 
@@ -2964,6 +3057,9 @@ class OutreachController extends Controller {
   }
 
   // GET /outreach/report/:weekend — public HTML report serving endpoint (web-jam-back#1052).
+  // 404 means no report document exists. A stale v gets 410 before the page is read. A report stored
+  // with private venue notes is served without them. One whose page is missing, not text or cannot be
+  // checked is withheld as an uncached 503 and left in the database for repair (web-jam-back#1314).
   async getReport(req: Request, res: Response): Promise<unknown> {
     const { weekend } = req.params;
     if (!weekend || typeof weekend !== 'string' || !weekend.trim()) {
@@ -2972,8 +3068,8 @@ class OutreachController extends Controller {
     const trimmedWeekend = weekend.trim();
     try {
       const doc = await outreachReportModel.findOne({ weekend: trimmedWeekend }) as
-        { htmlContent?: string; publishToken?: string | null } | null;
-      if (!doc || !doc.htmlContent) {
+        { htmlContent?: unknown; publishToken?: string | null } | null;
+      if (!doc) {
         return res.status(404).json({ message: `Outreach report for weekend '${trimmedWeekend}' not found` });
       }
       const v = req.query?.v;
@@ -2982,11 +3078,18 @@ class OutreachController extends Controller {
         res.setHeader('Cache-Control', 'no-store');
         return res.status(410).send(replacedReportHtml(trimmedWeekend));
       }
+      // The document is read without casting, so its page may be missing, null or not text at all.
+      const page = typeof doc.htmlContent === 'string' ? cleanReportHtml(doc.htmlContent) : null;
+      if (!page || page.status === 'unreadable') {
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(503).json({ message: 'This outreach report is temporarily unavailable' });
+      }
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('Cache-Control', 'public, max-age=300');
-      return res.status(200).send(doc.htmlContent);
-    } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+      return res.status(200).send(page.html);
+    } catch {
+      // Anyone can call this route, so database and page text stay out of the answer.
+      return res.status(500).json({ message: 'This outreach report could not be read' });
     }
   }
 
@@ -3005,8 +3108,8 @@ class OutreachController extends Controller {
         return res.status(404).json({ message: `Outreach report for weekend '${trimmedWeekend}' not found` });
       }
       return res.status(200).json({ message: `Outreach report for weekend '${trimmedWeekend}' deleted successfully` });
-    } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    } catch {
+      return res.status(500).json({ message: 'The outreach report could not be deleted.' });
     }
   }
 
@@ -3043,10 +3146,9 @@ class OutreachController extends Controller {
       const { status, doc } = await upsertVenueApproval(docData, renewedIds as string[], claimed as string | null | undefined);
       return res.status(status).json(doc);
     } catch (e) {
-      let code = 500;
-      if (e instanceof VenueApprovalRevisionError) code = 400;
-      if (e instanceof VenueApprovalConflictError) code = 409;
-      return res.status(code).json({ message: (e as Error).message });
+      if (e instanceof VenueApprovalRevisionError) return res.status(400).json({ message: e.message });
+      if (e instanceof VenueApprovalConflictError) return res.status(409).json({ message: e.message });
+      return res.status(500).json({ message: 'The Gate 1 venue approval could not be saved.' });
     }
   }
 
@@ -3067,8 +3169,8 @@ class OutreachController extends Controller {
         return res.status(404).json({ message: `Gate 1 venue-set approval for batch '${batchId}' not found` });
       }
       return res.status(200).json(doc);
-    } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    } catch {
+      return res.status(500).json({ message: GATE_ONE_READ_FAILURE });
     }
   }
 
@@ -3087,8 +3189,8 @@ class OutreachController extends Controller {
     let venueApproval: Record<string, unknown> | null;
     try {
       venueApproval = await this.getVenueSetApproval(bResult.batchId, bResult.weekend);
-    } catch (e) {
-      return { status: 500, message: `cannot read the Gate 1 venue approval for batch '${bResult.batchId}': ${(e as Error).message}` };
+    } catch {
+      return { status: 500, message: GATE_ONE_READ_FAILURE };
     }
     const current = storedRevision(venueApproval, 'revision');
     if (rawRevision === undefined && venueApproval?.revisionRequired === true) {
@@ -3142,7 +3244,8 @@ class OutreachController extends Controller {
       const { status, doc } = await upsertDraftApproval(query, docData, currentGate1Revision);
       return res.status(status).json(doc);
     } catch (e) {
-      return res.status(e instanceof DraftApprovalConflictError ? 409 : 500).json({ message: (e as Error).message });
+      if (e instanceof DraftApprovalConflictError) return res.status(409).json({ message: e.message });
+      return res.status(500).json({ message: 'The Gate 2 draft approval could not be saved.' });
     }
   }
 
@@ -3163,8 +3266,8 @@ class OutreachController extends Controller {
         return res.status(404).json({ message: `Gate 2 draft fingerprint approval for batch '${batchId}' not found` });
       }
       return res.status(200).json(doc);
-    } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    } catch {
+      return res.status(500).json({ message: 'The Gate 2 draft approval could not be read.' });
     }
   }
 
@@ -3193,8 +3296,8 @@ class OutreachController extends Controller {
         draftApproval: draftApproval || null,
         complete: Boolean(venueApproval && draftApproval),
       });
-    } catch (e) {
-      return res.status(500).json({ message: (e as Error).message });
+    } catch {
+      return res.status(500).json({ message: APPROVAL_FAILURE });
     }
   }
 
@@ -3313,12 +3416,12 @@ class OutreachController extends Controller {
           message: `dispatch refused: ${uniqueErrors.join('; ')}`,
         };
       }
-    } catch (e) {
+    } catch {
       // Outcome 3: Indeterminate check — comparison errors or unexpected exceptions (fails closed)
       return {
         ok: false,
         status: 500,
-        message: `dispatch refused: error during draft fingerprint verification: ${(e as Error).message}`,
+        message: VERIFICATION_FAILURE,
       };
     }
     return { ok: true, verifiedRenderings };
@@ -3352,12 +3455,12 @@ class OutreachController extends Controller {
         this.getVenueSetApproval(bResult.batchId, bResult.weekend),
         this.getDraftFingerprintsApproval(bResult.batchId, bResult.weekend),
       ]);
-    } catch (e) {
+    } catch {
       // Outcome 3: Indeterminate check — approval records cannot be read (fails closed)
       return {
         ok: false,
         status: 500,
-        message: `dispatch refused: failed to read approval records: ${(e as Error).message}`,
+        message: APPROVAL_FAILURE,
       };
     }
 
@@ -3389,10 +3492,10 @@ class OutreachController extends Controller {
     let states: Map<string, PitchEligibility>;
     try {
       states = await this.pitchStatesForWeekend(approvedVenueIds, bResult.tw);
-    } catch (e) {
+    } catch {
       return {
         ok: false, status: 500,
-        message: `dispatch refused: failed to read the venues already pitched for this weekend: ${(e as Error).message}`,
+        message: WEEKEND_HISTORY_FAILURE,
       };
     }
     const notDue = new Set(approvedVenueIds.filter((id) => !dueFromApproval(states.get(id)!, venueApprovalTime(venueApproval, id))));

@@ -30,6 +30,7 @@ const { default: gigModel } = await import('#src/model/gig/gig-facade.js');
 
 const c = controller as any;
 const oid = () => new mongoose.Types.ObjectId().toString();
+const RECORD_READ_FAILURE = { message: 'The outreach record could not be read.' };
 // #923 — sendPitch/sendBatch now require a structured targetWeekend on every
 // new send. Reused wherever a test body needs to get PAST validation (targetDates
 // stays purely cosmetic/display, unrelated to this).
@@ -50,6 +51,8 @@ describe('Outreach Controller (#844 batch model)', () => {
     (userModel as any).findById = vi.fn(() => Promise.resolve({ privileges }));
   };
   const asApprover = () => asAgent(['outreach:approve']);
+
+  const unrecordedPitch = 'The mail service accepted this pitch, but its outreach record could not be saved. Check Sent mail before any resend.';
 
   const validVenue = (over = {}) => ({
     _id: oid(),
@@ -72,13 +75,12 @@ describe('Outreach Controller (#844 batch model)', () => {
 
   // #903 — a migrated template: introHtml split out (greeting), bodyHtml
   // carries the [Custom Body] marker right where the ask begins.
-  const templateWithSlots = (over = {}) => ({
+  const templateWithSlots = () => ({
     type: 'Originals',
     subject: 'Performance Inquiry for [Venue Name]',
     introHtml: '<p>Hi [Contact Name],</p>',
     bodyHtml: '[Custom Body]<p>we are booking our [Booking Period] run and want [Target Dates] at [Venue Name].</p>',
     footerPhotoRef: 'footer-josh-maria',
-    ...over,
   });
 
   beforeEach(() => {
@@ -419,38 +421,47 @@ describe('Outreach Controller (#844 batch model)', () => {
 
     it('500s when the venue lookup throws', async () => {
       asApprover();
-      (venueModel as any).findById = vi.fn(() => Promise.reject(new Error('db down')));
+      vi.mocked(venueModel.findById).mockRejectedValueOnce(new Error('PRIVATE-X'));
       await send();
       expect(status).toBe(500);
-      expect(payload.message).toContain('db down');
+      expect(payload).toEqual({ message: 'The venue could not be loaded.' });
+      expect(sendMail).not.toHaveBeenCalled();
     });
 
     it('500s when the template lookup throws', async () => {
       asApprover();
-      (templateModel as any).findOne = vi.fn(() => Promise.reject(new Error('tpl down')));
+      vi.mocked(templateModel.findOne).mockRejectedValueOnce(new Error('PRIVATE-X'));
       await send();
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'The pitch template could not be loaded.' });
+      expect(sendMail).not.toHaveBeenCalled();
     });
 
-    it('500s when the dedup lookup throws', async () => {
+    it('fails closed when pitch history is unreadable', async () => {
       asApprover();
-      c.model.find = vi.fn(async () => { throw new Error('dedup down'); });
+      c.model.find.mockRejectedValue(new Error('PRIVATE-X'));
       await send();
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'The venue’s pitch history could not be checked.' });
+      expect(sendMail).not.toHaveBeenCalled();
     });
 
-    it('500s when the record write throws', async () => {
+    it('warns about an accepted pitch without a record and never retries the send', async () => {
       asApprover();
-      c.model.create = vi.fn(() => Promise.reject(new Error('insert down')));
+      c.model.create.mockRejectedValueOnce(new Error('PRIVATE-X'));
       await send();
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: unrecordedPitch });
+      expect(sendMail).toHaveBeenCalledTimes(1);
     });
 
     it('502s when the email send fails', async () => {
       asApprover();
-      sendMail.mockRejectedValueOnce(new Error('smtp'));
+      sendMail.mockRejectedValueOnce(new Error('PRIVATE-X'));
       await send();
       expect(status).toBe(502);
+      expect(payload).toEqual({ message: 'Mail delivery failed' });
+      expect(c.model.create).not.toHaveBeenCalled();
     });
   });
 
@@ -653,7 +664,7 @@ describe('Outreach Controller (#844 batch model)', () => {
           const findOne = vi.spyOn(templateModel, 'findOne');
 
           const context = await outreachCtrl.resolvePitch({ venueId: String(venue._id), targetWeekend: VALID_WEEKEND });
-          expect(context.error).toMatchObject({ status: 500, message: 'gig query timeout' });
+          expect(context.error).toMatchObject({ status: 500, message: 'The venue’s gig history could not be checked.' });
           expect(findOne).not.toHaveBeenCalled();
           expect(sendMail).not.toHaveBeenCalled();
         });
@@ -664,7 +675,7 @@ describe('Outreach Controller (#844 batch model)', () => {
           const findOne = vi.spyOn(templateModel, 'findOne').mockRejectedValue(new Error('template db down'));
 
           const context = await outreachCtrl.resolvePitch({ venueId: String(venue._id), targetWeekend: VALID_WEEKEND });
-          expect(context.error).toMatchObject({ status: 500, message: 'template db down' });
+          expect(context.error).toMatchObject({ status: 500, message: 'The pitch template could not be loaded.' });
           expect(findOne).toHaveBeenCalledExactlyOnceWith({ type: 'Originals', active: true, stage: 'second-pitch-returning' });
           expect(sendMail).not.toHaveBeenCalled();
         });
@@ -1149,13 +1160,25 @@ describe('Outreach Controller (#844 batch model)', () => {
       expect(payload.skipped[0].venueName).toBe('The Ineligible Room');
     });
 
+    it('reports an accepted pitch without a record in the single-request batch', async () => {
+      asApprover();
+      const venueId = oid();
+      c.model.create.mockRejectedValueOnce(new Error('PRIVATE-X'));
+      await c.sendBatch({ user: 'a', body: { venueIds: [venueId, oid()], targetDates: 'Aug 14-16', targetWeekend: VALID_WEEKEND } }, resStub);
+      expect(status).toBe(200);
+      expect(payload.sent).toBe(1);
+      expect(payload.records).toHaveLength(1);
+      expect(payload.skipped).toEqual([{ venueId, venueName: 'The Spot on Kirk', reason: unrecordedPitch }]);
+      expect(sendMail).toHaveBeenCalledTimes(2);
+    });
+
     it('skips a venue whose send fails', async () => {
       asApprover();
-      sendMail.mockRejectedValueOnce(new Error('smtp down'));
+      sendMail.mockRejectedValueOnce(new Error('PRIVATE-X'));
       await c.sendBatch({ user: 'josh', body: { venueIds: [oid()], targetDates: 'Aug 14-16', targetWeekend: VALID_WEEKEND } }, resStub);
       expect(payload.sent).toBe(0);
       expect(payload.skipped).toHaveLength(1);
-      expect(payload.skipped[0].reason).toContain('email send failed');
+      expect(payload.skipped[0].reason).toBe('Mail delivery failed');
       expect(payload.skipped[0].venueName).toBe('The Spot on Kirk');
     });
 
@@ -1201,9 +1224,9 @@ describe('Outreach Controller (#844 batch model)', () => {
     describe('verified-render dispatch path (#1079)', () => {
       const APPROVED_COPY = { subject: 'Approved Subject', html: '<p>approved copy</p>', attachments: [] };
 
-      const stubVerified = (venueIds: string[], rendered: any = APPROVED_COPY) => {
+      const stubVerified = (venueIds: string[]) => {
         const verifiedRenderings = new Map(venueIds.map((id) => [id, {
-          venue: validVenue({ _id: id }), template: validTemplate(), type: 'Originals', rendered,
+          venue: validVenue({ _id: id }), template: validTemplate(), type: 'Originals', rendered: APPROVED_COPY,
         }]));
         c.verifyBatchDispatch = vi.fn(() => Promise.resolve({ ok: true, verifiedRenderings }));
       };
@@ -1619,9 +1642,10 @@ describe('Outreach Controller (#844 batch model)', () => {
 
       it('500s when the gig query throws', async () => {
         (venueModel as any).find = vi.fn(() => Promise.resolve([{ _id: 'a' }]));
-        (gigModel as any).find = vi.fn(() => Promise.reject(new Error('db down')));
+        vi.mocked(gigModel.find).mockRejectedValueOnce(new Error('PRIVATE-X'));
         await c.getCandidates({ user: 'a', query: {} }, resStub);
         expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'Gigs for candidate venues could not be checked.' });
       });
     });
 
@@ -1815,16 +1839,18 @@ describe('Outreach Controller (#844 batch model)', () => {
     });
 
     it('500s when the venue query throws', async () => {
-      (venueModel as any).find = vi.fn(() => Promise.reject(new Error('db down')));
+      vi.mocked(venueModel.find).mockRejectedValueOnce(new Error('PRIVATE-X'));
       await c.getCandidates({ user: 'a', query: {} }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'Candidate venues could not be listed.' });
     });
 
     it('500s when the active-outreach query throws', async () => {
       (venueModel as any).find = vi.fn(() => Promise.resolve([{ _id: 'a' }]));
-      c.model.find = vi.fn(() => Promise.reject(new Error('db down')));
+      c.model.find = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
       await c.getCandidates({ user: 'a', query: { targetDates: 'Aug 14-16', targetWeekend: VALID_WEEKEND } }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'Pitch history for candidate venues could not be checked.' });
     });
   });
 
@@ -2181,7 +2207,7 @@ describe('Outreach Controller (#844 batch model)', () => {
     it('rejects an invalid status', async () => {
       await c.updateOutreach({ user: 'a', params: { id: oid() }, body: { status: 'bogus' } }, resStub);
       expect(status).toBe(400);
-      expect(payload.message).toContain('status not valid');
+      expect(payload).toEqual({ message: 'status not valid' });
     });
 
     it('updates status + threadId', async () => {
@@ -2211,9 +2237,10 @@ describe('Outreach Controller (#844 batch model)', () => {
     });
 
     it('500s when the update throws', async () => {
-      c.model.findByIdAndUpdate = vi.fn(() => Promise.reject(new Error('db down')));
+      c.model.findByIdAndUpdate = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
       await c.updateOutreach({ user: 'a', params: { id: oid() }, body: { status: 'booked' } }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'The outreach record could not be updated.' });
     });
 
     it('400s when the record is not found', async () => {
@@ -2252,10 +2279,21 @@ describe('Outreach Controller (#844 batch model)', () => {
     });
 
     it('500s when the delete throws', async () => {
-      c.model.findByIdAndDelete = vi.fn(() => Promise.reject(new Error('db down')));
+      c.model.findByIdAndDelete = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
       await c.deleteOutreach({ user: 'a', params: { id: oid() } }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'The outreach record could not be deleted.' });
     });
+  });
+
+  it.each(['getOutreach', 'applySuggestion'] as const)('%s stops if the outreach record cannot be read', async action => {
+    asAgent(['outreach:edit', 'venue:edit']);
+    c.model.findById = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
+    await c[action]({ user: 'a', params: { id: oid() }, body: {} }, resStub);
+    expect(status).toBe(500);
+    expect(payload).toEqual(RECORD_READ_FAILURE);
+    expect(venueModel.findByIdAndUpdate).not.toHaveBeenCalled();
+    expect(c.model.findByIdAndUpdate).not.toHaveBeenCalled();
   });
 
   describe('getOutreach / listOutreach', () => {
@@ -2291,9 +2329,10 @@ describe('Outreach Controller (#844 batch model)', () => {
     });
 
     it('listOutreach 500s when the query throws', async () => {
-      c.model.find = vi.fn(() => Promise.reject(new Error('db down')));
+      c.model.find = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
       await c.listOutreach({ user: 'a', query: {} }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'Outreach records could not be listed.' });
     });
   });
 
@@ -2397,7 +2436,7 @@ describe('Outreach Controller (#844 batch model)', () => {
       it('keeps a bounce item pending when the venue lookup fails (never hide on a read error)', async () => {
         const recs = [{ _id: 'o1', venueId: 'v1', replyKind: 'bounce' }];
         c.model.find = vi.fn(() => Promise.resolve(recs));
-        (venueModel as any).findById = vi.fn(() => Promise.reject(new Error('db read fail')));
+        vi.mocked(venueModel.findById).mockRejectedValueOnce(new Error('PRIVATE-X'));
         await c.listPendingReplies({ user: 'a' }, resStub);
         expect(status).toBe(200);
         expect(payload).toEqual(recs);
@@ -2414,15 +2453,16 @@ describe('Outreach Controller (#844 batch model)', () => {
       });
 
       it('500s when the query throws', async () => {
-        c.model.find = vi.fn(() => Promise.reject(new Error('db')));
+        c.model.find = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
         await c.listPendingReplies({ user: 'a' }, resStub);
         expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'Pending outreach replies could not be listed.' });
       });
     });
 
     describe('applySuggestion', () => {
-      const withSuggestion = (over = {}) => ({
-        _id: oid(), venueId: oid(), suggestion: { proposedBookingStatus: 'booking' }, ...over,
+      const withSuggestion = () => ({
+        _id: oid(), venueId: oid(), suggestion: { proposedBookingStatus: 'booking' },
       });
 
       it('403s without venue:edit', async () => {
@@ -2517,27 +2557,31 @@ describe('Outreach Controller (#844 batch model)', () => {
         asAgent(['venue:edit']);
         const rec = { _id: oid(), venueId: oid(), step: 1, sentAt: new Date(), status: 'replied', suggestion: {} };
         c.model.findById = vi.fn(() => Promise.resolve(rec));
-        c.model.findByIdAndUpdate = vi.fn(() => Promise.reject(new Error('db')));
+        c.model.findByIdAndUpdate = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
         await c.applySuggestion({ user: 'a', params: { id: String(rec._id) }, body: { reopen: true } }, resStub);
         expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'The outreach record could not be reopened.' });
       });
 
       it('500s when the venue write throws', async () => {
         asAgent(['venue:edit']);
         const rec = withSuggestion();
         c.model.findById = vi.fn(() => Promise.resolve(rec));
-        (venueModel as any).findByIdAndUpdate = vi.fn(() => Promise.reject(new Error('db')));
+        vi.mocked(venueModel.findByIdAndUpdate).mockRejectedValueOnce(new Error('PRIVATE-X'));
         await c.applySuggestion({ user: 'a', params: { id: String(rec._id) }, body: {} }, resStub);
         expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'The suggested venue changes could not be saved.' });
+        expect(c.model.findByIdAndUpdate).not.toHaveBeenCalled();
       });
 
       it('500s when the suggestion-reviewed update throws', async () => {
         asAgent(['venue:edit']);
         const rec = withSuggestion();
         c.model.findById = vi.fn(() => Promise.resolve(rec));
-        c.model.findByIdAndUpdate = vi.fn(() => Promise.reject(new Error('db')));
+        c.model.findByIdAndUpdate = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
         await c.applySuggestion({ user: 'a', params: { id: String(rec._id) }, body: {} }, resStub);
         expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'The suggestion could not be marked as reviewed.' });
       });
     });
   });
@@ -2619,17 +2663,19 @@ describe('Outreach Controller (#844 batch model)', () => {
     });
 
     it('500s when the load throws', async () => {
-      c.model.findById = vi.fn(() => Promise.reject(new Error('db down')));
+      c.model.findById = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
       await c.recordOutcome({ user: 'a', params: { id: oid() }, body: { status: 'interested' } }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual(RECORD_READ_FAILURE);
     });
 
     it('500s when the outreach update throws', async () => {
       const rec = outreachRec();
       c.model.findById = vi.fn(() => Promise.resolve(rec));
-      c.model.findByIdAndUpdate = vi.fn(() => Promise.reject(new Error('db down')));
+      c.model.findByIdAndUpdate = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
       await c.recordOutcome({ user: 'a', params: { id: String(rec._id) }, body: { status: 'interested' } }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'The outreach outcome could not be saved.' });
     });
 
     it('400s when the outreach update returns nothing', async () => {
@@ -2963,23 +3009,23 @@ describe('Outreach Controller (#844 batch model)', () => {
       });
 
       it('Outcome 3: 500s when findById throws during existing record lookup', async () => {
-        c.model.findById = vi.fn(() => Promise.reject(new Error('db down')));
+        c.model.findById = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
         await c.recordOutcome({
           user: 'a', params: { id: oid() }, body: { status: 'target-filled', targetWeekend: { start: '2026-11-06', end: '2026-11-08' } },
         }, resStub);
         expect(status).toBe(500);
-        expect(payload.message).toBe('db down');
+        expect(payload).toEqual(RECORD_READ_FAILURE);
       });
 
       it('Outcome 3: 500s when findByIdAndUpdate throws during update persistence', async () => {
         const rec = outreachRec({ targetWeekend: undefined });
         c.model.findById = vi.fn(() => Promise.resolve(rec));
-        c.model.findByIdAndUpdate = vi.fn(() => Promise.reject(new Error('write failed')));
+        c.model.findByIdAndUpdate = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
         await c.recordOutcome({
           user: 'a', params: { id: String(rec._id) }, body: { status: 'target-filled', targetWeekend: { start: '2026-11-06', end: '2026-11-08' } },
         }, resStub);
         expect(status).toBe(500);
-        expect(payload.message).toBe('write failed');
+        expect(payload).toEqual({ message: 'The outreach outcome could not be saved.' });
       });
 
       it('validateOutcomeBody: validates status, bookedDate, and targetWeekend directly', () => {
@@ -3165,12 +3211,12 @@ describe('Outreach Controller (#844 batch model)', () => {
 
       it('Outcome 3: refuses and throws on file-system error during footer resolution', () => {
         const existsSpy = vi.spyOn(fs, 'existsSync').mockImplementation(() => {
-          throw new Error('EACCES: permission denied');
+          throw new Error('PRIVATE-X');
         });
         const template = validTemplate({ footerPhotoRef: 'footer-josh-maria' });
         expect(() => buildPitchEmail(venue, template, sendBody)).toThrow(MissingFooterError);
         expect(() => buildPitchEmail(venue, template, sendBody)).toThrow(
-          "missing photo footer for template 'Originals' (stage: cold): failed to resolve footer asset 'footer-josh-maria': EACCES: permission denied",
+          /^missing photo footer for template 'Originals' \(stage: cold\)$/,
         );
         existsSpy.mockRestore();
       });
@@ -3314,16 +3360,18 @@ describe('Outreach Controller (#844 batch model)', () => {
         }, resStub);
 
         expect(status).toBe(500);
-        expect(payload.message).toContain('error during draft fingerprint verification');
+        expect(payload.message).toBe('The approved drafts could not be verified.');
         expect(payload.message).not.toContain('missing photo footer');
         expect(sendMail).not.toHaveBeenCalled();
       });
 
-      it('sendBatch footer pre-check rethrows a non-footer render error', async () => {
+      it('sendBatch footer pre-check refuses a non-footer render error', async () => {
         asApprover();
-        await expect(c.sendBatch({
+        await c.sendBatch({
           user: 'josh', body: { venueIds: [oid()], targetDates: 'Aug 14-16', targetWeekend: VALID_WEEKEND, customBody: 42 },
-        }, resStub)).rejects.toThrow(TypeError);
+        }, resStub);
+        expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'The pitch could not be rendered.' });
         expect(sendMail).not.toHaveBeenCalled();
       });
 
@@ -3333,14 +3381,18 @@ describe('Outreach Controller (#844 batch model)', () => {
         expect(sendMail).not.toHaveBeenCalled();
       });
 
-      it('performSend rethrows a non-footer render error', async () => {
-        await expect(c.performSend(validVenue(), validTemplate(), 'Originals', { targetDates: 'Aug 14-16', customBody: 42 }, 'josh'))
-          .rejects.toThrow(TypeError);
+      it('performSend refuses a non-footer render error', async () => {
+        const result = await c.performSend(validVenue(), validTemplate(), 'Originals', { targetDates: 'Aug 14-16', customBody: 42 }, 'josh');
+        expect(result).toEqual({ ok: false, status: 500, message: 'The pitch could not be rendered.' });
+        expect(sendMail).not.toHaveBeenCalled();
       });
 
-      it('GET /outreach/preview rethrows a non-footer render error (single and batch)', async () => {
-        await expect(c.previewByVenue({ user: 'a', query: { venueId: oid(), customBody: 42 } }, resStub)).rejects.toThrow(TypeError);
-        await expect(c.previewByVenue({ user: 'a', query: { venueIds: oid(), customBody: 42 } }, resStub)).rejects.toThrow(TypeError);
+      it.each(['venueId', 'venueIds'])('keeps unexpected render errors out of preview with %s', async (key) => {
+        vi.spyOn(c, 'renderPreviewPitch').mockImplementation(() => { throw new Error('PRIVATE-X'); });
+        await c.previewByVenue({ user: 'a', query: { [key]: oid() } }, resStub);
+        expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'The pitch could not be rendered.' });
+        expect(sendMail).not.toHaveBeenCalled();
       });
     });
 
@@ -3416,9 +3468,9 @@ describe('Outreach Controller (#844 batch model)', () => {
       return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     };
 
-    const contrastRatio = (hex1: string, hex2: string): number => {
-      const l1 = relativeLuminance(hex1);
-      const l2 = relativeLuminance(hex2);
+    const contrastAgainstBackground = (foreground: string): number => {
+      const l1 = relativeLuminance(foreground);
+      const l2 = relativeLuminance(DARK_WRAPPER_BG);
       const lighter = Math.max(l1, l2);
       const darker = Math.min(l1, l2);
       return (lighter + 0.05) / (darker + 0.05);
@@ -3429,8 +3481,8 @@ describe('Outreach Controller (#844 batch model)', () => {
       expect(DARK_WRAPPER_TEXT).toBe('#f0f0f0');
       expect(DARK_WRAPPER_LINK).toBe('#4fc3f7');
 
-      const textContrast = contrastRatio(DARK_WRAPPER_TEXT, DARK_WRAPPER_BG);
-      const linkContrast = contrastRatio(DARK_WRAPPER_LINK, DARK_WRAPPER_BG);
+      const textContrast = contrastAgainstBackground(DARK_WRAPPER_TEXT);
+      const linkContrast = contrastAgainstBackground(DARK_WRAPPER_LINK);
 
       expect(textContrast).toBeGreaterThanOrEqual(4.5);
       expect(linkContrast).toBeGreaterThanOrEqual(4.5);

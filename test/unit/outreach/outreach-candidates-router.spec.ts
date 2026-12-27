@@ -134,9 +134,9 @@ describe('GET /outreach/candidates radius search', () => {
   });
 
   it('answers 500 without candidates if the geospatial query fails', async () => {
-    vi.spyOn(venueModel, 'find').mockRejectedValue(new Error('Geo query failed'));
+    vi.spyOn(venueModel, 'find').mockRejectedValue(new Error('PRIVATE-X'));
     const response = await candidates(radius);
     expect(response.status).toBe(500);
-    expect(response.body).toEqual({ message: 'Geo query failed' });
+    expect(response.body).toEqual({ message: 'Candidate venues could not be listed.' });
   });
 });

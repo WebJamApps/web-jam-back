@@ -79,12 +79,12 @@ describe('a failed approval lookup refuses the write on the real routes (web-jam
 
   it('Gate 1 answers 500 and leaves the stored approval as it was', async () => {
     const before = await stored();
-    vi.spyOn(venueApprovalModel, 'findOne').mockRejectedValueOnce(new Error('approval lookup failed'));
+    vi.spyOn(venueApprovalModel, 'findOne').mockRejectedValueOnce(new Error('PRIVATE-X'));
     const res = await request(app).post('/outreach/approval/gate1').set(auth()).send({
       batchId: data.runKey, weekend: data.runKey, approver: 'Josh', venueIds: before!.venueIds, expectedRevision: before!.revision,
     });
     expect(res.status).toBe(500);
-    expect(res.body.message).toContain('approval lookup failed');
+    expect(res.body).toEqual({ message: 'The Gate 1 venue approval could not be saved.' });
     const after = await stored();
     expect(after!.revision).toBe(before!.revision);
     expect(after!.updated_at).toEqual(before!.updated_at);
@@ -93,13 +93,13 @@ describe('a failed approval lookup refuses the write on the real routes (web-jam
   it('Gate 2 answers 500 and leaves the approved copy as it was', async () => {
     const before = await storedCopy();
     const { revision } = (await stored())!;
-    vi.spyOn(venueApprovalModel, 'findOne').mockRejectedValueOnce(new Error('approval lookup failed'));
+    vi.spyOn(venueApprovalModel, 'findOne').mockRejectedValueOnce(new Error('PRIVATE-X'));
     const res = await request(app).post('/outreach/approval/draft-fingerprints').set(auth()).send({
       batchId: data.runKey, weekend: data.runKey, approver: 'Josh',
       venueApprovalRevision: revision, draftFingerprints: [{ venueId: venueIds[0], fingerprint: 'other-copy' }],
     });
     expect(res.status).toBe(500);
-    expect(res.body.message).toContain('approval lookup failed');
+    expect(res.body).toEqual({ message: 'The Gate 1 venue approval could not be read.' });
     const after = await storedCopy();
     expect(after!.revision).toBe(before!.revision);
     expect(after!.draftFingerprints).toEqual(before!.draftFingerprints);
