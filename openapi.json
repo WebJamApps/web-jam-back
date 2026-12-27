@@ -4489,7 +4489,7 @@
             }
           },
           "502": {
-            "description": "\"email send failed: ...\"",
+            "description": "\"Mail delivery failed\"",
             "content": {
               "application/json": {
                 "schema": {
