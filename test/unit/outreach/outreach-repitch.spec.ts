@@ -269,16 +269,17 @@ describe('candidates, single pitches and batches share the weekend policy (#1170
 
   it('fails closed for all callers when the history lookup fails', async () => {
     const f = setup();
-    vi.mocked(outreachModel.find).mockRejectedValue(new Error('history unavailable'));
-    for (const [action, body, query] of [
-      [c.getCandidates, {}, { targetWeekend: weekend }],
-      [c.sendPitch, { ...baseBody, venueId: f.ids[0] }, {}],
-      [c.preflightBatch, { ...baseBody, venueIds: f.ids }, {}],
-    ] as const) {
-      const result = await invoke(action, body, query);
-      expect(result.status).toBe(500);
-      expect(result.payload.message).toContain('history unavailable');
-    }
+    vi.mocked(outreachModel.find).mockRejectedValue(new Error('PRIVATE-X'));
+    const candidates = await invoke(c.getCandidates, {}, { targetWeekend: weekend });
+    expect(candidates.status).toBe(500);
+
+    const pitch = await invoke(c.sendPitch, { ...baseBody, venueId: f.ids[0] });
+    expect(pitch.status).toBe(500);
+    expect(pitch.payload.message).toBe('The venue’s pitch history could not be checked.');
+
+    const preflight = await invoke(c.preflightBatch, { ...baseBody, venueIds: f.ids });
+    expect(preflight.status).toBe(500);
+    expect(preflight.payload.message).toBe('Pitch history for this weekend could not be checked.');
     expect(sendMail).not.toHaveBeenCalled();
     expect(dispatchModel.create).not.toHaveBeenCalled();
   });

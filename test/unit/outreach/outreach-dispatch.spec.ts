@@ -415,7 +415,7 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
       it('refuses (500) when database error occurs during approval read', async () => {
         asApprover();
         const v1Id = oid();
-        (venueApprovalModel as any).findOne = vi.fn(() => Promise.reject(new Error('Connection lost')));
+        vi.mocked(venueApprovalModel.findOne).mockRejectedValueOnce(new Error('PRIVATE-X'));
 
         const req: any = {
           user: oid(),
@@ -427,6 +427,7 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
         await c.preflightBatch(req, resStub);
 
         expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'The batch approvals could not be checked.' });
         expect(createMock).not.toHaveBeenCalled();
         expect(sendMail).not.toHaveBeenCalled();
       });
@@ -448,7 +449,7 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
           draftFingerprints: [{ venueId: v1Id, fingerprint: fp1 }],
         }));
 
-        (outreachDispatchModel as any).create = vi.fn(() => Promise.reject(new Error('Write concern error')));
+        vi.mocked(outreachDispatchModel.create).mockRejectedValueOnce(new Error('PRIVATE-X'));
 
         const req: any = {
           user: oid(),
@@ -458,7 +459,7 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
         await c.preflightBatch(req, resStub);
 
         expect(status).toBe(500);
-        expect(payload.message).toContain('failed to store dispatch record');
+        expect(payload).toEqual({ message: 'The dispatch record could not be saved.' });
         expect(sendMail).not.toHaveBeenCalled();
       });
     });
@@ -513,11 +514,11 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
 
     it('returns 500 when reading dispatch record fails with database error', async () => {
       asApprover();
-      (outreachDispatchModel as any).findOne = vi.fn(() => Promise.reject(new Error('DB read failed')));
+      vi.mocked(outreachDispatchModel.findOne).mockRejectedValueOnce(new Error('PRIVATE-X'));
       const req: any = { user: oid(), body: { dispatchId: 'disp-1' } };
       await c.sendBatch(req, resStub);
       expect(status).toBe(500);
-      expect(payload.message).toContain('failed to read dispatch record');
+      expect(payload).toEqual({ message: 'The dispatch record could not be read.' });
       expect(sendMail).not.toHaveBeenCalled();
     });
 
@@ -1230,13 +1231,13 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
 
         const origVerify = c.verifyVenueRenderedCopy;
         c.verifyVenueRenderedCopy = vi.fn(async () => {
-          throw new Error('atlas socket timeout');
+          throw new Error('PRIVATE-X');
         });
         try {
           const res2 = await c.verifyDispatchRenderings([v1Id], new Map([[v1Id, 'fp1']]), {} as any);
           expect(res2.ok).toBe(false);
           expect(res2.status).toBe(500);
-          expect(res2.message).toContain('error during draft fingerprint verification: atlas socket timeout');
+          expect(res2.message).toBe('The approved drafts could not be verified.');
         } finally {
           c.verifyVenueRenderedCopy = origVerify;
         }
@@ -1288,7 +1289,7 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
     });
   });
   describe('POST /outreach/batch with dispatchId — stop on a mail account or connection failure (web-jam-back#1136)', () => {
-    const EAUTH = { code: 'EAUTH', responseCode: 454 };
+    const EAUTH = { code: 'EAUTH', responseCode: 454, message: 'PRIVATE-X' };
 
     interface DispatchDocStub {
       dispatchId: string;
@@ -1363,6 +1364,7 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
       expect(payload.message.startsWith('dispatch paused:')).toBe(true);
       expect(payload.message).toContain('Venue One');
       expect(payload.message).toContain('3 venue(s) remain');
+      expect(JSON.stringify(payload)).not.toContain('PRIVATE-X');
       expect(payload.unsentVenues).toEqual(['Venue One', 'Venue Two', 'Venue Three']);
       expect(sendMail).toHaveBeenCalledTimes(1);
       for (const id of ids) expect(dispatchDoc.attemptedVenueIds).not.toContain(id);
@@ -1370,9 +1372,9 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
       expect(dispatchDoc.status).not.toBe('completed');
     });
 
-    it('returns 200 with stopped when a later venue hits a login failure, leaving it and the rest unattempted', async () => {
+    it('returns 200 with stopped for a connection failure after progress and leaves the rest unattempted', async () => {
       const { ids, dispatchDoc } = setupThree();
-      sendMail.mockResolvedValueOnce({ messageId: 'mid-1' }).mockRejectedValueOnce(EAUTH as never);
+      sendMail.mockResolvedValueOnce({ messageId: 'mid-1' }).mockRejectedValueOnce({ code: 'ECONNECTION', message: 'PRIVATE-X' });
       await callBatch();
       expect(status).toBe(200);
       expect(payload.sent).toBe(1);
@@ -1380,7 +1382,7 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
       expect(payload.skipped).toEqual([]);
       expect(payload.stopped.venueId).toBe(ids[1]);
       expect(payload.stopped.venueName).toBe('Venue Two');
-      expect(payload.stopped.reason).toContain('email send failed');
+      expect(payload.stopped.reason).toBe('Mail delivery failed');
       expect(sendMail).toHaveBeenCalledTimes(2);
       expect(dispatchDoc.attemptedVenueIds).toEqual([ids[0]]);
       expect(dispatchDoc.status).toBe('in_progress');
@@ -1388,14 +1390,95 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
 
     it('still skips and marks attempted a venue-specific failure (EENVELOPE 550) and sends the rest, with no stopped field', async () => {
       const { ids, dispatchDoc } = setupThree();
-      sendMail.mockRejectedValueOnce({ code: 'EENVELOPE', responseCode: 550 } as never);
+      sendMail.mockRejectedValueOnce({ code: 'EENVELOPE', responseCode: 550, message: 'PRIVATE-X' });
       await callBatch();
       expect(status).toBe(200);
       expect(payload.sent).toBe(2);
       expect(payload.skipped).toHaveLength(1);
       expect(payload.skipped[0].venueId).toBe(ids[0]);
+      expect(payload.skipped[0].reason).toBe('Mail delivery failed');
+      expect(sendMail).toHaveBeenCalledTimes(3);
+      expect(payload.remaining).toBe(0);
       expect(payload.stopped).toBeUndefined();
       expect(dispatchDoc.attemptedVenueIds).toEqual(ids);
+    });
+
+    it.each([
+      ['approvals', 'The batch approvals could not be checked.'],
+      ['history', 'Pitch history for this weekend could not be checked.'],
+    ])('refuses before sending when the stored dispatch cannot check %s', async (lookup, message) => {
+      const { dispatchDoc } = setupThree();
+      const failure = new Error('PRIVATE-X');
+      if (lookup === 'approvals') vi.mocked(draftApprovalModel.findOne).mockRejectedValueOnce(failure);
+      else c.model.find.mockRejectedValueOnce(failure);
+      await callBatch();
+      expect(status).toBe(500);
+      expect(payload).toEqual({ message });
+      expect(dispatchDoc.attemptedVenueIds).toEqual([]);
+      expect(sendMail).not.toHaveBeenCalled();
+    });
+
+    it('refuses all sends when a footer becomes unavailable after preflight', async () => {
+      const { dispatchDoc } = setupThree();
+      vi.mocked(templateModel.findOne).mockResolvedValueOnce(validTemplate({ footerPhotoRef: '' }));
+      await callBatch();
+      expect(status).toBe(403);
+      expect(payload.message).toContain("missing photo footer for template 'Originals' (stage: cold)");
+      expect(dispatchDoc.attemptedVenueIds).toEqual([]);
+      expect(sendMail).not.toHaveBeenCalled();
+    });
+
+    it('stops after progress when the next approval read rejects, even with a non-Error', async () => {
+      const { ids, dispatchDoc } = setupThree();
+      sendMail.mockImplementationOnce(async () => {
+        vi.mocked(venueApprovalModel.findOne).mockRejectedValueOnce('PRIVATE-X');
+        return { messageId: 'mock-mail' };
+      });
+      await callBatch();
+      expect(status).toBe(200);
+      expect(payload.stopped).toEqual({ venueId: ids[1], venueName: 'Venue Two', reason: 'The batch approvals could not be checked.' });
+      expect(payload).toMatchObject({ sent: 1, skipped: [], remaining: 2 });
+      expect(payload.records).toHaveLength(1);
+      expect(dispatchDoc.attemptedVenueIds).toEqual([ids[0]]);
+      expect(sendMail).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a failed venue lookup out of the skipped reason after verification', async () => {
+      const { ids, dispatchDoc } = setupThree();
+      sendMail.mockImplementationOnce(async () => {
+        vi.mocked(venueModel.findById).mockRejectedValueOnce(new Error('PRIVATE-X'));
+        return { messageId: 'mock-mail' };
+      });
+      await callBatch();
+      expect(status).toBe(200);
+      expect(payload.skipped).toEqual([{ venueId: ids[1], venueName: UNKNOWN_VENUE_NAME, reason: 'The venue could not be loaded.' }]);
+      expect(payload).toMatchObject({ sent: 2, remaining: 0 });
+      expect(dispatchDoc.attemptedVenueIds).toEqual(ids);
+      expect(sendMail).toHaveBeenCalledTimes(2);
+    });
+
+    it('stops on a failed attempt update and preserves the accepted pitch warning', async () => {
+      const { ids } = setupThree();
+      c.model.create.mockRejectedValueOnce(new Error('PRIVATE-X'));
+      vi.mocked(outreachDispatchModel.findOneAndUpdate).mockRejectedValueOnce(new Error('PRIVATE-X'));
+      await callBatch();
+      expect(status).toBe(500);
+      expect(payload.message).toBe('Dispatch progress could not be saved. Check Sent mail before any resend.');
+      expect(payload.skipped[0].venueId).toBe(ids[0]);
+      expect(payload.skipped[0].reason).toContain('The mail service accepted this pitch');
+      expect(JSON.stringify(payload)).not.toContain('PRIVATE-X');
+      expect(sendMail).toHaveBeenCalledTimes(1);
+    });
+
+    it('stops if the dispatch record disappears instead of losing track of an attempted send', async () => {
+      setupThree();
+      vi.mocked(outreachDispatchModel.findOneAndUpdate).mockResolvedValueOnce(null);
+      await callBatch();
+      expect(status).toBe(500);
+      expect(payload.message).toContain('Dispatch progress could not be saved');
+      expect(payload.sent).toBe(1);
+      expect(payload.records).toHaveLength(1);
+      expect(sendMail).toHaveBeenCalledTimes(1);
     });
 
     it('fails closed: a plain Error from sendMail returns 502 and marks nothing attempted', async () => {
@@ -1409,14 +1492,20 @@ describe('Outreach Batch Dispatch — Preflight, Stored State & Time-Limited Sen
     it('still skips and marks attempted a venue whose email was sent but whose record could not be written, and continues', async () => {
       const { ids, dispatchDoc } = setupThree();
       c.model.create = vi.fn()
-        .mockRejectedValueOnce(new Error('db down'))
+        .mockRejectedValueOnce(new Error('PRIVATE-X'))
         .mockImplementation((doc: Record<string, unknown>) => Promise.resolve({ _id: oid(), ...doc }));
       await callBatch();
       expect(status).toBe(200);
       expect(payload.sent).toBe(2);
       expect(payload.skipped).toHaveLength(1);
       expect(payload.skipped[0].venueId).toBe(ids[0]);
-      expect(payload.skipped[0].reason).toBe('db down');
+      expect(payload.skipped[0].reason).toBe(
+        'The mail service accepted this pitch, but its outreach record could not be saved. Check Sent mail before any resend.',
+      );
+      expect(payload.records).toHaveLength(2);
+      expect(payload.remaining).toBe(0);
+      await callBatch();
+      expect(sendMail).toHaveBeenCalledTimes(3);
       expect(payload.stopped).toBeUndefined();
       expect(dispatchDoc.attemptedVenueIds).toEqual(ids);
     });

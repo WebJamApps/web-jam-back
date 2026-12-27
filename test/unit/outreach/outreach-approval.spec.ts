@@ -189,11 +189,11 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
 
     it('returns 500 when database error occurs during record', async () => {
       asApprover();
-      (venueApprovalModel as any).findOne = vi.fn(() => Promise.reject(new Error('Mongo connection failed')));
+      vi.spyOn(venueApprovalModel, 'findOne').mockRejectedValue(new Error('PRIVATE-X'));
       const req: any = { user: oid(), body: { batchId: 'b1', venueIds: [oid()], approver: 'Josh' } };
       await c.recordVenueApproval(req, resStub);
       expect(status).toBe(500);
-      expect(payload.message).toContain('Mongo connection failed');
+      expect(payload).toEqual({ message: 'The Gate 1 venue approval could not be saved.' });
     });
   });
 
@@ -235,11 +235,11 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
 
     it('returns 500 when database error occurs during find', async () => {
       asAgent();
-      (venueApprovalModel as any).findOne = vi.fn(() => Promise.reject(new Error('DB read error')));
+      vi.spyOn(venueApprovalModel, 'findOne').mockRejectedValue(new Error('PRIVATE-X'));
       const req: any = { user: oid(), params: { batchId: 'batch-1' } };
       await c.getVenueApproval(req, resStub);
       expect(status).toBe(500);
-      expect(payload.message).toContain('DB read error');
+      expect(payload).toEqual({ message: 'The Gate 1 venue approval could not be read.' });
     });
   });
 
@@ -365,14 +365,14 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
 
     it('returns 500 when database error occurs during draft record', async () => {
       asApprover();
-      (draftApprovalModel as any).findOne = vi.fn(() => Promise.reject(new Error('Mongo write error')));
+      vi.spyOn(draftApprovalModel, 'findOne').mockRejectedValue(new Error('PRIVATE-X'));
       const req: any = {
         user: oid(),
         body: { batchId: 'b1', draftFingerprints: [{ venueId: oid(), fingerprint: 'f1' }], approver: 'Josh' },
       };
       await c.recordDraftApproval(req, resStub);
       expect(status).toBe(500);
-      expect(payload.message).toContain('Mongo write error');
+      expect(payload).toEqual({ message: 'The Gate 2 draft approval could not be saved.' });
     });
   });
 
@@ -399,11 +399,11 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
 
     it('returns 500 on database error during draft read', async () => {
       asAgent();
-      (draftApprovalModel as any).findOne = vi.fn(() => Promise.reject(new Error('DB read failure')));
+      vi.spyOn(draftApprovalModel, 'findOne').mockRejectedValue(new Error('PRIVATE-X'));
       const req: any = { user: oid(), params: { batchId: 'batch-1' } };
       await c.getDraftApproval(req, resStub);
       expect(status).toBe(500);
-      expect(payload.message).toContain('DB read failure');
+      expect(payload).toEqual({ message: 'The Gate 2 draft approval could not be read.' });
     });
   });
 
@@ -465,11 +465,11 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
 
     it('returns 500 when database error occurs during combined read', async () => {
       asAgent();
-      (venueApprovalModel as any).findOne = vi.fn(() => Promise.reject(new Error('Combined read failure')));
+      vi.spyOn(venueApprovalModel, 'findOne').mockRejectedValue(new Error('PRIVATE-X'));
       const req: any = { user: oid(), params: { batchId: 'b1' } };
       await c.getBatchApproval(req, resStub);
       expect(status).toBe(500);
-      expect(payload.message).toContain('Combined read failure');
+      expect(payload).toEqual({ message: 'The batch approvals could not be checked.' });
     });
   });
 
@@ -1126,7 +1126,7 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
       it('refuses dispatch (500) when Gate 1 / Gate 2 approval records cannot be read from DB', async () => {
         asApprover();
         const v1Id = oid();
-        (venueApprovalModel as any).findOne = vi.fn(() => Promise.reject(new Error('Mongo connection drop')));
+        vi.spyOn(venueApprovalModel, 'findOne').mockRejectedValue(new Error('PRIVATE-X'));
         (draftApprovalModel as any).findOne = vi.fn(() => Promise.resolve(null));
 
         const req: any = {
@@ -1142,14 +1142,14 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
         await c.sendBatch(req, resStub);
 
         expect(status).toBe(500);
-        expect(payload.message).toContain('failed to read approval records');
+        expect(payload).toEqual({ message: 'The batch approvals could not be checked.' });
         expect(sendMail).not.toHaveBeenCalled();
       });
 
-      it('refuses dispatch (500) when template resolution throws a database error', async () => {
+      it('refuses dispatch (500) when the venue lookup fails during draft verification', async () => {
         asApprover();
         const v1Id = oid();
-        (venueModel as any).findById = vi.fn(() => Promise.reject(new Error('DB read failure for venue')));
+        vi.spyOn(venueModel, 'findById').mockRejectedValue(new Error('PRIVATE-X'));
 
         (venueApprovalModel as any).findOne = vi.fn(() => Promise.resolve({
           batchId: 'b-render-err',
@@ -1173,7 +1173,7 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
         await c.sendBatch(req, resStub);
 
         expect(status).toBe(500);
-        expect(payload.message).toContain('re-rendering draft failed for venue');
+        expect(payload.message).toBe(`dispatch refused: re-rendering draft failed for venue '${v1Id}': The venue could not be loaded.`);
         expect(sendMail).not.toHaveBeenCalled();
       });
 
@@ -1189,7 +1189,7 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
           draftFingerprints: [{ venueId: v1Id, fingerprint: 'fp' }],
         }));
 
-        vi.spyOn(c, 'verifyVenueRenderedCopy').mockRejectedValueOnce(new Error('Crypto failure'));
+        vi.spyOn(c, 'verifyVenueRenderedCopy').mockRejectedValueOnce(new Error('PRIVATE-X'));
 
         const req: any = {
           user: oid(),
@@ -1204,7 +1204,7 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
         await c.sendBatch(req, resStub);
 
         expect(status).toBe(500);
-        expect(payload.message).toContain('error during draft fingerprint verification');
+        expect(payload).toEqual({ message: 'The approved drafts could not be verified.' });
         expect(sendMail).not.toHaveBeenCalled();
       });
     });
@@ -1288,12 +1288,12 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
         asApprover();
         const v1Id = oid();
         approvals('b-lookup-err', [v1Id], [{ venueId: v1Id, fingerprint: 'fp1' }]);
-        c.model.find = vi.fn(() => Promise.reject(new Error('Mongo connection drop')));
+        c.model.find = vi.fn(() => Promise.reject(new Error('PRIVATE-X')));
 
         await c.sendBatch(batchReq('b-lookup-err', [v1Id]), resStub);
 
         expect(status).toBe(500);
-        expect(payload.message).toContain('failed to read the venues already pitched');
+        expect(payload).toEqual({ message: 'Pitch history for this weekend could not be checked.' });
         expect(sendMail).not.toHaveBeenCalled();
       });
 
@@ -1486,12 +1486,12 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
           asApprover();
           const v1Id = oid();
           (venueApprovalModel as unknown as { findOne: ReturnType<typeof vi.fn> }).findOne = vi.fn(() => Promise.resolve({ batchId: 'b-err', weekend: WEEKEND_STR, venueIds: [v1Id] }));
-          (draftApprovalModel as unknown as { findOne: ReturnType<typeof vi.fn> }).findOne = vi.fn(() => Promise.reject(new Error('Mongo connection drop on Gate 2')));
+          (draftApprovalModel as unknown as { findOne: ReturnType<typeof vi.fn> }).findOne = vi.fn(() => Promise.reject(new Error('PRIVATE-X')));
 
           await c.sendBatch(batchReq('b-err', [v1Id]), resStub);
 
           expect(status).toBe(500);
-          expect(payload.message).toContain('failed to read approval records');
+          expect(payload).toEqual({ message: 'The batch approvals could not be checked.' });
           expect(sendMail).not.toHaveBeenCalled();
         });
 
@@ -1499,12 +1499,12 @@ describe('Outreach Batch Approvals — Gate 1 & Gate 2 (web-jam-back#1078)', () 
           asApprover();
           const v1Id = oid();
           approvals('b-err-pitched', [v1Id], [{ venueId: v1Id, fingerprint: 'fp1' }]);
-          (c.model as unknown as { find: ReturnType<typeof vi.fn> }).find = vi.fn(() => Promise.reject(new Error('Mongo query timeout')));
+          (c.model as unknown as { find: ReturnType<typeof vi.fn> }).find = vi.fn(() => Promise.reject(new Error('PRIVATE-X')));
 
           await c.sendBatch(batchReq('b-err-pitched', [v1Id]), resStub);
 
           expect(status).toBe(500);
-          expect(payload.message).toContain('failed to read the venues already pitched');
+          expect(payload).toEqual({ message: 'Pitch history for this weekend could not be checked.' });
           expect(sendMail).not.toHaveBeenCalled();
         });
       });
