@@ -41,6 +41,15 @@ type TargetArtistResolution =
   | { ok: true; targetArtist: string }
   | { ok: false; status: number; message: string };
 
+function specifiedTarget(
+  queryOwner: { specified: boolean; parsed: string | null },
+  bodyOwner: { specified: boolean; parsed: string | null },
+): string | null {
+  if (queryOwner.specified) return queryOwner.parsed!;
+  if (bodyOwner.specified) return bodyOwner.parsed!;
+  return null;
+}
+
 function resolveFindOneTargetArtist(
   access: ArtistAccess,
   queryOwner: { present: boolean; specified: boolean; parsed: string | null },
@@ -53,9 +62,7 @@ function resolveFindOneTargetArtist(
     return { ok: false, status: 400, message: 'Conflicting owner artist in query and body' };
   }
   if (access.unrestricted) {
-    if (queryOwner.specified) return { ok: true, targetArtist: queryOwner.parsed! };
-    if (bodyOwner.specified) return { ok: true, targetArtist: bodyOwner.parsed! };
-    return { ok: true, targetArtist: DEFAULT_ARTIST };
+    return { ok: true, targetArtist: specifiedTarget(queryOwner, bodyOwner) ?? DEFAULT_ARTIST };
   }
   if (queryOwner.present && !access.artists.has(queryOwner.parsed!)) {
     return { ok: false, status: 403, message: 'not authorized for this artist' };
@@ -67,8 +74,8 @@ function resolveFindOneTargetArtist(
     const [soleArtist] = access.artists;
     return { ok: true, targetArtist: soleArtist };
   }
-  if (queryOwner.specified) return { ok: true, targetArtist: queryOwner.parsed! };
-  if (bodyOwner.specified) return { ok: true, targetArtist: bodyOwner.parsed! };
+  const target = specifiedTarget(queryOwner, bodyOwner);
+  if (target !== null) return { ok: true, targetArtist: target };
   return { ok: false, status: 400, message: 'Owner artist is required' };
 }
 
@@ -76,6 +83,18 @@ function isPlainObject(value: unknown): value is AnyDoc {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value) as unknown;
   return proto === Object.prototype || proto === null;
+}
+
+function resolveCreateOwner(access: ArtistAccess, hasOwner: boolean, rawOwner: unknown): TargetArtistResolution {
+  const parsedOwner = parseOwnerArtist(rawOwner);
+  if (hasOwner && !parsedOwner) return { ok: false, status: 400, message: 'Invalid artist slug' };
+  if (access.unrestricted) return { ok: true, targetArtist: parsedOwner ?? DEFAULT_ARTIST };
+  if (access.artists.size === 1) return { ok: true, targetArtist: [...access.artists][0] };
+  const missingOwner = !hasOwner || rawOwner === undefined || rawOwner === null
+    || (typeof rawOwner === 'string' && !rawOwner.trim());
+  if (missingOwner) return { ok: false, status: 400, message: 'Owner artist is required' };
+  if (!access.artists.has(parsedOwner!)) return { ok: false, status: 403, message: 'not authorized for this artist' };
+  return { ok: true, targetArtist: parsedOwner! };
 }
 
 function sanitizeFlatObject(value: unknown, omitId: boolean): { ok: true; data: AnyDoc } | { ok: false; message: string } {
@@ -92,6 +111,12 @@ function sanitizeFlatObject(value: unknown, omitId: boolean): { ok: true; data: 
     out[key] = entry;
   }
   return { ok: true, data: out };
+}
+
+function validateUpdate(doc: AnyDoc, userRoles: string[]): string | null {
+  if (doc.userType && userRoles.indexOf(String(doc.userType)) === -1) return 'userType not valid';
+  if (doc.name === '') return 'Name is required';
+  return null;
 }
 
 class ArtistController extends Controller {
@@ -139,18 +164,7 @@ class ArtistController extends Controller {
 
     const artists = new Set<string>();
 
-    if (typeof req.user === 'string' && mongoose.isObjectIdOrHexString(req.user)) {
-      const ownedBands = await Bands.find({ ownerUserIds: new mongoose.Types.ObjectId(req.user) })
-        .select('slug')
-        .lean()
-        .exec() as { slug?: unknown }[];
-      for (const band of ownedBands) {
-        const slug = typeof band.slug === 'string' ? band.slug.trim().toLowerCase() : '';
-        if (isArtistSlug(slug)) {
-          artists.add(slug);
-        }
-      }
-    }
+    await this.addOwnedBands(req, artists);
 
     const hasLegacyDefaultRole = typeof req.userType === 'string' && this.legacyDefaultRoles.has(req.userType);
     const hasConfiguredOrLegacyAdminRole = roleCheck.configured
@@ -169,6 +183,16 @@ class ArtistController extends Controller {
     }
 
     return { unrestricted: false, artists };
+  }
+
+  private async addOwnedBands(req: AuthRequest, artists: Set<string>): Promise<void> {
+    if (typeof req.user !== 'string' || !mongoose.isObjectIdOrHexString(req.user)) return;
+    const ownedBands = await Bands.find({ ownerUserIds: new mongoose.Types.ObjectId(req.user) })
+      .select('slug').lean().exec() as { slug?: unknown }[];
+    for (const band of ownedBands) {
+      const slug = typeof band.slug === 'string' ? band.slug.trim().toLowerCase() : '';
+      if (isArtistSlug(slug)) artists.add(slug);
+    }
   }
 
   // A failed ownership lookup comes before the caller is known to have any access,
@@ -243,25 +267,9 @@ class ArtistController extends Controller {
 
     const hasOwner = Object.prototype.hasOwnProperty.call(doc, this.ownerField);
     const rawOwner = doc[this.ownerField];
-    const parsedOwner = parseOwnerArtist(rawOwner);
-    if (hasOwner && !parsedOwner) {
-      return res.status(400).json({ message: 'Invalid artist slug' });
-    }
-
-    if (access.unrestricted) {
-      doc[this.ownerField] = parsedOwner ?? DEFAULT_ARTIST;
-    } else if (access.artists.size === 1) {
-      const [soleArtist] = access.artists;
-      doc[this.ownerField] = soleArtist;
-    } else {
-      const missingOwner = !hasOwner || rawOwner === undefined || rawOwner === null
-        || (typeof rawOwner === 'string' && !rawOwner.trim());
-      if (missingOwner) return res.status(400).json({ message: 'Owner artist is required' });
-      if (!access.artists.has(parsedOwner!)) {
-        return res.status(403).json({ message: 'not authorized for this artist' });
-      }
-      doc[this.ownerField] = parsedOwner!;
-    }
+    const owner = resolveCreateOwner(access, hasOwner, rawOwner);
+    if (!owner.ok) return res.status(owner.status).json({ message: owner.message });
+    doc[this.ownerField] = owner.targetArtist;
 
     let created;
     try { created = await this.model.create(doc); } catch (e) {
@@ -286,12 +294,8 @@ class ArtistController extends Controller {
     if (!sanitized.ok) return res.status(400).json({ message: sanitized.message });
     const doc = sanitized.data;
 
-    if (doc.userType && this.userRoles.indexOf(String(doc.userType)) === -1) {
-      return res.status(400).json({ message: 'userType not valid' });
-    }
-    if (doc.name === '') {
-      return res.status(400).json({ message: 'Name is required' });
-    }
+    const validationError = validateUpdate(doc, this.userRoles);
+    if (validationError) return res.status(400).json({ message: validationError });
 
     const hasOwner = Object.prototype.hasOwnProperty.call(doc, this.ownerField);
     if (hasOwner) {
@@ -301,21 +305,7 @@ class ArtistController extends Controller {
     }
 
     if (!access.unrestricted) {
-      if (hasOwner && !access.artists.has(doc[this.ownerField] as string)) {
-        return res.status(403).json({ message: 'not authorized for this artist' });
-      }
-      let updated: AnyDoc | null;
-      try {
-        updated = await this.model.findOneAndUpdate(
-          { _id: req.params.id, ...authorizedOwnersFilter(access.artists, this.ownerField) },
-          { $set: doc },
-        );
-      } catch (e) {
-        return res.status(500).json({ message: (e as Error).message });
-      }
-      if (!updated) return res.status(403).json({ message: 'not authorized for this artist' });
-      if (updated.password !== null && updated.password !== undefined) updated.password = '';
-      return res.status(200).json(updated);
+      return this.updateAuthorized(req.params.id, res, doc, hasOwner, access.artists);
     }
 
     let updated: AnyDoc | null;
@@ -325,6 +315,23 @@ class ArtistController extends Controller {
       return res.status(500).json({ message: (e as Error).message });
     }
     if (!updated) return res.status(400).json({ message: 'Id Not Found' });
+    if (updated.password !== null && updated.password !== undefined) updated.password = '';
+    return res.status(200).json(updated);
+  }
+
+  private async updateAuthorized(id: string, res: Response, doc: AnyDoc, hasOwner: boolean, artists: Set<string>): Promise<Response> {
+    if (hasOwner && !artists.has(doc[this.ownerField] as string)) {
+      return res.status(403).json({ message: 'not authorized for this artist' });
+    }
+    let updated: AnyDoc | null;
+    try {
+      updated = await this.model.findOneAndUpdate(
+        { _id: id, ...authorizedOwnersFilter(artists, this.ownerField) }, { $set: doc },
+      );
+    } catch (e) {
+      return res.status(500).json({ message: (e as Error).message });
+    }
+    if (!updated) return res.status(403).json({ message: 'not authorized for this artist' });
     if (updated.password !== null && updated.password !== undefined) updated.password = '';
     return res.status(200).json(updated);
   }

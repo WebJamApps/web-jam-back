@@ -81,6 +81,20 @@ describe('Artist scoping', () => {
     expect(r.body.venue).toBe('New');
   });
 
+  it('refuses invalid update fields before changing an authorized record', async () => {
+    const gig = await GigModel.create({ venue: 'Original Venue', artist: 'tim' });
+    const update = (body: Record<string, string>) => request(app).put(`/gig/${gig._id}`)
+      .set({ origin: allowedUrl }).set('Authorization', auth(timAdmin._id)).send(body);
+
+    const invalidRole = await update({ userType: 'definitely-not-a-role' });
+    expect(invalidRole.status).toBe(400);
+    expect(invalidRole.body.message).toBe('userType not valid');
+    const emptyName = await update({ name: '' });
+    expect(emptyName.status).toBe(400);
+    expect(emptyName.body.message).toBe('Name is required');
+    expect((await GigModel.findById(String(gig._id)))?.venue).toBe('Original Venue');
+  });
+
   it('scoped admin cannot update another artist record (403)', async () => {
     const g = await GigModel.create({ venue: 'JaM Only' }); // jammusic
     r = await request(app).put(`/gig/${g._id}`).set({ origin: allowedUrl }).set('Authorization', auth(timAdmin._id))

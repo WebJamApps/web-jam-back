@@ -42,6 +42,7 @@ type Signup = { error: string } | { email: string; choice: PendingRequest };
 // Minimal branded HTML page returned when a fan clicks an email link, so it
 // works without the SPA.
 function page(title: string, body = '', form = ''): string {
+  const paragraph = body ? `<p>${body}</p>` : '';
   return '<!doctype html><html lang="en"><head><meta charset="utf-8">'
     + '<meta name="viewport" content="width=device-width, initial-scale=1">'
     + `<title>${title}</title><style>
@@ -55,7 +56,7 @@ function page(title: string, body = '', form = ''): string {
       select{display:block;margin-top:.4rem;background:white;color:inherit;border:1px solid #818893}
       button{background:#17615c;color:white;border:0;cursor:pointer;font-weight:600}button:hover{background:#104843}
     </style></head><body><main><strong>Josh &amp; Maria Music</strong>
-    <h1>${title}</h1>${body ? `<p>${body}</p>` : ''}${form}</main></body></html>`;
+    <h1>${title}</h1>${paragraph}${form}</main></body></html>`;
 }
 
 const REFUSED_LINKS: Record<Exclude<ConfirmResult['outcome'], 'confirmed'>, [number, string, string?]> = {
@@ -114,10 +115,12 @@ function confirmationHtml(doc: SubscriberDoc, link: string): string {
   const topics = request.topics ?? [];
   const name = request.name ?? doc.name;
   const choice = includesNews(activeTopics(doc)) ? doc.frequency?.choice : request.frequency;
-  return `<p>Hi${name ? ` ${escapeHtml(name)}` : ''},</p>`
+  const greetingName = name ? ` ${escapeHtml(name)}` : '';
+  const topicItems = topicLabels(topics).map((label) => `<li>${label}</li>`).join('');
+  return `<p>Hi${greetingName},</p>`
     + (request.email ? '<p>Please confirm that Josh &amp; Maria Music should use this email address for you from now on.</p>' : '')
     + (topics.length ? '<p>Please confirm you would like email from Josh &amp; Maria Music about:</p>'
-      + `<ul>${topicLabels(topics).map((label) => `<li>${label}</li>`).join('')}</ul>` : '')
+      + `<ul>${topicItems}</ul>` : '')
     // eslint-disable-next-line security/detect-object-injection
     + (includesNews(topics) && choice ? `<p>How often, for releases and stories: ${FREQUENCIES[choice]}.</p>` : '')
     + `<p><a href="${link}">${topics.length ? 'Confirm my subscription' : 'Confirm my address'}</a></p>`
@@ -335,14 +338,18 @@ class SubscriberController extends Controller {
         : await this.model.findByIdAndUpdate(id, { $set: edits }) as unknown as SubscriberDoc | null;
       if (doc && body.status === 'unsubscribed') doc = await this.model.optOut({ _id: id }, 'admin');
       if (!doc) {
-        const current = moving && await this.model.findById(id);
-        if (!current) return res.status(400).json({ message: 'Id Not Found' });
-        const message = current.status === 'unsubscribed' ? ADDRESS_KEPT : 'Subscription changed. Please reload.';
-        return res.status(409).json({ message });
+        return await this.missingUpdate(res, id, moving);
       }
       if (moving) await this.sendConfirmation(doc);
       return res.status(200).json(doc);
     } catch { return this.readFailure(res); }
+  }
+
+  private async missingUpdate(res: Response, id: string, moving: boolean): Promise<Response> {
+    const current = moving && await this.model.findById(id);
+    if (!current) return res.status(400).json({ message: 'Id Not Found' });
+    const message = current.status === 'unsubscribed' ? ADDRESS_KEPT : 'Subscription changed. Please reload.';
+    return res.status(409).json({ message });
   }
 
   // The edits an administrator may not make, or null when the edit is allowed.
