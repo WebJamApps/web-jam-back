@@ -30,6 +30,7 @@ const { default: gigModel } = await import('#src/model/gig/gig-facade.js');
 
 const c = controller as any;
 const oid = () => new mongoose.Types.ObjectId().toString();
+const RECORD_READ_FAILURE = { message: 'The outreach record could not be read.' };
 // #923 — sendPitch/sendBatch now require a structured targetWeekend on every
 // new send. Reused wherever a test body needs to get PAST validation (targetDates
 // stays purely cosmetic/display, unrelated to this).
@@ -1641,9 +1642,10 @@ describe('Outreach Controller (#844 batch model)', () => {
 
       it('500s when the gig query throws', async () => {
         (venueModel as any).find = vi.fn(() => Promise.resolve([{ _id: 'a' }]));
-        (gigModel as any).find = vi.fn(() => Promise.reject(new Error('db down')));
+        vi.mocked(gigModel.find).mockRejectedValueOnce(new Error('PRIVATE-X'));
         await c.getCandidates({ user: 'a', query: {} }, resStub);
         expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'Gigs for candidate venues could not be checked.' });
       });
     });
 
@@ -1837,16 +1839,18 @@ describe('Outreach Controller (#844 batch model)', () => {
     });
 
     it('500s when the venue query throws', async () => {
-      (venueModel as any).find = vi.fn(() => Promise.reject(new Error('db down')));
+      vi.mocked(venueModel.find).mockRejectedValueOnce(new Error('PRIVATE-X'));
       await c.getCandidates({ user: 'a', query: {} }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'Candidate venues could not be listed.' });
     });
 
     it('500s when the active-outreach query throws', async () => {
       (venueModel as any).find = vi.fn(() => Promise.resolve([{ _id: 'a' }]));
-      c.model.find = vi.fn(() => Promise.reject(new Error('db down')));
+      c.model.find = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
       await c.getCandidates({ user: 'a', query: { targetDates: 'Aug 14-16', targetWeekend: VALID_WEEKEND } }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'Pitch history for candidate venues could not be checked.' });
     });
   });
 
@@ -2203,7 +2207,7 @@ describe('Outreach Controller (#844 batch model)', () => {
     it('rejects an invalid status', async () => {
       await c.updateOutreach({ user: 'a', params: { id: oid() }, body: { status: 'bogus' } }, resStub);
       expect(status).toBe(400);
-      expect(payload.message).toContain('status not valid');
+      expect(payload).toEqual({ message: 'status not valid' });
     });
 
     it('updates status + threadId', async () => {
@@ -2233,9 +2237,10 @@ describe('Outreach Controller (#844 batch model)', () => {
     });
 
     it('500s when the update throws', async () => {
-      c.model.findByIdAndUpdate = vi.fn(() => Promise.reject(new Error('db down')));
+      c.model.findByIdAndUpdate = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
       await c.updateOutreach({ user: 'a', params: { id: oid() }, body: { status: 'booked' } }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'The outreach record could not be updated.' });
     });
 
     it('400s when the record is not found', async () => {
@@ -2274,10 +2279,21 @@ describe('Outreach Controller (#844 batch model)', () => {
     });
 
     it('500s when the delete throws', async () => {
-      c.model.findByIdAndDelete = vi.fn(() => Promise.reject(new Error('db down')));
+      c.model.findByIdAndDelete = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
       await c.deleteOutreach({ user: 'a', params: { id: oid() } }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'The outreach record could not be deleted.' });
     });
+  });
+
+  it.each(['getOutreach', 'applySuggestion'] as const)('%s stops if the outreach record cannot be read', async action => {
+    asAgent(['outreach:edit', 'venue:edit']);
+    c.model.findById = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
+    await c[action]({ user: 'a', params: { id: oid() }, body: {} }, resStub);
+    expect(status).toBe(500);
+    expect(payload).toEqual(RECORD_READ_FAILURE);
+    expect(venueModel.findByIdAndUpdate).not.toHaveBeenCalled();
+    expect(c.model.findByIdAndUpdate).not.toHaveBeenCalled();
   });
 
   describe('getOutreach / listOutreach', () => {
@@ -2313,9 +2329,10 @@ describe('Outreach Controller (#844 batch model)', () => {
     });
 
     it('listOutreach 500s when the query throws', async () => {
-      c.model.find = vi.fn(() => Promise.reject(new Error('db down')));
+      c.model.find = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
       await c.listOutreach({ user: 'a', query: {} }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'Outreach records could not be listed.' });
     });
   });
 
@@ -2419,7 +2436,7 @@ describe('Outreach Controller (#844 batch model)', () => {
       it('keeps a bounce item pending when the venue lookup fails (never hide on a read error)', async () => {
         const recs = [{ _id: 'o1', venueId: 'v1', replyKind: 'bounce' }];
         c.model.find = vi.fn(() => Promise.resolve(recs));
-        (venueModel as any).findById = vi.fn(() => Promise.reject(new Error('db read fail')));
+        vi.mocked(venueModel.findById).mockRejectedValueOnce(new Error('PRIVATE-X'));
         await c.listPendingReplies({ user: 'a' }, resStub);
         expect(status).toBe(200);
         expect(payload).toEqual(recs);
@@ -2436,9 +2453,10 @@ describe('Outreach Controller (#844 batch model)', () => {
       });
 
       it('500s when the query throws', async () => {
-        c.model.find = vi.fn(() => Promise.reject(new Error('db')));
+        c.model.find = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
         await c.listPendingReplies({ user: 'a' }, resStub);
         expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'Pending outreach replies could not be listed.' });
       });
     });
 
@@ -2539,27 +2557,31 @@ describe('Outreach Controller (#844 batch model)', () => {
         asAgent(['venue:edit']);
         const rec = { _id: oid(), venueId: oid(), step: 1, sentAt: new Date(), status: 'replied', suggestion: {} };
         c.model.findById = vi.fn(() => Promise.resolve(rec));
-        c.model.findByIdAndUpdate = vi.fn(() => Promise.reject(new Error('db')));
+        c.model.findByIdAndUpdate = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
         await c.applySuggestion({ user: 'a', params: { id: String(rec._id) }, body: { reopen: true } }, resStub);
         expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'The outreach record could not be reopened.' });
       });
 
       it('500s when the venue write throws', async () => {
         asAgent(['venue:edit']);
         const rec = withSuggestion();
         c.model.findById = vi.fn(() => Promise.resolve(rec));
-        (venueModel as any).findByIdAndUpdate = vi.fn(() => Promise.reject(new Error('db')));
+        vi.mocked(venueModel.findByIdAndUpdate).mockRejectedValueOnce(new Error('PRIVATE-X'));
         await c.applySuggestion({ user: 'a', params: { id: String(rec._id) }, body: {} }, resStub);
         expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'The suggested venue changes could not be saved.' });
+        expect(c.model.findByIdAndUpdate).not.toHaveBeenCalled();
       });
 
       it('500s when the suggestion-reviewed update throws', async () => {
         asAgent(['venue:edit']);
         const rec = withSuggestion();
         c.model.findById = vi.fn(() => Promise.resolve(rec));
-        c.model.findByIdAndUpdate = vi.fn(() => Promise.reject(new Error('db')));
+        c.model.findByIdAndUpdate = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
         await c.applySuggestion({ user: 'a', params: { id: String(rec._id) }, body: {} }, resStub);
         expect(status).toBe(500);
+        expect(payload).toEqual({ message: 'The suggestion could not be marked as reviewed.' });
       });
     });
   });
@@ -2641,17 +2663,19 @@ describe('Outreach Controller (#844 batch model)', () => {
     });
 
     it('500s when the load throws', async () => {
-      c.model.findById = vi.fn(() => Promise.reject(new Error('db down')));
+      c.model.findById = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
       await c.recordOutcome({ user: 'a', params: { id: oid() }, body: { status: 'interested' } }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual(RECORD_READ_FAILURE);
     });
 
     it('500s when the outreach update throws', async () => {
       const rec = outreachRec();
       c.model.findById = vi.fn(() => Promise.resolve(rec));
-      c.model.findByIdAndUpdate = vi.fn(() => Promise.reject(new Error('db down')));
+      c.model.findByIdAndUpdate = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
       await c.recordOutcome({ user: 'a', params: { id: String(rec._id) }, body: { status: 'interested' } }, resStub);
       expect(status).toBe(500);
+      expect(payload).toEqual({ message: 'The outreach outcome could not be saved.' });
     });
 
     it('400s when the outreach update returns nothing', async () => {
@@ -2985,23 +3009,23 @@ describe('Outreach Controller (#844 batch model)', () => {
       });
 
       it('Outcome 3: 500s when findById throws during existing record lookup', async () => {
-        c.model.findById = vi.fn(() => Promise.reject(new Error('db down')));
+        c.model.findById = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
         await c.recordOutcome({
           user: 'a', params: { id: oid() }, body: { status: 'target-filled', targetWeekend: { start: '2026-11-06', end: '2026-11-08' } },
         }, resStub);
         expect(status).toBe(500);
-        expect(payload.message).toBe('db down');
+        expect(payload).toEqual(RECORD_READ_FAILURE);
       });
 
       it('Outcome 3: 500s when findByIdAndUpdate throws during update persistence', async () => {
         const rec = outreachRec({ targetWeekend: undefined });
         c.model.findById = vi.fn(() => Promise.resolve(rec));
-        c.model.findByIdAndUpdate = vi.fn(() => Promise.reject(new Error('write failed')));
+        c.model.findByIdAndUpdate = vi.fn().mockRejectedValue(new Error('PRIVATE-X'));
         await c.recordOutcome({
           user: 'a', params: { id: String(rec._id) }, body: { status: 'target-filled', targetWeekend: { start: '2026-11-06', end: '2026-11-08' } },
         }, resStub);
         expect(status).toBe(500);
-        expect(payload.message).toBe('write failed');
+        expect(payload).toEqual({ message: 'The outreach outcome could not be saved.' });
       });
 
       it('validateOutcomeBody: validates status, bookedDate, and targetWeekend directly', () => {
